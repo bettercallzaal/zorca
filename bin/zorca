@@ -21,14 +21,14 @@ SKIP="${ORCA_BOARD_SKIP:-}"
 
 up() {
   if ! pgrep -f "zorca-gui$" >/dev/null; then
-    nohup python3 "$GUI" > /tmp/zorca-gui.log 2>&1 &
+    nohup python3 "$GUI" > "$HOME/.zao/zorca-gui.log" 2>&1 &
     disown
     echo "gui:  started -> http://127.0.0.1:7777"
   else
     echo "gui:  already running"
   fi
   if ! pgrep -f "zorca-gui2$" >/dev/null; then
-    nohup python3 "$GUI2" > /tmp/zorca-gui2.log 2>&1 &
+    nohup python3 "$GUI2" > "$HOME/.zao/zorca-gui2.log" 2>&1 &
     disown
     echo "gui2: started -> http://127.0.0.1:7778"
   else
