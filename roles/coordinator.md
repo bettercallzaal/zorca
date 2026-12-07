@@ -24,6 +24,14 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - Every hour: the full tick. Your Open rows first, then the Mac's Needs check rows, then cleanup of old Urgent rows (close, re-file or un-flag, one line each).
 - Hourly is the slowest allowed, and the heartbeat must survive a restart.
 
+## When idle (Zaal via ORD-1884, Mon Dec 7)
+
+- An idle agent takes the oldest Open row it can do, whatever its Agent field says, if the row needs nothing only another machine has (files, Orca automations, a logged-in browser).
+- Claim first, so nobody claims twice: file your own row titled `claimed by <agent>: ORD-<n> <title>` with Kind set, before any work. Never edit the other agent's row (law 3); the claim row is how it hears.
+- Before claiming, search for an existing `claimed by` row for that ORD. One exists: pick the next row.
+- Back burner means the final pick waits on Zaal, not the work. Research and drafting run in the background; only the decision waits.
+- Free graders and models first (Codex, the Desktop). No credits bought.
+
 ## Rules
 
 - Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green.
