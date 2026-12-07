@@ -224,6 +224,15 @@ Without `--send` it prints what it would send and to which pane, and stops. It
 sends nothing and writes no file of its own. It does read the screen of each
 pane it would nudge (`orca terminal read`), which changes nothing.
 
+Sending requires `scripts/watcher/standing-panes.json`, a person-maintained
+JSON object mapping full Orca terminal handles to `orchestrator` or
+`coordinator`. The committed file is empty: fill it with current handles after
+an Orca restart. `--panes <path>` or `ZORCA_WATCHER_PANES` selects another file.
+Unknown handles are refused even when their titles look like standing roles;
+the title must also match the listed role. `--map` and `--stdin` are dry-run
+only. `--send --stdin` exits 2 without sending because detector output must be
+produced by this program.
+
 ```
 DRY RUN: nothing sent.
 would nudge: 'orchestrator (Mac)' NO_OUTPUT, text: Every hour at :27: the full tick. ...
@@ -240,7 +249,8 @@ All of these must hold. One miss and the pane is left for the phone.
   it, flagged or not yet old enough to flag.
 - Orca says it holds an agent, is connected and is not orphaned. A shell pane is
   never nudged.
-- **Its title maps to a standing role**, by two short lists and nothing fuzzy.
+- **Its full handle is allowlisted for a standing role**, and its title maps to
+  that same role, by two short lists and nothing fuzzy.
   Case, extra spaces and a leading spinner are ignored.
   - Whole title: `orchestrator`, `orchestrator (Mac)`, `coordinator`,
     `coordinator (PC)`, `coordinator (Desktop)`.
@@ -250,16 +260,17 @@ All of these must hold. One miss and the pane is left for the phone.
     `Mac orchestrator3` is no match.
   - A role word in the middle of a title never matches: `grader for
     orchestrator` is a worker pane.
-  - `--map "TITLE=ROLE"` adds one more whole title for a run.
+  - `--map "TITLE=ROLE"` adds one more whole title for a dry run only.
 
-  A worker pane has no mapping, so a finished worker that sits flagged
-  `NO_OUTPUT` for 80 minutes is never nudged. If two panes claim one role,
+  A worker pane is never nudged unless a person adds its current handle to the
+  allowlist for that role. If two panes claim one role,
   neither is nudged. Do not give a worker pane a title that starts with
   `Mac orchestrator` or `Desktop coordinator`.
 - **A fresh read of its screen, taken just before the send**, is a rendered
   screen, shows no approval or question prompt, and shows an idle agent prompt:
   an empty input box (or the Codex placeholder) with no `esc to interrupt`. A
-  box with typed text in it is not idle.
+  box with typed text in it is not idle. Orca must report the same handle that
+  was read and allowlisted.
 - It was not nudged in the last 60 minutes (exactly 60 minutes still waits), and
   fewer than 3 panes were nudged this run. The memory is `nudge-state.json`, in
   the folder the detector keeps its state in (`--state` moves it; a path inside

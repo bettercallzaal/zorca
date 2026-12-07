@@ -142,6 +142,7 @@ class FakeRun:
         self.screens = dict(screens or {})
         self.detect, self.send = detect, send
         self.argvs = []
+        self.read_handle = {}
 
     def __call__(self, argv, timeout):
         self.argvs.append(list(argv))
@@ -157,7 +158,8 @@ class FakeRun:
             if isinstance(got, Exception):
                 raise got
             lines, source = got if isinstance(got, tuple) else (got, "screen")
-            return 0, json.dumps({"ok": True, "result": {"terminal": {"tail": lines, "source": source}}})
+            return 0, json.dumps({"ok": True, "result": {"terminal": {"handle": self.read_handle.get(argv[4], argv[4]), "tail": lines,
+                                                                               "source": source}}})
         if argv[:3] == [ORCA, "orchestration", "send"]:
             if isinstance(self.send, Exception):
                 raise self.send
@@ -181,6 +183,9 @@ class Harness(unittest.TestCase):
         os.makedirs(self.roles)
         self.write_role("orchestrator.md", ORCH_MD)
         self.write_role("coordinator.md", COORD_MD)
+        self.panes = os.path.join(self.tmp.name, "standing-panes.json")
+        with open(self.panes, "w", encoding="utf-8") as f:
+            json.dump({"term_o": "orchestrator", "term_c": "coordinator"}, f)
 
     def write_role(self, name, text):
         with open(os.path.join(self.roles, name), "w", encoding="utf-8") as f:
@@ -203,7 +208,10 @@ class Harness(unittest.TestCase):
         self.assertFalse(send and sender is None and run is None, "a --send test must name its sender or runner")
         run = run or FakeRun(screens)
         out, err = io.StringIO(), io.StringIO()
-        argv = ["--stdin"] + (["--send"] if send else []) + list(args)
+        if send:
+            payload = json.dumps(doc) if text is None else text
+            run.detect = (1 if isinstance(doc, dict) and doc.get("flags") else 0, payload)
+        argv = ([] if send else ["--stdin"]) + (["--send"] if send else []) + ["--panes", self.panes] + list(args)
         rc = G.main(argv, sender=sender, run=run, which=which or (lambda name: ORCA), now=lambda: now,
                     stdin=io.StringIO(json.dumps(doc) if text is None else text), out=out, err=err,
                     roles=self.roles, env=env)
@@ -234,6 +242,11 @@ class DryRunIsTheDefault(Harness):
         doc, screens = self.idle_orchestrator()
         rc, out, _, _, _ = self.go(doc, screens)
         self.assertIn("would nudge: 'orchestrator (Mac)' NO_OUTPUT, text: %s\n" % ORCH_TICK, out)
+
+    def test_dry_run_labels_a_handle_that_send_would_refuse(self):
+        doc = self.doc([flag(pane="term_worker")], [pane("term_worker")])
+        _, out, _, _, _ = self.go(doc, {"term_worker": CLAUDE_IDLE})
+        self.assertIn("send would refuse: handle is not allowlisted", out)
 
     def test_dry_run_with_no_sender_given_still_runs_no_send_command(self):
         doc, screens = self.idle_orchestrator()
@@ -451,8 +464,65 @@ class OnlyATickLineFromTheAllowlist(Harness):
         sender = FakeSender()
         self.go(doc, {"term_o": CLAUDE_IDLE}, send=True, sender=sender)
         self.assertEqual(sender.calls, [])
-        self.go(doc, {"term_o": CLAUDE_IDLE}, send=True, sender=sender, args=["--map", title + "=orchestrator"])
-        self.assertEqual(sender.calls, [("term_o", ORCH_TICK)])
+        rc, out, _, _, _ = self.go(doc, {"term_o": CLAUDE_IDLE}, send=True, sender=sender,
+                                   args=["--map", title + "=orchestrator"])
+        self.assertEqual((rc, sender.calls), (0, []))
+        self.assertIn("not a standing role", out)
+
+    def test_worker_with_role_like_title_is_refused_under_send(self):
+        doc = self.doc([flag(pane="term_worker", title="Mac orchestrator helper")],
+                       [pane("term_worker", "Mac orchestrator helper")])
+        sender = FakeSender()
+        rc, out, _, _, run = self.go(doc, {"term_worker": CLAUDE_IDLE}, send=True, sender=sender)
+        self.assertEqual((rc, sender.calls, run.sends()), (0, [], []))
+        self.assertIn("not allowlisted", out)
+
+    def test_fresh_read_must_report_the_allowlisted_handle(self):
+        doc, screens = self.idle_orchestrator()
+        run = FakeRun(screens)
+        run.read_handle["term_o"] = "term_other"
+        run.detect = (1, json.dumps(doc))
+        sender = FakeSender()
+        rc, out, _, _, _ = self.go(doc, send=True, sender=sender, run=run)
+        self.assertEqual((rc, sender.calls, run.sends()), (0, [], []))
+        self.assertIn("fresh pane handle does not match", out)
+
+    def test_map_cannot_add_destination_under_send(self):
+        title = "Night shift lead"
+        doc = self.doc([flag(pane="term_worker", title=title)], [pane("term_worker", title)])
+        sender = FakeSender()
+        rc, out, _, _, run = self.go(doc, {"term_worker": CLAUDE_IDLE}, send=True, sender=sender,
+                                     args=["--map", title + "=orchestrator"])
+        self.assertEqual((rc, sender.calls, run.sends()), (0, [], []))
+        self.assertIn("not a standing role", out)
+
+    def test_send_rejects_stdin_fabricated_metadata(self):
+        doc, screens = self.idle_orchestrator()
+        out, err = io.StringIO(), io.StringIO()
+        sender, run = FakeSender(), FakeRun(screens)
+        rc = G.main(["--stdin", "--send", "--panes", self.panes, "--from", FROM], sender=sender,
+                    run=run, which=lambda name: ORCA, now=lambda: NOW, stdin=io.StringIO(json.dumps(doc)),
+                    out=out, err=err, roles=self.roles, env=ENV)
+        self.assertEqual((rc, sender.calls, run.argvs, out.getvalue()), (2, [], [], ""))
+        self.assertIn("--stdin is for dry runs only", err.getvalue())
+
+    def test_missing_or_empty_allowlist_sends_nothing(self):
+        doc, screens = self.idle_orchestrator()
+        for contents in (None, "{}"):
+            path = os.path.join(self.tmp.name, "missing-panes.json")
+            if contents is None:
+                if os.path.exists(path):
+                    os.remove(path)
+            else:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(contents)
+            sender, run = FakeSender(), FakeRun(screens)
+            run.detect = (1, json.dumps(doc))
+            out, err = io.StringIO(), io.StringIO()
+            rc = G.main(["--send", "--panes", path, "--from", FROM], sender=sender, run=run,
+                        which=lambda name: ORCA, now=lambda: NOW, out=out, err=err, roles=self.roles, env=ENV)
+            self.assertEqual((rc, sender.calls, run.sends(), out.getvalue()), (2, [], [], ""))
+            self.assertIn("allowlist", err.getvalue())
 
     def test_map_cannot_name_a_role_with_no_role_file(self):
         doc, screens = self.idle_orchestrator()
@@ -574,6 +644,8 @@ class OncePerHourAndThreePerRun(Harness):
         G.ROLE_FILES, G.TITLE_ROLES = files, titles
         flags = [flag(pane="term_%s" % x, title=x) for x in names]
         panes = [pane("term_%s" % x, x) for x in names]
+        with open(self.panes, "w", encoding="utf-8") as f:
+            json.dump({"term_%s" % x: x for x in names}, f)
         return self.doc(flags, panes), {"term_%s" % x: CLAUDE_IDLE for x in names}
 
     def test_at_most_three_nudges_per_run(self):
@@ -685,6 +757,7 @@ class TheOneSendFunction(Harness):
         rc, out, _, _, _ = self.go(doc, send=True, run=run)
         self.assertEqual(rc, 0)
         self.assertEqual(run.argvs, [
+            [sys.executable, G.N.detect_path()],
             [ORCA, "terminal", "read", "--terminal", "term_o", "--screen", "--json"],
             send_argv("term_o", ORCH_TICK)])
         self.assertEqual(out, "nudged: 'orchestrator (Mac)' NO_OUTPUT\n")
@@ -701,7 +774,8 @@ class TheOneSendFunction(Harness):
         run = FakeRun({"term_o": CLAUDE_IDLE, "term_c": CLAUDE_QUESTION, "term_w": CODEX_IDLE})
         self.go(doc, send=True, run=run)
         for argv in run.argvs:
-            self.assertIn(argv[1:3], (["terminal", "read"], ["orchestration", "send"]))
+            self.assertTrue(argv[1:3] in (["terminal", "read"], ["orchestration", "send"]) or
+                            argv[:2] == [sys.executable, G.N.detect_path()])
             for word in ("close", "create", "split", "rename", "set-pane-title", "--interrupt", "kill",
                          "--text", "--enter", "--terminal-input", "reply", "dispatch", "worker-stop", "deny"):
                 self.assertNotIn(word, argv)
@@ -719,7 +793,7 @@ class TheOneSendFunction(Harness):
     def test_without_orca_on_the_path_nothing_is_sent(self):
         doc, screens = self.idle_orchestrator()
         rc, _, err, _, run = self.go(doc, send=True, run=FakeRun(screens), which=lambda name: None)
-        self.assertEqual((rc, run.argvs), (2, []))
+        self.assertEqual((rc, run.argvs), (2, [[sys.executable, G.N.detect_path()]]))
         self.assertIn("orca CLI not found", err)
 
     def test_it_can_run_the_detector_itself(self):
@@ -801,7 +875,8 @@ class ExitCodesAndInput(Harness):
             doc, screens = self.idle_orchestrator(**extra)
             sender = FakeSender()
             rc, _, err, _, run = self.go(doc, screens, send=True, sender=sender)
-            self.assertEqual((rc, sender.calls, run.argvs), (2, [], []), extra)
+            self.assertEqual((rc, sender.calls), (2, []), extra)
+            self.assertFalse(run.sends())
             self.assertIn("nothing sent", err)
 
     def test_a_fresh_enough_answer_is_used(self):
