@@ -483,6 +483,64 @@ class MainTests(unittest.TestCase):
         self.assertIn(panes[0]["id"], doc["errors"][0])
         self.assertEqual([f["flag"] for f in doc["flags"]], ["ON_BATTERY"])
 
+    def _stream_fallback(self, source):
+        """A valid read of an idle pane whose source is not the rendered screen."""
+        doc = json.loads(fixture_text("screen_codex_idle.json"))
+        if source is None:
+            del doc["result"]["terminal"]["source"]
+        else:
+            doc["result"]["terminal"]["source"] = source
+        return json.dumps(doc)
+
+    def test_output_stream_fallback_is_not_an_all_clear(self):
+        panes, _ = D.parse_list(fixture_text("terminal_list.json"))
+        target = panes[2]["id"]
+        for source in ("screen-unavailable", "stream"):
+            rc, text = self.main(FakeOrca(screens={target: self._stream_fallback(source)}))
+            doc = json.loads(text)
+            self.assertEqual(rc, 2, source)
+            self.assertEqual(doc["status"], "unknown", source)
+            self.assertEqual(len(doc["errors"]), 1, source)
+            self.assertIn(target, doc["errors"][0])
+            self.assertIn(source, doc["errors"][0])
+            by_id = {p["pane_id"]: p for p in doc["panes"]}
+            self.assertFalse(by_id[target]["read"], source)
+            self.assertIsNone(by_id[target]["unchanged_min"], source)
+            self.assertEqual(sum(1 for p in doc["panes"] if p["read"]), 4, source)
+
+    def test_a_read_that_does_not_say_it_is_a_screen_is_not_an_all_clear(self):
+        panes, _ = D.parse_list(fixture_text("terminal_list.json"))
+        rc, text = self.main(FakeOrca(screens={panes[0]["id"]: self._stream_fallback(None)}))
+        doc = json.loads(text)
+        self.assertEqual((rc, doc["status"]), (2, "unknown"))
+        self.assertIn(panes[0]["id"], doc["errors"][0])
+
+    def test_output_stream_fallback_table_says_unknown(self):
+        panes, _ = D.parse_list(fixture_text("terminal_list.json"))
+        fake = FakeOrca(screens={panes[2]["id"]: self._stream_fallback("screen-unavailable")})
+        rc, text = self.main(fake, extra=["--table"])
+        self.assertEqual(rc, 2)
+        self.assertIn("UNKNOWN", text)
+        self.assertNotIn("no flags", text)
+        self.assertIn("4 panes read", text)
+
+    def test_output_stream_fallback_raises_no_screen_flag_and_keeps_the_clock(self):
+        panes, _ = D.parse_list(fixture_text("terminal_list.json"))
+        target = panes[2]["id"]
+        self.main(FakeOrca(), now=NOW - 71 * 60)
+        with open(self.state) as f:
+            before = json.load(f)["panes"][target]
+        # the stream text ends in a y/n question; read as a screen it would be a prompt
+        doc = json.loads(self._stream_fallback("screen-unavailable"))
+        doc["result"]["terminal"]["tail"] = ["Continue? [y/N] "]
+        rc, text = self.main(FakeOrca(screens={target: json.dumps(doc)}))
+        out = json.loads(text)
+        self.assertEqual(rc, 2)
+        self.assertEqual([f["pane_id"] for f in out["flags"] if f["pane_id"] == target], [])
+        self.assertEqual(len(out["flags"]), 4)
+        with open(self.state) as f:
+            self.assertEqual(json.load(f)["panes"][target], before)
+
     def test_empty_pane_list_is_a_clean_read(self):
         doc = json.loads(fixture_text("terminal_list.json"))
         doc["result"]["terminals"] = []

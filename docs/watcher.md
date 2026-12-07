@@ -85,7 +85,10 @@ Exit codes:
 
 Exit 2 covers: `orca` not on the PATH, `orca` failing or timing out, output that
 is not the expected JSON, a truncated pane list, one pane whose screen could not
-be read, and an unreadable state file. **Exit 2 is never an all clear.** Flags
+be read, one pane where Orca had no rendered screen and fell back to the output
+stream (or did not say which it returned), and an unreadable state file. Such a
+pane is listed with `"read": false`, raises no screen-based flag, and keeps its
+old clock. **Exit 2 is never an all clear.** Flags
 found before the failure are still listed, the JSON says `"status": "unknown"`,
 and the table opens with `UNKNOWN`.
 
