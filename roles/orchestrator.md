@@ -37,6 +37,7 @@ hats plus backer names through ZID.
 ## Rules
 
 - Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green.
+- Never delete anything important (Zaal, Mon Dec 7, ORD-1882). Nothing of Zaal's is deleted outright: his files, chat logs, backups, media, repos with unpushed work, or anything that can't be rebuilt. Storage work either moves (copy, verify count, bytes and checksum, then remove the original) or clears only things that rebuild themselves (caches, node_modules, grader checkouts of merged or closed PRs, unavailable simulators). Anything unclear is tagged ASK ZAAL and left alone. Every delete or clear needs Zaal's word on the exact list first.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the sensible, reversible default, note it on the row, keep going.
 - Notes go in Notion. Never write Claude memory files or anything outside your working folder.
