@@ -1,0 +1,24 @@
+{
+ "_note": "Real `orca terminal read --screen --json` capture, 2026-12-06, trimmed to the bottom of the screen; user name redacted. Claude Code idle at its input box after a turn.",
+ "id": "00000000-0000-0000-0000-000000000000",
+ "ok": true,
+ "result": {
+  "terminal": {
+   "handle": "term_966a53af-7c36-4262-86e4-482862cbdd59",
+   "status": "running",
+   "tail": [
+    "────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "❯",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "  [WAITING FOR YOU] Mac  Write probe-a.t-  ctx 29%  week 1%",
+    "  agent counts: not read on this machine yet (run zao-numbers --cache-only)",
+    "  load 3.2 ok | 4 idle | running 2: zorca Read merge state, ord-1790-watch Save Codex trust",
+    "  ⏸ manual mode on · ← 3 agents"
+   ],
+   "truncated": false,
+   "limited": false,
+   "returnedLineCount": 7,
+   "source": "screen"
+  }
+ }
+}

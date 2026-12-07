@@ -1,0 +1,23 @@
+{
+ "_note": "Real `orca terminal read --screen --json` capture, 2026-12-06, trimmed to the bottom of the screen; user name redacted. Codex with its turn timer running; the answer text above is replaced with one neutral line.",
+ "id": "00000000-0000-0000-0000-000000000000",
+ "ok": true,
+ "result": {
+  "terminal": {
+   "handle": "term_fb55c200-2af9-4649-a49b-b84c7cb7e386",
+   "status": "running",
+   "tail": [
+    "• The status command is recorded as a passive note.",
+    "• Working (43m 09s • esc to interrupt)",
+    "  └ Tip: Use /fork to branch the current chat into a new thread.",
+    "› Ask Codex to do anything",
+    "  GPT-6-Luna medium · ~/orca/workspaces/ZAO OS V1/orchestrator3 · Send task status",
+    "  ? for shortcuts"
+   ],
+   "truncated": true,
+   "limited": false,
+   "returnedLineCount": 6,
+   "source": "screen"
+  }
+ }
+}
