@@ -1,0 +1,7 @@
+{
+  "enabledPlugins": {
+    "superpowers@claude-plugins-official": false,
+    "connect-apps@awesome-claude-plugins": false
+  },
+  "allowedMcpServers": [{ "serverUrl": "https://mcp.notion.com/*" }]
+}
