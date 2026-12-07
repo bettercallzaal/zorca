@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""zorca watcher, part 1 of 3: the read-only detector (ORD-1790).
+
+Lists every Orca pane, reads each rendered screen, and reports panes that look
+stuck or idle. No model call. Python 3 standard library only, so the same file
+runs on macOS and Windows.
+
+STRICTLY READ ONLY. This program:
+  - runs exactly three commands: `orca terminal list --json`,
+    `orca terminal read --terminal <id> --screen --json`, and on macOS
+    `pmset -g batt`;
+  - never types keys or text into a pane, never answers a prompt, never
+    closes, creates or renames anything;
+  - never calls a model and never opens a network connection;
+  - writes one file: its own state file, outside the repo.
+
+Flags: APPROVAL_WAIT, NO_OUTPUT, OLD_CHILD, DUPLICATE_JOB, CONTEXT_HIGH,
+ON_BATTERY. See docs/watcher.md.
+
+Exit codes: 0 = read everything, no flags. 1 = at least one flag.
+2 = the check could not run or could not read everything (orca missing,
+unreadable output, a pane with no rendered screen, unreadable state).
+Exit 2 is never "all clear".
+
+The per-pane verdict shape (look at one event, return a verdict, let the
+caller decide what to do) follows watch() in src/supervisor.ts of
+bettercallzaal/hermes-orchestrator (MIT). No code is copied from it.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+DEFAULTS = {
+    "approval_min": 5,     # APPROVAL_WAIT: prompt on screen for over this many minutes
+    "no_output_min": 70,   # NO_OUTPUT: screen unchanged for over this many minutes
+    "child_min": 120,      # OLD_CHILD: subagent or background shell older than this
+    "context_pct": 80,     # CONTEXT_HIGH: status line shows context over this percent
+}
+STATE_VERSION = 1
+PROMPT_WINDOW = 25         # only the bottom of the screen can hold a live prompt
+STATUS_WINDOW = 8          # the status line lives in the last few lines
+
+
+class CannotRun(Exception):
+    """The check could not read what it needs. Always ends in exit 2."""
+
+
+# ---------------------------------------------------------------- parsing
+
+def _json(text, what):
+    try:
+        doc = json.loads(text)
+    except (ValueError, TypeError):
+        raise CannotRun("%s: output is not JSON" % what)
+    if not isinstance(doc, dict) or doc.get("ok") is not True or not isinstance(doc.get("result"), dict):
+        raise CannotRun("%s: unexpected JSON shape" % what)
+    return doc["result"]
+
+
+def parse_list(text):
+    """`orca terminal list --json` -> (panes, omitted host selectors)."""
+    result = _json(text, "orca terminal list")
+    rows = result.get("terminals")
+    if not isinstance(rows, list):
+        raise CannotRun("orca terminal list: no terminals array")
+    if result.get("truncated"):
+        raise CannotRun("orca terminal list: the list was truncated, so not every pane was read")
+    panes = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("handle"), str) or not row["handle"]:
+            raise CannotRun("orca terminal list: a terminal row has no handle")
+        last = row.get("lastOutputAt")
+        panes.append({
+            "id": row["handle"],
+            "title": row.get("title") or "",
+            "cwd": row.get("worktreePath") or "",
+            "agent": row.get("agentIdentity") or None,
+            "orphaned": bool(row.get("orphaned")),
+            "connected": row.get("connected") is not False,
+            "last_output_at": last / 1000.0 if isinstance(last, (int, float)) else None,
+        })
+    scope = result.get("hostScope") if isinstance(result.get("hostScope"), dict) else {}
+    omitted = [h.get("selector") or h.get("hostId") or "?"
+               for h in scope.get("omittedHostSelectors") or [] if isinstance(h, dict)]
+    return panes, omitted
+
+
+def parse_screen(text):
+    """`orca terminal read --screen --json` -> (screen lines, source)."""
+    term = _json(text, "orca terminal read").get("terminal")
+    if not isinstance(term, dict) or "tail" not in term:
+        raise CannotRun("orca terminal read: no terminal.tail")
+    tail = term["tail"]
+    if isinstance(tail, str):
+        tail = tail.split("\n")
+    if not isinstance(tail, list) or not all(isinstance(l, str) for l in tail):
+        raise CannotRun("orca terminal read: terminal.tail is not text")
+    return tail, term.get("source") or "unknown"
+
+
+def parse_battery(text):
+    """`pmset -g batt` output -> "AC", "BATTERY" or "UNKNOWN"."""
+    m = re.search(r"Now drawing from '([^']+)'", text or "")
+    if not m:
+        return "UNKNOWN"
+    if m.group(1) == "Battery Power":
+        return "BATTERY"
+    if m.group(1) == "AC Power":
+        return "AC"
+    return "UNKNOWN"
+
+
+def battery_state(run, platform):
+    """Power source on macOS. Every other system is UNKNOWN, never false."""
+    if platform != "darwin":
+        return "UNKNOWN"
+    try:
+        rc, out = run(["pmset", "-g", "batt"], 10)
+    except (OSError, subprocess.SubprocessError):
+        return "UNKNOWN"
+    return parse_battery(out) if rc == 0 else "UNKNOWN"
+
+
+# ---------------------------------------------------------------- screen readers
+
+def _trim(lines):
+    out = [l.rstrip() for l in lines]
+    while out and not out[-1]:
+        out.pop()
+    return out
+
+
+def _is_rule(line):
+    s = line.strip()
+    return len(s) >= 20 and sum(1 for c in s if c in "─━") >= 0.8 * len(s)
+
+
+def stable_lines(lines):
+    """The screen minus the status region under the last horizontal rule.
+
+    Claude Code repaints a status line (load, clock, other panes) under its
+    input box even when the pane is idle; hashing it would make every idle
+    pane look busy.
+    """
+    out = _trim(lines)
+    for i in range(len(out) - 1, max(len(out) - STATUS_WINDOW - 1, -1), -1):
+        if _is_rule(out[i]):
+            return out[:i + 1]
+    return out
+
+
+def screen_hash(lines):
+    return hashlib.sha256("\n".join(stable_lines(lines)).encode("utf-8")).hexdigest()[:16]
+
+
+_OPTION = re.compile(r"^\s*(?:([❯›>])\s*)?(\d)\.\s+\S")
+_INPUT_BOX = re.compile(r"^\s*[❯›](?!\s*\d\.\s)")
+_YES_NO = re.compile(r"[\(\[]\s*y(?:es)?\s*/\s*n(?:o)?\s*[\)\]]\s*[?:]?\s*$", re.I)
+
+
+def find_prompt(lines):
+    """A live approval or question prompt at the bottom of the screen, or None.
+
+    Returns {"kind", "text", "sig"}. A menu counts only when it has a cursor on
+    one of at least two numbered options, sits in the last few lines, and has
+    no input box under it (an input box below means it was already answered).
+    """
+    out = [l for l in _trim(lines) if l.strip()]
+    if not out:
+        return None
+    win = out[-PROMPT_WINDOW:]
+    opts = [(i, m) for i, m in ((i, _OPTION.match(l)) for i, l in enumerate(win)) if m]
+    if len(opts) >= 2 and any(m.group(1) for _, m in opts):
+        first, last = opts[0][0], opts[-1][0]
+        # walk back to the start of the menu the last option belongs to
+        for (i, m), (j, _) in zip(reversed(opts[:-1]), reversed(opts[1:])):
+            if j - i > 4:
+                break
+            first = i
+        below = win[last + 1:]
+        live = len(below) <= 4 and not any(_INPUT_BOX.match(l) for l in below)
+        if live and any(m.group(1) for i, m in opts if i >= first):
+            body = "\n".join(win[max(first - 8, 0):])
+            cursor = next(m.group(1) for i, m in opts if i >= first and m.group(1))
+            if "Trust this folder" in body:
+                kind = "codex_trust"
+            elif "Would you like to run" in body or "enter to confirm" in body.lower():
+                kind = "codex_approval"
+            elif "Do you want to" in body:
+                kind = "claude_permission"
+            elif "Enter to select" in body:
+                kind = "claude_question"
+            else:
+                kind = "codex_menu" if cursor == "›" else "menu"
+            question = next((l.strip() for l in reversed(win[max(first - 8, 0):first])
+                             if l.rstrip().endswith("?") or "? " in l), win[first].strip())
+            sig_src = kind + "\n" + question + "\n" + "\n".join(win[i].strip() for i, _ in opts if i >= first)
+            return {"kind": kind, "text": question[:100],
+                    "sig": hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:16]}
+    if _YES_NO.search(out[-1]):
+        text = out[-1].strip()
+        return {"kind": "yes_no", "text": text[:100],
+                "sig": hashlib.sha256(("yes_no\n" + text).encode("utf-8")).hexdigest()[:16]}
+    return None
+
+
+_CTX_USED = re.compile(r"\bctx\s+(\d{1,3})%|(\d{1,3})%\s+context\s+used", re.I)
+_CTX_LEFT = re.compile(r"(\d{1,3})%\s+context\s+left|context\s+left[^%\d]*?(\d{1,3})%", re.I)
+
+
+def context_pct(lines):
+    """Context used, in percent, from the status line; None when not shown."""
+    for line in reversed(_trim(lines)[-STATUS_WINDOW:]):
+        m = _CTX_USED.search(line)
+        if m:
+            return min(int(m.group(1) or m.group(2)), 100)
+        m = _CTX_LEFT.search(line)
+        if m:
+            return max(100 - int(m.group(1) or m.group(2)), 0)
+    return None
+
+
+_CHILD = re.compile(r"\b(?:sub-?)?agents?\b|\bbackground\b|\bshell\b|\bbash\b", re.I)
+_RUNNING = re.compile(r"\brunning\b", re.I)
+_AGE = re.compile(r"\b(\d+)\s*h(?:ours?|rs?)?\b(?:\s*(\d+)\s*m(?:in(?:ute)?s?)?\b)?|\b(\d+)\s*m(?:in(?:ute)?s?)?\b", re.I)
+
+
+def old_children(lines, min_minutes):
+    """Rows that name a running subagent or background shell older than min_minutes.
+
+    Returns [(minutes, row text)]. A row counts only when it names the child,
+    says it is running, and carries an age. The status region is skipped.
+    """
+    found = []
+    for line in stable_lines(lines):
+        if not (_CHILD.search(line) and _RUNNING.search(line)):
+            continue
+        ages = [int(m.group(1)) * 60 + int(m.group(2) or 0) if m.group(1) else int(m.group(3))
+                for m in _AGE.finditer(line)]
+        if ages and max(ages) > min_minutes:
+            found.append((max(ages), line.strip()[:100]))
+    return found
+
+
+# ---------------------------------------------------------------- evaluation
+
+def _minutes(now, since):
+    return round(max(now - since, 0) / 60.0, 1)
+
+
+def _norm_title(title):
+    return re.sub(r"\s+", " ", re.sub(r"^[^\w\[(]+", "", title or "")).strip().lower()
+
+
+def evaluate(panes, prev, now, th, battery):
+    """Pure. (panes with screens, previous state, clock, thresholds, battery)
+    -> (flags, new state, pane summaries).
+
+    A pane whose "screen" is None could not be read: its old state is carried
+    forward and it raises no screen-based flag.
+    """
+    prev_panes = prev.get("panes") if isinstance(prev.get("panes"), dict) else {}
+    prev_dups = prev.get("dups") if isinstance(prev.get("dups"), dict) else {}
+    flags, summaries = [], []
+    state = {"version": STATE_VERSION, "panes": {}, "dups": {}}
+
+    def flag(name, pane, what, minutes, **extra):
+        f = {"flag": name, "pane_id": pane["id"] if pane else None,
+             "title": pane["title"] if pane else None, "what": what, "minutes": minutes}
+        f.update(extra)
+        flags.append(f)
+
+    for p in panes:
+        old = prev_panes.get(p["id"]) if isinstance(prev_panes.get(p["id"]), dict) else {}
+        summ = {"pane_id": p["id"], "title": p["title"], "cwd": p["cwd"], "agent": p["agent"],
+                "orphaned": p["orphaned"], "connected": p["connected"], "read": p["screen"] is not None,
+                "unchanged_min": None, "prompt": None, "prompt_min": None, "context_pct": None}
+        if p.get("last_output_at"):
+            summ["last_output_min"] = _minutes(now, p["last_output_at"])
+        summaries.append(summ)
+        if p["screen"] is None:
+            if old:
+                state["panes"][p["id"]] = old
+            continue
+        lines = p["screen"]
+        entry = {"hash": screen_hash(lines)}
+        entry["since"] = old["since"] if old.get("hash") == entry["hash"] and "since" in old else now
+        unchanged = _minutes(now, entry["since"])
+        summ["unchanged_min"] = unchanged
+        if now - entry["since"] > th["no_output_min"] * 60:
+            state_word = "orphaned pane" if p["orphaned"] else ("%s pane" % p["agent"] if p["agent"] else "shell pane")
+            flag("NO_OUTPUT", p, "%s, screen unchanged" % state_word, unchanged)
+
+        prompt = find_prompt(lines)
+        if prompt:
+            same = old.get("prompt") == prompt["sig"] and "prompt_since" in old
+            entry["prompt"], entry["prompt_since"] = prompt["sig"], old["prompt_since"] if same else now
+            waited = _minutes(now, entry["prompt_since"])
+            summ["prompt"], summ["prompt_min"] = prompt["kind"], waited
+            if now - entry["prompt_since"] > th["approval_min"] * 60:
+                flag("APPROVAL_WAIT", p, "%s: %s" % (prompt["kind"], prompt["text"]), waited)
+
+        for age, row in old_children(lines, th["child_min"]):
+            flag("OLD_CHILD", p, row, age)
+
+        pct = context_pct(lines)
+        summ["context_pct"] = pct
+        if pct is not None and pct > th["context_pct"]:
+            entry["ctx_since"] = old.get("ctx_since", now)
+            flag("CONTEXT_HIGH", p, "context at %d percent" % pct, _minutes(now, entry["ctx_since"]))
+        state["panes"][p["id"]] = entry
+
+    # DUPLICATE_JOB: only live agent panes count; an agent and a plain shell in
+    # one folder is normal, two agents there is two jobs on one tree.
+    live = [p for p in panes if p["agent"] and p["connected"] and not p["orphaned"]]
+    groups, seen = {}, set()
+    for kind, key_of in (("folder", lambda p: p["cwd"]), ("title", lambda p: _norm_title(p["title"]))):
+        for p in live:
+            if key_of(p):
+                groups.setdefault((kind, key_of(p)), []).append(p)
+    for (kind, key), members in groups.items():
+        ids = tuple(m["id"] for m in members)
+        if len(members) < 2 or ids in seen:
+            continue
+        seen.add(ids)
+        skey = "%s:%s" % (kind, key)
+        state["dups"][skey] = prev_dups.get(skey, now) if isinstance(prev_dups.get(skey, now), (int, float)) else now
+        flag("DUPLICATE_JOB", members[0], "%d agent panes with the same %s: %s" % (len(members), kind, key),
+             _minutes(now, state["dups"][skey]), other_panes=list(ids[1:]))
+
+    if battery == "BATTERY":
+        since = prev.get("battery_since")
+        state["battery_since"] = since if isinstance(since, (int, float)) else now
+        flag("ON_BATTERY", None, "the Mac is on battery power", _minutes(now, state["battery_since"]))
+    return flags, state, summaries
+
+
+# ---------------------------------------------------------------- state file
+
+def default_state_path():
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    else:
+        base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "zorca-watcher", "state.json")
+
+
+def _repo_root():
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+
+def _inside(path, root):
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:      # different drives on Windows
+        return False
+
+
+def load_state(path):
+    """{} when there is no state yet. CannotRun when a state file is unreadable."""
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        raise CannotRun("state file %s is unreadable; durations restart from zero this run" % path)
+    if not isinstance(doc, dict) or doc.get("version") != STATE_VERSION:
+        raise CannotRun("state file %s has an unknown shape; durations restart from zero this run" % path)
+    return doc
+
+
+def save_state(path, state):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- output
+
+def table(doc):
+    head = "zorca watcher detect  %s  %d panes read  battery %s" % (
+        doc["checked_at"], sum(1 for p in doc["panes"] if p["read"]), doc["battery"])
+    out = []
+    if doc["status"] == "unknown":
+        out.append("UNKNOWN: the check could not read everything. This is not an all clear.")
+        out.extend("  error: %s" % e for e in doc["errors"])
+    out.append(head)
+    out.extend("  note: %s" % w for w in doc["warnings"])
+    if doc["flags"]:
+        out.append("%-14s %7s  %-13s  %-38s  %s" % ("FLAG", "MIN", "PANE", "TITLE", "WHAT"))
+        for f in doc["flags"]:
+            out.append("%-14s %7s  %-13s  %-38s  %s" % (
+                f["flag"], ("%g" % f["minutes"]), (f["pane_id"] or "-")[:13],
+                (f["title"] or "-")[:38], f["what"]))
+    elif doc["status"] == "ok":
+        out.append("no flags")
+    else:
+        out.append("flags: none in the part that could be read")
+    return "\n".join(out) + "\n"
+
+
+def _run(argv, timeout):
+    done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                          encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+    return done.returncode, done.stdout
+
+
+def main(argv=None, run=None, which=None, now=None, platform=None, out=None):
+    ap = argparse.ArgumentParser(prog="detect", description="Read-only detector for stuck or idle Orca panes.")
+    ap.add_argument("--table", action="store_true", help="print a short human table instead of JSON")
+    ap.add_argument("--state", default=None, help="state file path (default: %s)" % default_state_path())
+    ap.add_argument("--orca", default="orca", help="orca CLI name or path")
+    ap.add_argument("--timeout", type=float, default=30, help="seconds allowed per orca command")
+    ap.add_argument("--approval-min", type=float, default=DEFAULTS["approval_min"])
+    ap.add_argument("--no-output-min", type=float, default=DEFAULTS["no_output_min"])
+    ap.add_argument("--child-min", type=float, default=DEFAULTS["child_min"])
+    ap.add_argument("--context-pct", type=float, default=DEFAULTS["context_pct"])
+    args = ap.parse_args(argv)
+    run, which = run or _run, which or shutil.which
+    out = out or sys.stdout
+    clock = (now or time.time)()
+    platform = platform or sys.platform
+    th = {k: getattr(args, k) for k in DEFAULTS}
+    state_path = os.path.abspath(args.state or default_state_path())
+
+    doc = {"tool": "zorca-watcher-detect", "version": 1,
+           "checked_at": datetime.datetime.fromtimestamp(clock, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+           "platform": platform, "status": "unknown", "exit_code": 2, "battery": "UNKNOWN",
+           "thresholds": th, "state_file": state_path, "omitted_hosts": [],
+           "errors": [], "warnings": [], "flags": [], "panes": []}
+
+    def finish():
+        if doc["errors"]:
+            doc["status"], doc["exit_code"] = "unknown", 2
+        elif doc["flags"]:
+            doc["status"], doc["exit_code"] = "flags", 1
+        else:
+            doc["status"], doc["exit_code"] = "ok", 0
+        out.write(table(doc) if args.table else json.dumps(doc, indent=1, ensure_ascii=False) + "\n")
+        return doc["exit_code"]
+
+    def orca(*rest):
+        try:
+            rc, text = run([orca_path] + list(rest), args.timeout)
+        except subprocess.TimeoutExpired:
+            raise CannotRun("orca %s: no answer within %g seconds" % (" ".join(rest[:2]), args.timeout))
+        except (OSError, subprocess.SubprocessError) as e:
+            raise CannotRun("orca %s: could not run (%s)" % (" ".join(rest[:2]), e))
+        if rc != 0:
+            raise CannotRun("orca %s: exit %s" % (" ".join(rest[:2]), rc))
+        return text
+
+    if _inside(state_path, _repo_root()):
+        doc["errors"].append("state file %s is inside the repo; pick a path outside it" % state_path)
+        return finish()
+    orca_path = which(args.orca)
+    if not orca_path:
+        doc["errors"].append("orca CLI not found on PATH (looked for %r)" % args.orca)
+        return finish()
+    try:
+        panes, doc["omitted_hosts"] = parse_list(orca("terminal", "list", "--limit", "1000", "--json"))
+    except CannotRun as e:
+        doc["errors"].append(str(e))
+        return finish()
+    if doc["omitted_hosts"]:
+        doc["warnings"].append("panes on other hosts are not covered by this run: %s" % ", ".join(doc["omitted_hosts"]))
+
+    for p in panes:
+        p["screen"] = None
+        try:
+            p["screen"], source = parse_screen(orca("terminal", "read", "--terminal", p["id"], "--screen", "--json"))
+        except CannotRun as e:
+            doc["errors"].append("pane %s (%s): %s" % (p["id"], p["title"], e))
+            continue
+        if source != "screen":
+            # Accumulated output is not what the pane shows: prompt and
+            # unchanged-screen checks on it prove nothing, so the pane counts
+            # as unread and the run cannot be an all clear.
+            p["screen"] = None
+            doc["errors"].append("pane %s (%s): no rendered screen (source %s), so it was not checked"
+                                 % (p["id"], p["title"], source))
+    try:
+        prev = load_state(state_path)
+    except CannotRun as e:
+        doc["errors"].append(str(e))
+        prev = {}
+    doc["battery"] = battery_state(run, platform)
+    doc["flags"], state, doc["panes"] = evaluate(panes, prev, clock, th, doc["battery"])
+    try:
+        save_state(state_path, state)
+    except OSError as e:
+        doc["errors"].append("could not write state file %s (%s); durations will not grow" % (state_path, e))
+    return finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

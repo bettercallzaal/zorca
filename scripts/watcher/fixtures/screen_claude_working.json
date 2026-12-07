@@ -1,0 +1,26 @@
+{
+ "_note": "Real `orca terminal read --screen --json` capture, 2026-12-06, trimmed to the bottom of the screen; user name redacted. Claude Code mid-turn; the tool-call lines above the spinner are replaced with one neutral line.",
+ "id": "00000000-0000-0000-0000-000000000000",
+ "ok": true,
+ "result": {
+  "terminal": {
+   "handle": "term_04716078-94e4-4160-be98-5b5aad593c5c",
+   "status": "running",
+   "tail": [
+    "  Reading rendered screens of three panes and printing their bottoms",
+    "✻ Bloviating… (1m 1s · ↓ 5.2k tokens)",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "❯",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "  [WORKING] Mac  ORD-1790 watche-  ctx 35%  week 1%",
+    "  agent counts: not read on this machine yet (run zao-numbers --cache-only)",
+    "  load 3.2 ok | 2 idle | running 1: ord-1790-watch Read hermes supervis | away 11m",
+    "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 3 agents"
+   ],
+   "truncated": false,
+   "limited": false,
+   "returnedLineCount": 9,
+   "source": "screen"
+  }
+ }
+}
