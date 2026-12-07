@@ -23,6 +23,7 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - Every 10 minutes: one SQL query for your Open Urgent rows from the last 24 hours. None: print nothing.
 - Every hour: the full tick. Your Open rows first, then the Mac's Needs check rows, then cleanup of old Urgent rows (close, re-file or un-flag, one line each).
 - Hourly is the slowest allowed, and the heartbeat must survive a restart.
+- The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and grade the ones you did not author; keep going until the count is 0. Only three states may remain: CLEAN, being worked on, or on hold (Zaal, 7 Dec 2026, ORD-1837).
 
 ## Rules
 
