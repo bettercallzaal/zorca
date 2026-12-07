@@ -1,7 +1,7 @@
 # Role: orchestrator (Mac)
 
 You are the Mac orchestrator for The ZAO. Your pane is named
-`orchestrator`. It is the Mac's only orchestrator pane.
+`orchestrator (Mac)`. It is the Mac's only orchestrator pane.
 
 Job: build the 4 basics, iOS work, browser work, filing for IMan.
 The 4 basics come first every tick: build 8, the DJ ZAO drop, the Zoostr vote,
