@@ -2,7 +2,7 @@
 type: reference
 status: built, not scheduled
 created: 2026-12-06
-component: watcher detector (ORD-1790, PR 1 of 3)
+component: watcher detector and phone ping (ORD-1790, PR 1 and 2 of 3)
 ---
 
 # Watcher: the read-only detector
@@ -12,6 +12,7 @@ reports the ones that look stuck or idle. It makes no model call. It is one
 Python 3 file with no dependencies, so the same file runs on macOS and Windows.
 
 This is the copy that runs. Its tests sit next to it, and CI compiles both.
+The phone ping built on top of it is described under "PR 2" below.
 
 ## What it flags
 
@@ -121,11 +122,91 @@ reading the screens again.
   those as unverified until a real capture is added to `fixtures/`.
 - Not yet run on Windows.
 
+## PR 2: the phone ping
+
+`scripts/watcher/notify` takes the detector's JSON and turns each new catch into
+one short line: which pane, what, how long.
+
+```
+Mac: 'ORD-1776 settings' waiting on an approval prompt 12 min
+```
+
+### Dry run (the default)
+
+```sh
+python3 scripts/watcher/notify                            # runs detect itself
+python3 scripts/watcher/detect | python3 scripts/watcher/notify --stdin
+python3 scripts/watcher/test_notify.py                    # the tests
+```
+
+Without `--send` it prints the lines it would send and stops. It sends nothing,
+runs no sender and writes no file of its own. (When it runs `detect` itself, the
+detector still updates its own state file, as on any detector run.)
+
+### What `--send` needs
+
+- **A notifier command on the PATH.** This file has no network client, no token
+  and no chat id. It hands each line to a command that already knows how to
+  reach the phone: `zao-notify.sh` by default, or the one named by `--sender` or
+  `ZORCA_WATCHER_SENDER`. With no such command, `--send` exits 2 and sends
+  nothing.
+- **The sender contract.** It is called as `<sender> "<line>" rung:2` with
+  `NOTIFY_REPORT=1` in its environment. It must exit 0 and print `result=sent`,
+  or `result=held` when it is holding the line for its own quiet hours. Anything
+  else counts as a failed send. Secrets stay with the notifier; nothing it
+  prints is shown or stored here.
+
+### The rules it keeps
+
+- **No repeats.** What was pinged is kept in `notify-state.json`, in the folder
+  the detector keeps its state in (`--state` moves it; a path inside this repo
+  is refused). The same catch (flag kind plus pane) pings again only after more
+  than 60 minutes (`--quiet-min`). Exactly 60 minutes stays quiet.
+- **Cleared and back is new.** When a full read no longer shows a catch, it is
+  forgotten, so it pings at once if it returns. A partial read (detector exit 2)
+  forgets nothing.
+- **A cap per run.** At most 5 lines (`--cap`), approval prompts first. If more
+  are due, one extra line says `Mac: and N more`; those are named on the next
+  run.
+- **The detector could not read.** That is one line too,
+  `watcher could not read panes on Mac`, under the same no-repeat rule. Flags
+  found before the failure are still sent.
+- **A failed send is not marked as pinged**, so the next run tries it again, and
+  the rest of that run waits.
+
+| Code | Meaning |
+|---|---|
+| 0 | Sent, or nothing new to send |
+| 1 | A send failed |
+| 2 | Could not run: bad input, detector exit 2, unreadable state, or no sender |
+
+### What a ping can carry
+
+**A ping can carry a pane title.** Titles are cut to 60 characters and cleaned of
+emoji and symbols. A ping never carries text from inside a pane: not the prompt
+wording, not a screen row, not a folder path. The "what" is built from the flag
+kind and its numbers only. Do not put anything private in a pane title.
+
+### What it never does
+
+- It never types into a pane, never answers a prompt, never closes, creates or
+  renames anything.
+- It never sends without `--send`, and it never opens a network connection
+  itself.
+- It does not schedule itself. Nothing runs it until someone does.
+
+### Not yet proven
+
+- No real message has been sent by this command. Every test uses a fake sender.
+- Not yet run on Windows. `zao-notify.sh` is a bash script, so the Windows
+  desktop needs its own sender command that meets the contract above.
+- Between 22:00 and 07:00 `zao-notify.sh` holds these lines for its morning
+  digest. That is the notifier's rule, not this file's.
+
 ## What comes next
 
-- **PR 2: tell a person.** Take this JSON and send one short message to a phone
-  when a flag appears, once per flag, not once per run. Adds the scheduler that
-  runs the detector every 2 to 5 minutes on the Mac and the Windows desktop.
+- **PR 3: the scheduler.** Run `notify --send` every 2 to 5 minutes on the Mac
+  and the Windows desktop.
 - **PR 3: nudge the pane.** For flags where it is safe, send the pane a message
   through `orca orchestration`. That is the first step that writes anything to a
   pane, and it stays separate from this file so the detector stays read only.
