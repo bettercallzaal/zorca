@@ -19,7 +19,8 @@ ON_BATTERY. See docs/watcher.md.
 
 Exit codes: 0 = read everything, no flags. 1 = at least one flag.
 2 = the check could not run or could not read everything (orca missing,
-unreadable output, unreadable state). Exit 2 is never "all clear".
+unreadable output, a pane with no rendered screen, unreadable state).
+Exit 2 is never "all clear".
 
 The per-pane verdict shape (look at one event, return a verdict, let the
 caller decide what to do) follows watch() in src/supervisor.ts of
@@ -483,8 +484,12 @@ def main(argv=None, run=None, which=None, now=None, platform=None, out=None):
             doc["errors"].append("pane %s (%s): %s" % (p["id"], p["title"], e))
             continue
         if source != "screen":
-            doc["warnings"].append("pane %s (%s): no rendered screen (source %s), read from the output stream"
-                                   % (p["id"], p["title"], source))
+            # Accumulated output is not what the pane shows: prompt and
+            # unchanged-screen checks on it prove nothing, so the pane counts
+            # as unread and the run cannot be an all clear.
+            p["screen"] = None
+            doc["errors"].append("pane %s (%s): no rendered screen (source %s), so it was not checked"
+                                 % (p["id"], p["title"], source))
     try:
         prev = load_state(state_path)
     except CannotRun as e:
