@@ -2,7 +2,7 @@
 type: reference
 status: built, not scheduled
 created: 2026-12-06
-component: watcher detector and phone ping (ORD-1790, PR 1 and 2 of 3)
+component: watcher detector, phone ping and nudge (ORD-1790, PR 1 to 3 of 3)
 ---
 
 # Watcher: the read-only detector
@@ -12,7 +12,8 @@ reports the ones that look stuck or idle. It makes no model call. It is one
 Python 3 file with no dependencies, so the same file runs on macOS and Windows.
 
 This is the copy that runs. Its tests sit next to it, and CI compiles both.
-The phone ping built on top of it is described under "PR 2" below.
+The phone ping built on top of it is described under "PR 2" below, and the
+nudge under "PR 3".
 
 ## What it flags
 
@@ -203,13 +204,138 @@ kind and its numbers only. Do not put anything private in a pane title.
 - Between 22:00 and 07:00 `zao-notify.sh` holds these lines for its morning
   digest. That is the notifier's rule, not this file's.
 
+## PR 3: the nudge
+
+`scripts/watcher/nudge` takes the same detector JSON and, only where it is safe,
+mails an idle standing-role agent pane the tick line from its role file.
+Everything else is left for the phone ping. It is the first part of the watcher
+that writes to a pane, so it is a separate file and the detector stays read
+only.
+
+### Dry run (the default)
+
+```sh
+python3 scripts/watcher/nudge                             # runs detect itself
+python3 scripts/watcher/detect | python3 scripts/watcher/nudge --stdin
+python3 -B scripts/watcher/test_nudge.py                  # the tests
+```
+
+Without `--send` it prints what it would send and to which pane, and stops. It
+sends nothing and writes no file of its own. It does read the screen of each
+pane it would nudge (`orca terminal read`), which changes nothing.
+
+```
+DRY RUN: nothing sent.
+would nudge: 'orchestrator (Mac)' NO_OUTPUT, text: Every hour at :27: the full tick. ...
+left for the phone: 'ORD-1778 rate limit' NO_OUTPUT (not a standing role)
+```
+
+### Which pane is nudged
+
+All of these must hold. One miss and the pane is left for the phone.
+
+- The detector flagged it `NO_OUTPUT` and nothing else. A pane with
+  `APPROVAL_WAIT`, `CONTEXT_HIGH`, `OLD_CHILD` or `DUPLICATE_JOB` is not nudged.
+- The detector read its rendered screen (`"read": true`) and saw no prompt on
+  it, flagged or not yet old enough to flag.
+- Orca says it holds an agent, is connected and is not orphaned. A shell pane is
+  never nudged.
+- **Its title maps to a standing role**, by two short lists and nothing fuzzy.
+  Case, extra spaces and a leading spinner are ignored.
+  - Whole title: `orchestrator`, `orchestrator (Mac)`, `coordinator`,
+    `coordinator (PC)`, `coordinator (Desktop)`.
+  - Opening words: a title that starts with `Mac orchestrator` is the
+    orchestrator, one that starts with `Desktop coordinator` is the
+    coordinator. The opening must end there or be followed by a space, so
+    `Mac orchestrator3` is no match.
+  - A role word in the middle of a title never matches: `grader for
+    orchestrator` is a worker pane.
+  - `--map "TITLE=ROLE"` adds one more whole title for a run.
+
+  A worker pane has no mapping, so a finished worker that sits flagged
+  `NO_OUTPUT` for 80 minutes is never nudged. If two panes claim one role,
+  neither is nudged. Do not give a worker pane a title that starts with
+  `Mac orchestrator` or `Desktop coordinator`.
+- **A fresh read of its screen, taken just before the send**, is a rendered
+  screen, shows no approval or question prompt, and shows an idle agent prompt:
+  an empty input box (or the Codex placeholder) with no `esc to interrupt`. A
+  box with typed text in it is not idle.
+- It was not nudged in the last 60 minutes (exactly 60 minutes still waits), and
+  fewer than 3 panes were nudged this run. The memory is `nudge-state.json`, in
+  the folder the detector keeps its state in (`--state` moves it; a path inside
+  this repo is refused). A failed send is not recorded, so the next run tries
+  again, and the rest of that run waits.
+- The detector answer is at most 10 minutes old.
+
+### The only text it can send
+
+A tick line: the one bullet under `## Loop` in `roles/orchestrator.md` or
+`roles/coordinator.md` that names "the full tick", without the bullet mark. It
+is read from the role file on each run, so rewording the role file rewords the
+nudge. A role file that is missing, or has no such bullet or two of them, gives
+no tick line; a pane of that role is not nudged, the run names the role file on
+stderr and exits 2. On a branch that does not hold `roles/` yet, that is every
+run with a fit pane.
+
+### How it sends
+
+It sends mail, it does not type. `orca terminal send --help` says: "To message
+another agent, use orca orchestration send; never type into its input." So the
+send is one command, built in one function (`orca_sender`), which refuses any
+text that is not one of those tick lines:
+
+```sh
+orca orchestration send --from <sender> --to <pane handle> --type handoff \
+  --subject "<tick line>" --body "<tick line>" --json
+```
+
+- **`--send` needs a sender identity**: the handle this watcher sends as, from
+  `--from <handle>` or `ZORCA_WATCHER_FROM`. With `--send` and no sender, it
+  exits 2 before reading anything and sends nothing. A dry run needs none.
+- Subject and body are both the tick line. Nothing else is put in the message.
+- A send counts only when orca exits 0 and its JSON says `"ok": true`.
+
+| Code | Meaning |
+|---|---|
+| 0 | Nudged, or nothing to nudge |
+| 1 | A send failed |
+| 2 | Could not run: bad or stale input, detector exit 2, unreadable state, no `orca`, `--send` with no sender identity, or a role file that is missing or has no tick line |
+
+On a detector exit 2 the panes that were read are still judged, and the run
+still exits 2.
+
+### What it never does
+
+- It never answers an approval or question prompt. It cannot send "y", "yes",
+  "allow", a number or a bare Enter: the send function runs nothing for them.
+- It never types into a pane. It never closes, creates or renames a pane, and
+  never sends an interrupt.
+- It never sends without `--send`, and never opens a network connection.
+- Its output lines carry the pane title and the flag only: no screen text, no
+  prompt wording, no folder path.
+- It does not schedule itself. Nothing runs it until someone does.
+
+### Not yet proven
+
+- **No real nudge has been sent.** Every test uses a fake sender or a fake
+  runner. The flags of `orca orchestration send` are taken from its `--help`
+  (Orca on the Mac, 6 Dec 2026); the shape of its JSON answer has not been seen.
+- **Whether the mail wakes the pane.** A standing pane outside a Run has to
+  receive mail addressed to its terminal handle and act on it. The help lists
+  `--to <run:id|dispatch:id|bot:name|legacy_handle>`; a pane handle is the last
+  kind. That it is delivered to an idle standing pane has not been seen.
+- **The message type.** `handoff` is chosen because the help says "to make one
+  act ... send a question or handoff", and a question asks for a reply the
+  watcher does not read. Not yet seen live.
+- **The cap of 3 cannot be reached today.** There are two standing roles and one
+  pane each, so a run nudges at most 2. The cap is tested with extra test roles.
+- The idle-prompt reader is proven on the Claude Code and Codex fixtures in
+  `fixtures/` only. Not yet run on Windows.
+
 ## What comes next
 
-- **PR 3: the scheduler.** Run `notify --send` every 2 to 5 minutes on the Mac
-  and the Windows desktop.
-- **PR 3: nudge the pane.** For flags where it is safe, send the pane a message
-  through `orca orchestration`. That is the first step that writes anything to a
-  pane, and it stays separate from this file so the detector stays read only.
+- **The scheduler.** Run `notify --send` every 2 to 5 minutes on the Mac and the
+  Windows desktop. `nudge --send` joins it only after a first supervised send.
 
 ## Credit
 
