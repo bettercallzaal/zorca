@@ -11,5 +11,5 @@ here is task state.
 Rules for this repo:
 
 - No keys, no `.env`, no personal data, no finance amounts. The repo is public.
-- Changes go by PR. Rule and prompt-only PRs self-merge once graded CLEAN with CI green.
+- Changes go by PR. Merges stay gated: a rule or prompt PR never self-merges. Once graded CLEAN with CI green it goes on Waiting on Zaal as a zao-merge line with its full 40-character head.
 - No emoji, no em dash.
