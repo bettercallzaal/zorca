@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Tests for scripts/watcher/pr-stall. Standard library only.
+
+Run from the repo root:  python3 -m unittest scripts/watcher/test_pr_stall.py -v
+
+No test touches the network or runs gh: input comes from fixture objects
+written to a temp file, or from a fake runner. Names and shas are synthetic.
+"""
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load():
+    loader = importlib.machinery.SourceFileLoader("pr_stall", os.path.join(HERE, "pr-stall"))
+    spec = importlib.util.spec_from_loader("pr_stall", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+P = _load()
+HEAD = "aaaa1111bbbb2222cccc3333dddd4444eeee5555"
+OLD = "9999888877776666555544443333222211110000"
+NOW = "2026-12-08T12:00:00Z"
+
+
+def ago(minutes):
+    import datetime
+    t = P.parse_time(NOW) - datetime.timedelta(minutes=minutes)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pr(number=1, title="fix thing", draft=False, head=HEAD, comments=None, push_age=120, commits=True, **extra):
+    d = {"repo": "acme/widgets", "number": number, "title": title, "isDraft": draft,
+         "headRefOid": head, "updatedAt": ago(push_age), "comments": comments or []}
+    if commits:
+        d["commits"] = [{"committedDate": ago(push_age + 500)}, {"committedDate": ago(push_age)}]
+    d.update(extra)
+    return d
+
+
+def cm(body, age=10):
+    return {"body": body, "createdAt": ago(age), "author": {"login": "seat"}}
+
+
+def run_main(prs, *extra):
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(prs, f)
+        path = f.name
+    try:
+        out, err = io.StringIO(), io.StringIO()
+        code = P.main(["--from-json", path, "--now", NOW] + list(extra), out=out, err=err)
+    finally:
+        os.unlink(path)
+    text = out.getvalue()
+    return code, (json.loads(text) if text.strip() else None), err.getvalue()
+
+
+def one_state(p, *extra):
+    code, res, _ = run_main([p], *extra)
+    return code, res
+
+
+class States(unittest.TestCase):
+    def test_waiting_on_grade(self):
+        code, res = one_state(pr())
+        self.assertEqual(code, 1)
+        f = res["flagged"][0]
+        self.assertEqual(f["state"], "WAITING_ON_GRADE")
+        self.assertEqual(f["head"], HEAD[:8])
+        self.assertEqual(f["age_source"], "commit")
+        self.assertEqual(f["age_minutes"], 120)
+        self.assertEqual(res["checked"], 1)
+
+    def test_needs_regrade_other_sha(self):
+        code, res = one_state(pr(comments=[cm("VERDICT: CLEAN at %s (checks ok)" % OLD[:12])]))
+        self.assertEqual(code, 1)
+        self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
+
+    def test_needs_regrade_no_sha(self):
+        code, res = one_state(pr(comments=[cm("VERDICT: CLEAN")]))
+        self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
+
+    def test_needs_work_no_move_uses_comment_age(self):
+        p = pr(push_age=500, comments=[cm("Verdict: NEEDS_WORK at %s" % HEAD[:10], age=90)])
+        code, res = one_state(p)
+        f = res["flagged"][0]
+        self.assertEqual(f["state"], "NEEDS_WORK_NO_MOVE")
+        self.assertEqual(f["age_minutes"], 90)
+        self.assertEqual(f["age_source"], "verdict")
+
+    def test_needs_work_recent_comment_not_flagged(self):
+        p = pr(push_age=500, comments=[cm("Verdict: NEEDS_WORK at %s" % HEAD[:10], age=10)])
+        self.assertEqual(one_state(p)[0], 0)
+
+    def test_latest_verdict_wins(self):
+        cs = [cm("VERDICT: NEEDS_WORK at %s" % HEAD[:10], age=200), cm("VERDICT: CLEAN at %s" % HEAD[:10], age=100)]
+        self.assertEqual(one_state(pr(comments=cs))[0], 0)
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=200), cm("VERDICT: NEEDS_WORK at %s" % HEAD[:10], age=100)]
+        self.assertEqual(one_state(pr(comments=cs))[1]["flagged"][0]["state"], "NEEDS_WORK_NO_MOVE")
+
+    def test_updated_at_fallback(self):
+        code, res = one_state(pr(commits=False))
+        self.assertEqual(res["flagged"][0]["age_source"], "updatedAt")
+
+
+class Allowed(unittest.TestCase):
+    def test_draft(self):
+        self.assertEqual(one_state(pr(draft=True))[0], 0)
+
+    def test_hold_title(self):
+        self.assertEqual(one_state(pr(title="HOLD: wait for owner"))[0], 0)
+        self.assertEqual(one_state(pr(title="fix (HOLD)"))[0], 0)
+
+    def test_clean_at_head(self):
+        self.assertEqual(one_state(pr(comments=[cm("VERDICT: CLEAN at %s" % HEAD)]))[0], 0)
+
+
+class VerdictFormats(unittest.TestCase):
+    def test_seat_evaluator_form(self):
+        body = "Seat evaluator verdict (read-only code review), head %s: **CLEAN**\n\nnotes" % HEAD
+        self.assertEqual(P.parse_verdict(body), ("CLEAN", HEAD))
+        body = "Seat evaluator verdict (read-only code review), head %s: **NEEDS_WORK**" % HEAD
+        self.assertEqual(P.parse_verdict(body), ("NEEDS_WORK", HEAD))
+
+    def test_verdict_at_form(self):
+        self.assertEqual(P.parse_verdict("VERDICT: CLEAN at abcdef1 (all green)"), ("CLEAN", "abcdef1"))
+        self.assertEqual(P.parse_verdict("Verdict: NEEDS_WORK at abcdef1"), ("NEEDS_WORK", "abcdef1"))
+
+    def test_bare_line_form(self):
+        self.assertEqual(P.parse_verdict("NEEDS_WORK abcdef12\nmore"), ("NEEDS_WORK", "abcdef12"))
+        self.assertEqual(P.parse_verdict("CLEAN abcdef12"), ("CLEAN", "abcdef12"))
+
+    def test_old_form_no_sha(self):
+        self.assertEqual(P.parse_verdict("VERDICT: NEEDS_WORK"), ("NEEDS_WORK", None))
+
+    def test_prose_is_not_a_verdict(self):
+        for body in ("this is not CLEAN yet",
+                     "Correction: the CLEAN verdict was posted on the wrong PR, ignore it",
+                     "I think it will be CLEAN abcdef1 soon",
+                     "see the verdict: it is bad",
+                     "CLEAN",
+                     "CLEAN abc"):
+            self.assertIsNone(P.parse_verdict(body), body)
+
+    def test_prose_comment_leaves_pr_waiting(self):
+        code, res = one_state(pr(comments=[cm("this is not CLEAN yet")]))
+        self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
+
+    def test_short_sha_prefix_match(self):
+        self.assertEqual(one_state(pr(comments=[cm("CLEAN %s" % HEAD[:7])]))[0], 0)
+        # same length, one character different: not the head
+        wrong = HEAD[:6] + "0"
+        code, res = one_state(pr(comments=[cm("CLEAN %s" % wrong)]))
+        self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
+
+
+class Threshold(unittest.TestCase):
+    def test_exactly_sixty_not_flagged(self):
+        self.assertEqual(one_state(pr(push_age=60))[0], 0)
+
+    def test_sixty_one_flagged(self):
+        code, res = one_state(pr(push_age=61))
+        self.assertEqual(code, 1)
+        self.assertEqual(res["flagged"][0]["age_minutes"], 61)
+
+    def test_minutes_flag(self):
+        self.assertEqual(one_state(pr(push_age=20), "--minutes", "10")[0], 1)
+        self.assertEqual(one_state(pr(push_age=20), "--minutes", "30")[0], 0)
+
+
+class Exits(unittest.TestCase):
+    def test_all_unreadable_is_two(self):
+        code, res, err = run_main([{"repo": "acme/widgets", "number": 1, "title": "x"}])
+        self.assertEqual(code, 2)
+        self.assertIsNone(res)
+        self.assertIn("unreadable", err)
+
+    def test_some_unreadable_listed(self):
+        code, res, _ = run_main([pr(1, draft=True), {"repo": "acme/widgets", "number": 2}])
+        self.assertEqual(code, 0)
+        self.assertEqual(res["checked"], 2)
+        self.assertEqual(res["unreadable"][0]["number"], 2)
+
+    def test_zero_prs_is_two(self):
+        self.assertEqual(run_main([])[0], 2)
+
+    def test_bad_input_is_two(self):
+        self.assertEqual(run_main({"not": "a list"})[0], 2)
+
+    def test_title_cut(self):
+        res = one_state(pr(title="t" * 200))[1]
+        self.assertEqual(len(res["flagged"][0]["title"]), 80)
+
+    def test_never_prints_comment_body(self):
+        secret = "SECRET-BODY-TEXT"
+        code, res, err = run_main([pr(comments=[cm("VERDICT: NEEDS_WORK at %s\n%s" % (HEAD[:8], secret), age=300)])])
+        self.assertNotIn(secret, json.dumps(res) + err)
+
+
+class FakeGh(unittest.TestCase):
+    def runner(self, search, views):
+        calls = []
+
+        def run(cmd, timeout):
+            calls.append(cmd)
+            self.assertIsInstance(timeout, (int, float))
+            if cmd[1] == "search":
+                return search(cmd)
+            return views(cmd)
+        run.calls = calls
+        return run
+
+    def go(self, run, which=lambda n: "/x/gh"):
+        out, err = io.StringIO(), io.StringIO()
+        code = P.main(["--now", NOW], run=run, which=which, out=out, err=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_default_owners_and_flow(self):
+        rows = [{"repository": {"nameWithOwner": "acme/widgets"}, "number": 7}]
+        run = self.runner(lambda c: (0, json.dumps(rows)),
+                          lambda c: (0, json.dumps(pr(7, head=HEAD))))
+        code, out, _ = self.go(run)
+        self.assertEqual(code, 1)
+        owners = [c[c.index("--owner") + 1] for c in run.calls if c[1] == "search"]
+        self.assertEqual(owners, ["bettercallzaal", "ZAODEVZ"])
+        self.assertTrue(all(c[0] == "gh" for c in run.calls))
+
+    def test_zero_prs_every_owner_is_two(self):
+        run = self.runner(lambda c: (0, "[]"), lambda c: (1, ""))
+        self.assertEqual(self.go(run)[0], 2)
+
+    def test_search_failure_is_two(self):
+        run = self.runner(lambda c: (1, ""), lambda c: (1, ""))
+        self.assertEqual(self.go(run)[0], 2)
+
+    def test_gh_missing_is_two(self):
+        run = self.runner(lambda c: (0, "[]"), lambda c: (1, ""))
+        self.assertEqual(self.go(run, which=lambda n: None)[0], 2)
+
+    def test_view_failure_unreadable_all_is_two(self):
+        rows = [{"repository": {"nameWithOwner": "acme/widgets"}, "number": 7}]
+        run = self.runner(lambda c: (0, json.dumps(rows)), lambda c: (1, ""))
+        self.assertEqual(self.go(run)[0], 2)
+
+    def test_view_timeout_marks_unreadable(self):
+        rows = [{"repository": {"nameWithOwner": "acme/widgets"}, "number": n} for n in (7, 8)]
+
+        def views(cmd):
+            if cmd[3] == "7":
+                raise subprocess.TimeoutExpired(cmd, 1)
+            return 0, json.dumps(pr(8, draft=True))
+        run = self.runner(lambda c: (0, json.dumps(rows)), views)
+        out, err = io.StringIO(), io.StringIO()
+        code = P.main(["--now", NOW, "--owner", "o1"], run=run, which=lambda n: "gh", out=out, err=err)
+        res = json.loads(out.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(res["unreadable"][0]["number"], 7)
+
+
+if __name__ == "__main__":
+    unittest.main()
