@@ -18,8 +18,12 @@ Allowed (never flagged): a draft; a title containing the word HOLD; a latest
 verdict of CLEAN at the current head (that waits on the owner's merge).
 
 Age: for WAITING_ON_GRADE and NEEDS_REGRADE, time since the current head was
-pushed (the last commit's committedDate; if missing, the PR's updatedAt, and
-age_source says "updatedAt"). For NEEDS_WORK_NO_MOVE, time since the verdict
+pushed. A commit's own date is not its push time (an old commit can be pushed
+today), so it is never used alone. The push time is read as the earliest start
+of a check on the current head (age_source "checks"), never earlier than the
+last commit's date. With no check to read, the PR's updatedAt is used
+(age_source "updatedAt"): a push always moves it, so this can only under-age
+a PR, never flag a fresh push as stale. For NEEDS_WORK_NO_MOVE, time since the verdict
 comment (age_source "verdict"). The age must be strictly greater than the
 threshold: exactly 60 minutes is not flagged, 61 is.
 
@@ -35,7 +39,7 @@ Input: by default it runs, for each --owner (repeatable; default bettercallzaal
 and ZAODEVZ),
   gh search prs --owner <owner> --state open --json repository,number,title,isDraft,updatedAt --limit 200
 and per PR
-  gh pr view <n> --repo <owner/repo> --json headRefOid,isDraft,title,updatedAt,comments,commits
+  gh pr view <n> --repo <owner/repo> --json headRefOid,isDraft,title,updatedAt,comments,commits,statusCheckRollup
 Every call has a timeout. --from-json FILE reads a list of PR objects instead
 (each with repo or repository, number, and the pr view fields); no network is
 touched. --now ISO_TIME overrides the clock.
@@ -131,13 +135,24 @@ def latest_verdict(comments):
 
 
 def head_pushed(pr):
-    """(time, source) for the current head: last commit date, else updatedAt."""
-    commits = pr.get("commits")
-    if isinstance(commits, list):
-        times = [parse_time(c.get("committedDate")) for c in commits if isinstance(c, dict)]
-        times = [t for t in times if t]
-        if times:
-            return max(times), "commit"
+    """(time, source) for the current head's push.
+
+    Earliest check start on the head, floored at the last commit date; with no
+    check, updatedAt. A commit date alone is never taken as the push time.
+    """
+    checks = pr.get("statusCheckRollup")
+    if isinstance(checks, list):
+        starts = [parse_time(c.get("startedAt")) for c in checks if isinstance(c, dict)]
+        starts = [t for t in starts if t]
+        if starts:
+            pushed = min(starts)
+            commits = pr.get("commits")
+            if isinstance(commits, list):
+                dates = [parse_time(c.get("committedDate")) for c in commits if isinstance(c, dict)]
+                dates = [t for t in dates if t]
+                if dates and max(dates) > pushed:
+                    pushed = max(dates)
+            return pushed, "checks"
     return parse_time(pr.get("updatedAt")), "updatedAt"
 
 
@@ -220,7 +235,7 @@ def gather(owners, run, which):
             prs.append({"repo": repo, "number": num, "_error": "search row has no repo or number"})
             continue
         cmd = ["gh", "pr", "view", str(num), "--repo", repo, "--json",
-               "headRefOid,isDraft,title,updatedAt,comments,commits"]
+               "headRefOid,isDraft,title,updatedAt,comments,commits,statusCheckRollup"]
         try:
             rc, out = run(cmd, VIEW_TIMEOUT)
             if rc != 0:
