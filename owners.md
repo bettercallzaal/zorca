@@ -1,0 +1,36 @@
+# Owner map (no orphan states)
+
+Zaal, 8 Dec 2026, ORD-1951. Every status has exactly one agent queue that picks
+it up. A state with no owner gets one here before anything else.
+
+## Agent orders rows
+
+| Status | Owner queue | Picks it up by |
+|--------|-------------|----------------|
+| Open | The row's Agent (Mac orchestrator or Desktop coordinator) | Hourly tick claims it; the 10-minute check for Urgent |
+| Claimed | The row's Agent | Moves it to Doing the same tick |
+| Doing | The row's Agent | Works it, then sets Needs check with a one-line Result |
+| Needs check | The row's Checker (Desktop coordinator for Mac rows) | Hourly tick: Done, or back to Open with one line |
+| Blocked | The row's Agent | Names the blocker; if it needs Zaal, one line on Waiting on Zaal |
+
+## Pull requests
+
+| State | Owner queue | Picks it up by |
+|-------|-------------|----------------|
+| No grade at the head (waiting on grade) | Grader (Codex pane or Desktop coordinator, never the author) | The grade queue, first each heartbeat |
+| NEEDS_REGRADE (grade names an old head) | Grader | Same queue |
+| NEEDS_WORK | The builder who owns the PR | First rule below |
+| CLEAN, CI green | Zaal | One zao-merge line on Waiting on Zaal with the full 40-character head |
+| HOLD or draft | The author | Allowed to sit; named on the PR |
+
+## Refused tool calls
+
+A hook or permission refusal is owned by the row's Agent. It sets the row
+Blocked, quotes the exact message, and stops. It never reshapes or retries.
+If only Zaal can lift it, one line on Waiting on Zaal.
+
+## Rules
+
+1. A NEEDS_WORK grade sets the builder's row back to Open and Urgent, with the findings in the row's Result. The builder fixes at the same PR and asks for a regrade.
+2. Stall alarms: `scripts/watcher/pr-stall` flags PRs and `scripts/row-stall.sql` flags rows that sit in one state too long. The alarm wakes the owner; when the owner is Zaal it adds one line to Waiting on Zaal.
+3. A scheduled run never starts a step that needs a click at the Mac. Such a step goes straight to Waiting on Zaal as one line with a direct link.

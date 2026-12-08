@@ -141,6 +141,33 @@ class Allowed(unittest.TestCase):
         self.assertEqual(one_state(pr(comments=[cm("VERDICT: CLEAN at %s" % HEAD)]))[0], 0)
 
 
+class Owners(unittest.TestCase):
+    def test_owner_per_state(self):
+        self.assertEqual(one_state(pr())[1]["flagged"][0]["owner"], "grader")
+        cs = [cm("VERDICT: CLEAN at %s" % OLD[:12])]
+        self.assertEqual(one_state(pr(comments=cs))[1]["flagged"][0]["owner"], "grader")
+        cs = [cm("Verdict: NEEDS_WORK at %s" % HEAD[:10], age=90)]
+        self.assertEqual(one_state(pr(comments=cs))[1]["flagged"][0]["owner"], "builder")
+
+    def test_clean_sitting_a_day_wakes_zaal(self):
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        code, res = one_state(pr(comments=cs))
+        f = res["flagged"][0]
+        self.assertEqual((code, f["state"], f["owner"]), (1, "CLEAN_WAITING_ON_ZAAL", "zaal"))
+
+    def test_clean_under_a_day_not_flagged(self):
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1400)]
+        self.assertEqual(one_state(pr(comments=cs))[0], 0)
+
+    def test_clean_minutes_flag(self):
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=200)]
+        self.assertEqual(one_state(pr(comments=cs), "--clean-minutes", "100")[0], 1)
+
+    def test_hold_clean_never_flagged(self):
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=5000)]
+        self.assertEqual(one_state(pr(title="HOLD x", comments=cs))[0], 0)
+
+
 class VerdictFormats(unittest.TestCase):
     def test_seat_evaluator_form(self):
         body = "Seat evaluator verdict (read-only code review), head %s: **CLEAN**\n\nnotes" % HEAD

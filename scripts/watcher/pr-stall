@@ -14,8 +14,16 @@ Non-allowed states (flagged when older than --minutes, default 60):
                        current head, or names no sha at all.
   NEEDS_WORK_NO_MOVE   the latest verdict is NEEDS_WORK at the current head and
                        nothing has been pushed since.
+  CLEAN_WAITING_ON_ZAAL  the latest verdict is CLEAN at the current head and it
+                       has sat longer than --clean-minutes (default 1440, one
+                       day) since the verdict comment (ORD-1951).
 Allowed (never flagged): a draft; a title containing the word HOLD; a latest
-verdict of CLEAN at the current head (that waits on the owner's merge).
+verdict of CLEAN at the current head, until it passes --clean-minutes.
+
+Every flag carries "owner", the one queue that picks the state up (see
+owners.md): grader for WAITING_ON_GRADE and NEEDS_REGRADE, builder for
+NEEDS_WORK_NO_MOVE, zaal for CLEAN_WAITING_ON_ZAAL. A zaal flag is one line
+on Waiting on Zaal; any other owner is woken.
 
 Age: for WAITING_ON_GRADE and NEEDS_REGRADE, time since anything last happened
 on the pull request (its updatedAt, age_source "updatedAt"). No field gh
@@ -46,7 +54,7 @@ touched. --now ISO_TIME overrides the clock.
 
 Output, JSON on stdout:
   {"checked": N, "flagged": [{repo, number, title, state, age_minutes, head,
-   age_source}], "unreadable": [{repo, number, reason}]}
+   age_source, owner}], "unreadable": [{repo, number, reason}]}
 
 Exit codes: 0 = nothing flagged. 1 = at least one flagged. 2 = could not run
 (gh missing, search failed, bad input), or every PR was unreadable, or no PR
@@ -69,6 +77,10 @@ TITLE_MAX = 80
 WAITING_ON_GRADE = "WAITING_ON_GRADE"
 NEEDS_REGRADE = "NEEDS_REGRADE"
 NEEDS_WORK_NO_MOVE = "NEEDS_WORK_NO_MOVE"
+CLEAN_WAITING_ON_ZAAL = "CLEAN_WAITING_ON_ZAAL"
+DEFAULT_CLEAN_MINUTES = 1440.0
+OWNERS = {WAITING_ON_GRADE: "grader", NEEDS_REGRADE: "grader",
+          NEEDS_WORK_NO_MOVE: "builder", CLEAN_WAITING_ON_ZAAL: "zaal"}
 
 _V = r"(CLEAN|NEEDS_WORK)"
 _SHA = r"([0-9a-fA-F]{7,40})"
@@ -139,7 +151,7 @@ def head_pushed(pr):
     return parse_time(pr.get("updatedAt")), "updatedAt"
 
 
-def classify(pr, now, minutes):
+def classify(pr, now, minutes, clean_minutes=DEFAULT_CLEAN_MINUTES):
     """Return a flag dict for one readable PR, or None if allowed or young."""
     if pr.get("isDraft"):
         return None
@@ -158,20 +170,21 @@ def classify(pr, now, minutes):
         if sha is None or not head.startswith(sha):
             state = NEEDS_REGRADE
         elif v == "CLEAN":
-            return None
+            state = CLEAN_WAITING_ON_ZAAL
         else:
             state = NEEDS_WORK_NO_MOVE
-    if state == NEEDS_WORK_NO_MOVE:
+    if state in (NEEDS_WORK_NO_MOVE, CLEAN_WAITING_ON_ZAAL):
         since, source = vtime, "verdict"
     else:
         since, source = head_pushed(pr)
     if since is None:
         raise ValueError("no usable time")
     age = (now - since).total_seconds() / 60.0
-    if not age > minutes:
+    limit = clean_minutes if state == CLEAN_WAITING_ON_ZAAL else minutes
+    if not age > limit:
         return None
     return {"title": title[:TITLE_MAX], "state": state, "age_minutes": int(age),
-            "head": head[:8], "age_source": source}
+            "head": head[:8], "age_source": source, "owner": OWNERS[state]}
 
 
 def repo_of(obj):
@@ -248,6 +261,8 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
                     help="GitHub owner to search (repeatable; default: %s)" % ", ".join(DEFAULT_OWNERS))
     ap.add_argument("--minutes", type=float, default=DEFAULT_MINUTES,
                     help="flag only past this age in minutes (default %d)" % DEFAULT_MINUTES)
+    ap.add_argument("--clean-minutes", type=float, default=DEFAULT_CLEAN_MINUTES,
+                    help="flag a CLEAN PR waiting on Zaal past this age (default %d)" % DEFAULT_CLEAN_MINUTES)
     ap.add_argument("--from-json", default=None, help="read a list of PR objects from this file instead of running gh")
     ap.add_argument("--now", default=None, help="ISO time to use as the clock (for tests)")
     args = ap.parse_args(argv)
@@ -277,14 +292,14 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
                 unreadable.append({"repo": repo, "number": num, "reason": pr.get("_error") or "no repo or number"})
                 continue
             try:
-                res = classify(pr, clock, args.minutes)
+                res = classify(pr, clock, args.minutes, args.clean_minutes)
             except ValueError as e:
                 unreadable.append({"repo": repo, "number": num, "reason": str(e)})
                 continue
             if res:
                 res.update({"repo": repo, "number": num})
                 flagged.append({k: res[k] for k in ("repo", "number", "title", "state", "age_minutes",
-                                                    "head", "age_source")})
+                                                    "head", "age_source", "owner")})
         if len(unreadable) == len(prs):
             raise CannotRun("every pull request was unreadable")
     except CannotRun as e:
