@@ -17,13 +17,13 @@ Non-allowed states (flagged when older than --minutes, default 60):
 Allowed (never flagged): a draft; a title containing the word HOLD; a latest
 verdict of CLEAN at the current head (that waits on the owner's merge).
 
-Age: for WAITING_ON_GRADE and NEEDS_REGRADE, time since the current head was
-pushed. A commit's own date is not its push time (an old commit can be pushed
-today), so it is never used alone. The push time is read as the earliest start
-of a check on the current head (age_source "checks"), never earlier than the
-last commit's date. With no check to read, the PR's updatedAt is used
-(age_source "updatedAt"): a push always moves it, so this can only under-age
-a PR, never flag a fresh push as stale. For NEEDS_WORK_NO_MOVE, time since the verdict
+Age: for WAITING_ON_GRADE and NEEDS_REGRADE, time since anything last happened
+on the pull request (its updatedAt, age_source "updatedAt"). No field gh
+returns is a reliable push time: a commit's own date can be days older than
+its push, and check start times are reused when an already-checked sha is
+pushed again. A push always moves updatedAt, so this age can never make a
+fresh push look stale; a comment also moves it, so a pull request under
+discussion is under-aged, never over-aged. For NEEDS_WORK_NO_MOVE, time since the verdict
 comment (age_source "verdict"). The age must be strictly greater than the
 threshold: exactly 60 minutes is not flagged, 61 is.
 
@@ -39,7 +39,7 @@ Input: by default it runs, for each --owner (repeatable; default bettercallzaal
 and ZAODEVZ),
   gh search prs --owner <owner> --state open --json repository,number,title,isDraft,updatedAt --limit 200
 and per PR
-  gh pr view <n> --repo <owner/repo> --json headRefOid,isDraft,title,updatedAt,comments,commits,statusCheckRollup
+  gh pr view <n> --repo <owner/repo> --json headRefOid,isDraft,title,updatedAt,comments
 Every call has a timeout. --from-json FILE reads a list of PR objects instead
 (each with repo or repository, number, and the pr view fields); no network is
 touched. --now ISO_TIME overrides the clock.
@@ -135,24 +135,7 @@ def latest_verdict(comments):
 
 
 def head_pushed(pr):
-    """(time, source) for the current head's push.
-
-    Earliest check start on the head, floored at the last commit date; with no
-    check, updatedAt. A commit date alone is never taken as the push time.
-    """
-    checks = pr.get("statusCheckRollup")
-    if isinstance(checks, list):
-        starts = [parse_time(c.get("startedAt")) for c in checks if isinstance(c, dict)]
-        starts = [t for t in starts if t]
-        if starts:
-            pushed = min(starts)
-            commits = pr.get("commits")
-            if isinstance(commits, list):
-                dates = [parse_time(c.get("committedDate")) for c in commits if isinstance(c, dict)]
-                dates = [t for t in dates if t]
-                if dates and max(dates) > pushed:
-                    pushed = max(dates)
-            return pushed, "checks"
+    """(time, source): last activity on the PR, an upper bound on the push time."""
     return parse_time(pr.get("updatedAt")), "updatedAt"
 
 
@@ -235,7 +218,7 @@ def gather(owners, run, which):
             prs.append({"repo": repo, "number": num, "_error": "search row has no repo or number"})
             continue
         cmd = ["gh", "pr", "view", str(num), "--repo", repo, "--json",
-               "headRefOid,isDraft,title,updatedAt,comments,commits,statusCheckRollup"]
+               "headRefOid,isDraft,title,updatedAt,comments"]
         try:
             rc, out = run(cmd, VIEW_TIMEOUT)
             if rc != 0:

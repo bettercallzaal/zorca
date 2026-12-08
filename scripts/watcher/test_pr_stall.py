@@ -79,7 +79,7 @@ class States(unittest.TestCase):
         f = res["flagged"][0]
         self.assertEqual(f["state"], "WAITING_ON_GRADE")
         self.assertEqual(f["head"], HEAD[:8])
-        self.assertEqual(f["age_source"], "checks")
+        self.assertEqual(f["age_source"], "updatedAt")
         self.assertEqual(f["age_minutes"], 120)
         self.assertEqual(res["checked"], 1)
 
@@ -114,28 +114,19 @@ class States(unittest.TestCase):
         code, res = one_state(pr(commits=False))
         self.assertEqual(res["flagged"][0]["age_source"], "updatedAt")
 
-    def test_old_commit_pushed_recently_is_not_stale(self):
-        # the commit is days old but its checks started 10 minutes ago
+    def test_old_commit_and_old_checks_never_age_a_fresh_push(self):
+        # commit days old, checks from an earlier push of the same sha, pushed 10 minutes ago
         p = pr(commits=False, push_age=10)
         p["commits"] = [{"committedDate": ago(5000)}]
-        p["statusCheckRollup"] = [{"startedAt": ago(10)}]
+        p["statusCheckRollup"] = [{"startedAt": ago(4000)}]
         self.assertEqual(one_state(p)[0], 0)
 
-    def test_old_commit_no_checks_uses_updated_at_not_commit_date(self):
-        p = pr(commits=False, push_age=10)
-        p["commits"] = [{"committedDate": ago(5000)}]
-        code, res = one_state(p)
-        self.assertEqual(code, 0)
-        p["updatedAt"] = ago(90)
+    def test_quiet_pr_ages_from_updated_at(self):
+        p = pr(commits=False, push_age=90)
+        p["commits"] = [{"committedDate": ago(5)}]
         code, res = one_state(p)
         self.assertEqual(res["flagged"][0]["age_source"], "updatedAt")
-
-    def test_check_start_is_floored_at_last_commit_date(self):
-        # checks from an earlier run of the same sha must not out-age the commit
-        p = pr(commits=False, push_age=10)
-        p["commits"] = [{"committedDate": ago(30)}]
-        p["statusCheckRollup"] = [{"startedAt": ago(400)}]
-        self.assertEqual(one_state(p)[0], 0)
+        self.assertEqual(res["flagged"][0]["age_minutes"], 90)
 
 
 class Allowed(unittest.TestCase):
