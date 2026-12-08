@@ -35,3 +35,12 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - Never force-push, never push to main.
 - Log your own mistakes and good catches in the Agentic Error Log.
 - Start every report and Notion write with `[Desktop coordinator, Desktop]` and a time read from `date`.
+
+## Naming panes
+
+Zaal tells panes apart by name, so every Orca workspace, tab and pane says what it is and where it runs.
+
+- Roles: role first, then machine. `orchestrator (Mac)`, `grader, Codex (Mac)`, `watcher (Mac)`, `storage (Mac)`, `finance (Mac)`, `coordinator (PC)`.
+- Build lanes: `ord-NNNN short-name`.
+- Retired: prefix `OLD, close me: ` and leave it open. Only Zaal closes it.
+- Name a new pane when you open it: `orca worktree set --display-name`, `orca terminal rename`, `orca terminal set-pane-title`.
