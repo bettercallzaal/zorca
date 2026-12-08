@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Tests for scripts/precheck/has-work. No network: the POST is injected.
+
+Run: python3 scripts/precheck/test_has_work.py
+"""
+import datetime
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_loader = importlib.machinery.SourceFileLoader("has_work", os.path.join(HERE, "has-work"))
+_spec = importlib.util.spec_from_loader("has_work", _loader)
+hw = importlib.util.module_from_spec(_spec)
+_loader.exec_module(hw)
+
+NOW = datetime.datetime(2026, 12, 8, 20, 0, 0, tzinfo=datetime.timezone.utc)
+
+
+def poster(replies, seen=None):
+    """A fake POST that returns the given (code, data) replies in order."""
+    it = iter(replies)
+
+    def post(token, body):
+        if seen is not None:
+            seen.append(body)
+        return next(it)
+    return post
+
+
+class Filters(unittest.TestCase):
+    def test_urgent_filter(self):
+        f = hw.build_filter("urgent", "Orca orchestrator", "select", NOW)
+        self.assertIn({"property": "Agent", "select": {"equals": "Orca orchestrator"}}, f["and"])
+        self.assertIn({"property": "Status", "select": {"equals": "Open"}}, f["and"])
+        self.assertIn({"property": "Urgent", "checkbox": {"equals": True}}, f["and"])
+        self.assertIn({"timestamp": "created_time",
+                       "created_time": {"on_or_after": "2026-12-07T20:00:00Z"}}, f["and"])
+
+    def test_tick_filter_covers_in_flight(self):
+        f = hw.build_filter("tick", "A", "status", NOW)
+        names = [c["status"]["equals"] for c in f["and"][1]["or"]]
+        self.assertEqual(names, ["Open", "Claimed", "Doing"])
+
+    def test_cleanup_filter_has_no_agent(self):
+        f = hw.build_filter("cleanup", "A", "select", NOW)
+        self.assertEqual(f, {"property": "Status", "select": {"equals": "Needs check"}})
+
+
+class HasRows(unittest.TestCase):
+    def test_rows_found(self):
+        self.assertTrue(hw.has_rows("tick", "A", "t", post=poster([(200, {"results": [{}]})]), now=NOW))
+
+    def test_no_rows(self):
+        self.assertFalse(hw.has_rows("tick", "A", "t", post=poster([(200, {"results": []})]), now=NOW))
+
+    def test_400_retries_with_select(self):
+        seen = []
+        got = hw.has_rows("cleanup", "A", "t",
+                          post=poster([(400, None), (200, {"results": [{}]})], seen), now=NOW)
+        self.assertTrue(got)
+        self.assertIn("status", seen[0]["filter"])
+        self.assertIn("select", seen[1]["filter"])
+
+    def test_401_raises(self):
+        with self.assertRaises(RuntimeError):
+            hw.has_rows("tick", "A", "t", post=poster([(401, None)]), now=NOW)
+
+    def test_malformed_200_raises(self):
+        with self.assertRaises(RuntimeError):
+            hw.has_rows("tick", "A", "t", post=poster([(200, {"oops": 1})]), now=NOW)
+
+
+class Main(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.NamedTemporaryFile("w", suffix=".env", delete=False)
+        self.tmp.write("OTHER=1\nexport NOTION_TOKEN='fixture-not-a-real-token'\n")
+        self.tmp.close()
+        os.environ["ZORCA_PRECHECK_ENV"] = self.tmp.name
+
+    def tearDown(self):
+        os.unlink(self.tmp.name)
+        os.environ.pop("ZORCA_PRECHECK_ENV", None)
+
+    def test_work_found_exits_0(self):
+        self.assertEqual(hw.main(["x", "tick"], post=poster([(200, {"results": [{}]})])), 0)
+
+    def test_no_work_exits_1(self):
+        self.assertEqual(hw.main(["x", "urgent"], post=poster([(200, {"results": []})])), 1)
+
+    def test_api_error_fails_open(self):
+        self.assertEqual(hw.main(["x", "tick"], post=poster([(500, None)])), 0)
+
+    def test_missing_token_fails_open(self):
+        os.environ["ZORCA_PRECHECK_ENV"] = self.tmp.name + ".missing"
+        called = []
+        self.assertEqual(hw.main(["x", "tick"], post=poster([], called)), 0)
+        self.assertEqual(called, [])
+
+    def test_bad_mode_exits_2(self):
+        self.assertEqual(hw.main(["x", "nope"]), 2)
+        self.assertEqual(hw.main(["x"]), 2)
+
+    def test_agent_flag(self):
+        seen = []
+        hw.main(["x", "tick", "--agent", "Desktop coordinator"],
+                post=poster([(200, {"results": []})], seen))
+        self.assertEqual(seen[0]["filter"]["and"][0]["select"]["equals"], "Desktop coordinator")
+
+    def test_token_value_never_printed(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            hw.main(["x", "tick"], post=poster([(500, None)]))
+        self.assertNotIn("fixture-not-a-real-token", buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

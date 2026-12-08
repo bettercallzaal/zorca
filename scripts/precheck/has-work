@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""No-LLM precheck for the Mac automations (ORD-1945 item 2).
+
+Orca runs this before a scheduled run (orca automations edit <id>
+--precheck "<this file> <mode>"). Exit 0 lets the run start; any other
+exit skips it, and the skip shows in run history as skipped_precheck.
+No model is called and no tab opens on a skip.
+
+Usage: has-work MODE [--agent NAME]
+
+  urgent   Open rows for the agent with Urgent checked, created in the
+           last 24 hours (the 10-minute urgent check).
+  tick     Open, Claimed or Doing rows for the agent (the hourly tick).
+  cleanup  Needs check rows for any agent (the cleanup bot).
+
+Exit codes:
+  0  work found, or the check could not run (fail open: a broken
+     precheck must not silently stop a heartbeat; the reason is printed)
+  1  the query ran and returned no rows: skip this run
+  2  bad arguments
+
+The Notion token is read from the Mac secret store file
+~/.zao/private/notion-precheck.env (key NOTION_TOKEN), which Zaal adds
+himself with: zao-env save notion-precheck
+The value is never printed. ZORCA_PRECHECK_ENV overrides the path.
+"""
+import datetime
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+DATA_SOURCE = "41f074f5-adac-813b-98fe-000b6b8e7180"  # Agent orders
+API = "https://api.notion.com/v1/data_sources/%s/query" % DATA_SOURCE
+NOTION_VERSION = "2025-09-03"
+DEFAULT_AGENT = "Orca orchestrator"
+MODES = ("urgent", "tick", "cleanup")
+TIMEOUT = 20
+
+
+def read_token(path):
+    """Return NOTION_TOKEN from a KEY=VALUE file, or None."""
+    try:
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[len("export "):]
+                if line.startswith("NOTION_TOKEN="):
+                    value = line.split("=", 1)[1].strip().strip("'\"")
+                    return value or None
+    except OSError:
+        return None
+    return None
+
+
+def build_filter(mode, agent, status_type, now):
+    """The Notion filter for one mode. status_type is 'status' or 'select'."""
+    def status_is(name):
+        return {"property": "Status", status_type: {"equals": name}}
+
+    agent_is = {"property": "Agent", "select": {"equals": agent}}
+    if mode == "urgent":
+        since = (now - datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"and": [
+            agent_is,
+            status_is("Open"),
+            {"property": "Urgent", "checkbox": {"equals": True}},
+            {"timestamp": "created_time", "created_time": {"on_or_after": since}},
+        ]}
+    if mode == "tick":
+        return {"and": [
+            agent_is,
+            {"or": [status_is("Open"), status_is("Claimed"), status_is("Doing")]},
+        ]}
+    if mode == "cleanup":
+        return status_is("Needs check")
+    raise ValueError(mode)
+
+
+def http_post(token, body):
+    """POST the query. Returns (http_status, parsed_json_or_None)."""
+    req = urllib.request.Request(
+        API,
+        data=json.dumps(body).encode(),
+        headers={
+            "Authorization": "Bearer " + token,
+            "Notion-Version": NOTION_VERSION,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as err:
+        return err.code, None
+
+
+def has_rows(mode, agent, token, post=http_post, now=None):
+    """True or False when the query ran; raises RuntimeError when it could not.
+
+    The Status property may be a status or a select property; a filter of
+    the wrong kind is a 400, so the other kind is tried once.
+    """
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    last = None
+    for status_type in ("status", "select"):
+        body = {"filter": build_filter(mode, agent, status_type, now), "page_size": 1}
+        code, data = post(token, body)
+        last = code
+        if code == 200 and isinstance(data, dict) and isinstance(data.get("results"), list):
+            return len(data["results"]) > 0
+        if code != 400:
+            break
+    raise RuntimeError("Notion query failed, HTTP %s" % last)
+
+
+def main(argv, post=http_post):
+    args = argv[1:]
+    agent = DEFAULT_AGENT
+    if "--agent" in args:
+        i = args.index("--agent")
+        if i + 1 >= len(args):
+            print("usage: has-work MODE [--agent NAME]", file=sys.stderr)
+            return 2
+        agent = args[i + 1]
+        del args[i:i + 2]
+    if len(args) != 1 or args[0] not in MODES:
+        print("usage: has-work MODE [--agent NAME]; MODE is one of %s" % ", ".join(MODES),
+              file=sys.stderr)
+        return 2
+    mode = args[0]
+    path = os.environ.get("ZORCA_PRECHECK_ENV",
+                          os.path.expanduser("~/.zao/private/notion-precheck.env"))
+    token = read_token(path)
+    if not token:
+        print("PRECHECK COULD NOT RUN (%s): no NOTION_TOKEN in %s; running anyway" % (mode, path))
+        return 0
+    try:
+        found = has_rows(mode, agent, token, post=post)
+    except Exception as err:  # fail open on anything: network, parse, API
+        print("PRECHECK COULD NOT RUN (%s): %s; running anyway" % (mode, err))
+        return 0
+    if found:
+        print("PRECHECK %s: work found, run" % mode)
+        return 0
+    print("PRECHECK %s: 0 rows, skip" % mode)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
