@@ -43,8 +43,11 @@ never fetch a whole page to decide.
    with the reason in the check line.
 2. **Duplicates.** The same ask filed twice, a claim row and its original, a
    Max chat row already covered by a running answers row. Keep the older row
-   unless the newer one holds the work. Set the copy to Done with a check line
-   that links the row kept. Never join two rows unless you have read both.
+   unless the newer one holds the work. Write a check line on the copy that
+   links the row kept. The copy is set to Done only under the same threshold
+   as step 1: 2 dated check lines from two different checkers, 3 when either
+   row involves money, merges or public copy. Until then the copy stays as it
+   is, with your line on it. Never join two rows unless you have read both.
 3. **Rows waiting only on Zaal.** Add each to the Close-up review page, grouped
    by type with a count per group. Each entry is a complete question with a
    recommended pick and a direct link to the row. Do not change the row.
