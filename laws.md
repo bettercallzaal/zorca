@@ -12,3 +12,10 @@ The seven lane rules (Zaal, 4 Dec 2026, ORD-1598):
 5. Push new branches yourself. Never push to main, never force-push. Merges stay gated.
 6. Never post a "staying silent" message. Nothing to say means empty text or exactly NO_REPLY.
 7. Heartbeats run at least hourly and survive a restart: an Orca automation or a system daemon, never only a session schedule.
+
+Small pages with an index (Zaal, 7 Dec 2026, ORD-1844):
+
+- No Notion page goes over about 20,000 characters. A page that would grow past that becomes an index plus small child pages plus an archive.
+- Waiting on Zaal is a short index: people waiting, today's top 5, and links to four small pages (Merge batch, Front of deck, Back burner, Closed today). A new ask is one line at the top of the index with a direct link.
+- Every night, done lines move to that day's page under "Waiting on Zaal archive". Copy first, check nothing is lost, delete nothing, keep links working.
+- Never fetch a long page whole to add one line. Insert the line, or read the index.

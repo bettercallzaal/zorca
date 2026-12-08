@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""zorca watcher, part 2 of 3: the phone ping (ORD-1790).
+
+Takes the detector's JSON (from stdin with --stdin, or by running the `detect`
+file next to this one) and turns each NEW catch into one short line: which
+pane, what, how long. Python 3 standard library only.
+
+DRY RUN IS THE DEFAULT. Without --send it prints the lines it would send,
+sends nothing, runs no sender and writes nothing of its own.
+
+With --send, each line is handed to an existing notifier command (default
+`zao-notify.sh`, or --sender / ZORCA_WATCHER_SENDER). This file holds no
+network client, no token and no chat id: the notifier owns delivery, quiet
+hours and its own secrets. The sender is called as
+
+    <sender> "<line>" rung:2        with NOTIFY_REPORT=1 in its environment
+
+and must exit 0 and print `result=sent` or `result=held`. Anything else is a
+failed send. The sender's own output is never printed or stored.
+
+No repeats: what was pinged is kept in notify-state.json, in the folder the
+detector keeps its state in. The same catch pings again only after the quiet
+period (default 60 minutes). A catch that cleared and came back is new.
+
+This program never types into a pane, never answers a prompt and installs no
+scheduler. Lines carry the pane title, never text from inside a pane.
+
+Exit codes: 0 = sent, or nothing to send. 1 = a send failed. 2 = could not
+run (bad input, the detector's own exit 2, unreadable state, no sender).
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+
+DEFAULT_SENDER = "zao-notify.sh"
+QUIET_MIN = 60          # the same catch pings again only after this many minutes
+CAP = 5                 # lines per run; the rest become one "and N more" line
+TITLE_MAX = 60
+LINE_MAX = 200
+STATE_VERSION = 1
+STATE_NAME = "notify-state.json"
+RUNG = "rung:2"         # the notifier's "ping" rung; it holds these in quiet hours
+CANNOT_READ = "CANNOT_READ"
+
+SENT, HELD, QUEUED, FAILED = "sent", "held", "queued", "failed"
+RESULTS = {"sent": SENT, "held": HELD, "held-send-failed": QUEUED}
+
+# Most actionable first: a prompt waits on a person, the rest can wait a run.
+ORDER = [CANNOT_READ, "APPROVAL_WAIT", "ON_BATTERY", "CONTEXT_HIGH", "NO_OUTPUT", "OLD_CHILD", "DUPLICATE_JOB"]
+APPROVAL_KINDS = ("claude_permission", "codex_approval", "codex_trust")
+
+
+class CannotRun(Exception):
+    """The detector's answer could not be had or could not be read."""
+
+
+# ---------------------------------------------------------------- lines
+
+def machine_name(platform):
+    if platform == "darwin":
+        return "Mac"
+    if str(platform or "").startswith("win"):
+        return "Windows"
+    return "Linux"
+
+
+def clean(text, limit):
+    """One plain line: letters, digits and punctuation kept; emoji, symbols,
+    spinners and control characters dropped; every kind of dash becomes "-"."""
+    out = []
+    for ch in str(text or ""):
+        cat = unicodedata.category(ch)
+        if cat == "Pd":
+            out.append("-")
+        elif cat[0] in "LNP" or cat in ("Sm", "Sc") or (cat[0] == "M" and cat != "Me" and not 0xFE00 <= ord(ch) <= 0xFE0F):
+            out.append(ch)
+        elif cat[0] in "ZC":
+            out.append(" ")
+    line = re.sub(r"\s+", " ", "".join(out)).strip()
+    return line if len(line) <= limit else line[:limit - 3].rstrip() + "..."
+
+
+def duration(minutes):
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or minutes < 0:
+        return ""
+    m = int(minutes)
+    if m < 1:
+        return "under 1 min"
+    if m < 120:
+        return "%d min" % m
+    return "%d h %d min" % divmod(m, 60)
+
+
+def _what(f):
+    """The short "what" for one flag, built from the flag kind and numbers.
+    Nothing here copies text that came from inside a pane."""
+    name, what = f.get("flag"), f.get("what") if isinstance(f.get("what"), str) else ""
+    if name == "APPROVAL_WAIT":
+        kind = what.split(":", 1)[0].strip()
+        return "waiting on an approval prompt" if kind in APPROVAL_KINDS else "waiting on a question prompt"
+    if name == "NO_OUTPUT":
+        return "no screen change"
+    if name == "OLD_CHILD":
+        return "subagent or background shell running"
+    if name == "DUPLICATE_JOB":
+        others = f.get("other_panes")
+        m = re.match(r"(\d+) agent panes with the same (folder|title)\b", what)
+        count = len(others) + 1 if isinstance(others, list) else (int(m.group(1)) if m else 2)
+        return "is one of %d agent panes on the same %s" % (count, m.group(2) if m else "job")
+    if name == "CONTEXT_HIGH":
+        m = re.search(r"(\d{1,3}) percent", what)
+        return "context at %s percent" % m.group(1) if m else "context high"
+    if name == "ON_BATTERY":
+        return "on battery power"
+    return "flagged %s" % (re.sub(r"[^A-Z0-9_]", "", str(name).upper())[:30] or "UNKNOWN")
+
+
+def line_for(f, machine):
+    """One flag from the detector -> one line for a phone."""
+    parts = [clean(machine, 20).lstrip("-") + ":"]
+    if f.get("pane_id") or f.get("title"):
+        title = clean(f.get("title"), TITLE_MAX)
+        parts.append("'%s'" % title if title else "pane %s" % clean(f.get("pane_id"), 20))
+    parts.append(_what(f))
+    parts.append(duration(f.get("minutes")))
+    if f.get("flag") == "NO_OUTPUT" and str(f.get("what") or "").startswith("orphaned"):
+        parts.append("(orphaned pane)")
+    return " ".join(p for p in parts if p)[:LINE_MAX]
+
+
+def cannot_read_line(machine):
+    return "watcher could not read panes on %s" % clean(machine, 20)
+
+
+def catch_key(f):
+    return "%s|%s" % (f["flag"], f.get("pane_id") or "-")
+
+
+def catches_from(doc, machine, unreadable):
+    """[(key, line)] for this run, most actionable first, one per key."""
+    flags = list(doc["flags"]) if doc else []
+
+    def rank(f):
+        minutes = f.get("minutes") if isinstance(f.get("minutes"), (int, float)) else 0
+        return (ORDER.index(f["flag"]) if f["flag"] in ORDER else len(ORDER), -minutes)
+    out, seen = [], set()
+    if unreadable:
+        out.append((CANNOT_READ, cannot_read_line(machine)))
+        seen.add(CANNOT_READ)
+    for f in sorted(flags, key=rank):
+        key = catch_key(f)
+        if key not in seen:
+            seen.add(key)
+            out.append((key, line_for(f, machine)))
+    return out
+
+
+# ---------------------------------------------------------------- input
+
+def parse_doc(text):
+    try:
+        doc = json.loads(text)
+    except (ValueError, TypeError):
+        raise CannotRun("the detector output is not JSON")
+    ok = (isinstance(doc, dict) and doc.get("tool") == "zorca-watcher-detect"
+          and doc.get("status") in ("ok", "flags", "unknown") and isinstance(doc.get("flags"), list)
+          and all(isinstance(f, dict) and isinstance(f.get("flag"), str) and f["flag"] for f in doc["flags"]))
+    if not ok:
+        raise CannotRun("the detector output has an unexpected shape")
+    return doc
+
+
+def detect_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "detect")
+
+
+def run_detect(run, state, timeout):
+    """Run the sibling detector. -> (doc, its exit code)."""
+    argv = [sys.executable, detect_path()] + (["--state", state] if state else [])
+    try:
+        rc, text = run(argv, timeout)
+    except subprocess.TimeoutExpired:
+        raise CannotRun("the detector gave no answer within %g seconds" % timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise CannotRun("the detector could not be run (%s)" % type(e).__name__)
+    if rc not in (0, 1, 2):
+        raise CannotRun("the detector ended with exit %s" % rc)
+    return parse_doc(text), rc
+
+
+# ---------------------------------------------------------------- state file
+
+def default_state_dir():
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    else:
+        base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "zorca-watcher")
+
+
+def _repo_root():
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+
+def _inside(path, root):
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:      # different drives on Windows
+        return False
+
+
+def load_pinged(path):
+    """{catch key: time of the last ping}. {} when there is no file yet."""
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        raise CannotRun("state file %s is unreadable" % path)
+    pinged = doc.get("pinged") if isinstance(doc, dict) and doc.get("version") == STATE_VERSION else None
+    if not isinstance(pinged, dict) or not all(isinstance(v, (int, float)) for v in pinged.values()):
+        raise CannotRun("state file %s has an unknown shape" % path)
+    return pinged
+
+
+def save_pinged(path, pinged):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"version": STATE_VERSION, "pinged": pinged}, f, indent=1)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- sending
+
+def _run(argv, timeout, env=None):
+    done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                          encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, env=env)
+    return done.returncode, done.stdout
+
+
+def command_sender(path, run, env, timeout):
+    """Wrap an existing notifier command as send(line) -> SENT, HELD, QUEUED or
+    FAILED. Only its `result=` word is read; nothing it prints is passed on,
+    because a notifier's error text can carry its own secrets."""
+    def send(line):
+        try:
+            rc, text = run([path, line, RUNG], timeout, dict(env, NOTIFY_REPORT="1"))
+        except (OSError, subprocess.SubprocessError):
+            return FAILED
+        if rc != 0:
+            return FAILED
+        found = re.findall(r"^result=(\S+)[ \t]*$", text or "", re.M)
+        return RESULTS.get(found[-1], FAILED) if found else FAILED
+    return send
+
+
+def main(argv=None, sender=None, run=None, which=None, now=None, stdin=None, out=None, err=None,
+         platform=None, env=None):
+    ap = argparse.ArgumentParser(prog="notify", description="One short phone line per new watcher catch. "
+                                 "Dry run unless --send is given.")
+    ap.add_argument("--send", action="store_true", help="really send; without it nothing is sent")
+    ap.add_argument("--stdin", action="store_true", help="read the detector JSON from stdin instead of running detect")
+    ap.add_argument("--quiet-min", type=float, default=QUIET_MIN,
+                    help="minutes before the same catch may ping again (default %d)" % QUIET_MIN)
+    ap.add_argument("--cap", type=int, default=CAP, help="most lines per run (default %d)" % CAP)
+    ap.add_argument("--state", default=None, help="this command's own state file (default: %s next to the "
+                    "detector's state file)" % STATE_NAME)
+    ap.add_argument("--detect-state", default=None, help="state file handed to detect when this command runs it")
+    ap.add_argument("--detect-timeout", type=float, default=300, help="seconds allowed for the detector run")
+    ap.add_argument("--sender", default=None, help="notifier command (default: $ZORCA_WATCHER_SENDER, then %s)"
+                    % DEFAULT_SENDER)
+    ap.add_argument("--sender-timeout", type=float, default=60, help="seconds allowed per send")
+    ap.add_argument("--machine", default=None, help="name used in the lines (default: Mac, Windows or Linux)")
+    args = ap.parse_args(argv)
+    if args.cap < 1 or args.quiet_min < 0:
+        ap.error("--cap must be at least 1 and --quiet-min cannot be negative")
+    run, which = run or _run, which or shutil.which
+    out, err = out or sys.stdout, err or sys.stderr
+    env = os.environ if env is None else env
+    clock = (now or time.time)()
+
+    # 1. the detector's answer
+    doc, unreadable = None, False
+    try:
+        if args.stdin:
+            doc = parse_doc((stdin or sys.stdin).read())
+            unreadable = doc["status"] == "unknown" or doc.get("exit_code") == 2
+        else:
+            doc, rc = run_detect(run, args.detect_state, args.detect_timeout)
+            unreadable = rc == 2 or doc["status"] == "unknown"
+    except CannotRun as e:
+        unreadable = True
+        err.write("notify: %s\n" % e)
+    if unreadable and doc is not None:
+        err.write("notify: the detector could not read everything (its exit 2); this is not an all clear\n")
+    machine = args.machine or machine_name(doc.get("platform") if doc else (platform or sys.platform))
+    catches = catches_from(doc, machine, unreadable)
+
+    # 2. what was already pinged
+    det_state = doc.get("state_file") if doc and isinstance(doc.get("state_file"), str) else args.detect_state
+    state_dir = os.path.dirname(os.path.abspath(det_state)) if det_state else default_state_dir()
+    state_path = os.path.abspath(args.state or os.path.join(state_dir, STATE_NAME))
+    if _inside(state_path, _repo_root()):
+        err.write("notify: state file %s is inside the repo; pick a path outside it\n" % state_path)
+        return 2
+    try:
+        pinged = load_pinged(state_path)
+    except CannotRun as e:
+        err.write("notify: %s; nothing sent, because the no-repeat memory could not be read\n" % e)
+        return 2
+
+    due = [(k, line) for k, line in catches if k not in pinged or clock - pinged[k] > args.quiet_min * 60]
+    batch, more = due[:args.cap], max(len(due) - args.cap, 0)
+    summary = "%s: and %d more" % (clean(machine, 20), more) if more else None
+
+    # 3. dry run: print and stop
+    if not args.send:
+        if batch:
+            out.write("DRY RUN: nothing sent. %d line(s) would go out with --send:\n" % (len(batch) + bool(summary)))
+            out.write("".join(line + "\n" for _, line in batch) + (summary + "\n" if summary else ""))
+        else:
+            out.write("DRY RUN: nothing sent, and nothing new to send (%d catch(es) seen this run).\n" % len(catches))
+        return 2 if unreadable else 0
+
+    # 4. send
+    if sender is None:
+        name = args.sender or env.get("ZORCA_WATCHER_SENDER") or DEFAULT_SENDER
+        path = which(name)
+        if not path:
+            err.write("notify: no sender command found (looked for %r); nothing sent\n" % name)
+            return 2
+        sender = command_sender(path, run, env, args.sender_timeout)
+    failed, stopped = False, False
+    for key, line in batch:
+        result = sender(line)
+        if result == FAILED:
+            out.write("FAILED, will try again next run: %s\n" % line)
+            failed = stopped = True
+            break
+        pinged[key] = clock
+        if result == QUEUED:
+            failed = True
+            out.write("not delivered now, kept in the notifier's queue: %s\n" % line)
+        else:
+            out.write("%s: %s\n" % ("held by the notifier" if result == HELD else "sent", line))
+    if summary and not stopped:
+        if sender(summary) in (SENT, HELD):
+            out.write("sent: %s\n" % summary)
+        else:
+            failed = True
+            out.write("FAILED: %s\n" % summary)
+    if not batch:
+        out.write("nothing new to send (%d catch(es) seen this run)\n" % len(catches))
+
+    # A catch that is gone has cleared, so it is forgotten and is new if it
+    # comes back. A partial read proves nothing is gone, so it forgets nothing.
+    if not unreadable:
+        current = {k for k, _ in catches}
+        pinged = {k: v for k, v in pinged.items() if k in current}
+    try:
+        save_pinged(state_path, pinged)
+    except OSError as e:
+        err.write("notify: could not write state file %s (%s); these catches will ping again\n"
+                  % (state_path, type(e).__name__))
+        return 2
+    return 2 if unreadable else (1 if failed else 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

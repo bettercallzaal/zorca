@@ -1,0 +1,22 @@
+{
+ "_note": "Real `orca terminal read --screen --json` capture, 2026-12-06, trimmed to the bottom of the screen; user name redacted. Codex idle at its input box; the answer text above is replaced with one neutral line.",
+ "id": "00000000-0000-0000-0000-000000000000",
+ "ok": true,
+ "result": {
+  "terminal": {
+   "handle": "term_49cf755e-1f53-480c-8084-7a8cb4eab252",
+   "status": "running",
+   "tail": [
+    "• The round 2 status and results were received by the specified terminal.",
+    "  Worked for 6m 30s • 6:02 PM",
+    "› Ask Codex to do anything",
+    "  GPT-6-Luna medium · ~/orca/workspaces/sparkz/ord-1776-settings-viewer-check · Fix Sparkz Hearth p…",
+    "  ? for shortcuts"
+   ],
+   "truncated": true,
+   "limited": false,
+   "returnedLineCount": 5,
+   "source": "screen"
+  }
+ }
+}

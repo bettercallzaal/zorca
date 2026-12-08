@@ -26,7 +26,7 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 
 ## Rules
 
-- Never send, merge, post, sign, delete or change settings without Zaal's go. Exception, the self-merge rule: docs, tests, agent rules, heartbeats or prompts, once graded CLEAN with CI green.
+- Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green.
 - A grade names the exact head SHA it read and the checks it ran. The author of a change never grades it.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the reversible default, note it on the row, keep going.

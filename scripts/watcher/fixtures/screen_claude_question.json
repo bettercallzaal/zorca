@@ -1,0 +1,30 @@
+{
+ "_note": "Real `orca terminal read --screen --json` capture, 2026-12-06, trimmed to the bottom of the screen; user name redacted. Claude Code AskUserQuestion prompt, every line as rendered.",
+ "id": "00000000-0000-0000-0000-000000000000",
+ "ok": true,
+ "result": {
+  "terminal": {
+   "handle": "term_966a53af-7c36-4262-86e4-482862cbdd59",
+   "status": "running",
+   "tail": [
+    "❯ Use the AskUserQuestion tool to ask me one question: Should the probe continue? with the two",
+    "  options Yes and No. Do nothing else.",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────",
+    " ☐ Probe",
+    "Should the probe continue?",
+    "❯ 1. Yes",
+    "     Continue the probe.",
+    "  2. No",
+    "     Stop the probe.",
+    "  3. Type something.",
+    "────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "  4. Chat about this",
+    "Enter to select · ↑/↓ to navigate · Esc to cancel"
+   ],
+   "truncated": false,
+   "limited": false,
+   "returnedLineCount": 13,
+   "source": "screen"
+  }
+ }
+}

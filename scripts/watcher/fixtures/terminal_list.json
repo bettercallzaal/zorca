@@ -1,0 +1,125 @@
+{
+ "_note": "Real `orca terminal list --json` capture, 2026-12-06, cut to 5 of 11 panes; previews shortened and user name redacted.",
+ "id": "ab6f1ba9-37e8-4c85-a169-7852b3802710",
+ "ok": true,
+ "result": {
+  "terminals": [
+   {
+    "handle": "term_19cb73e4-d77d-4f20-9405-8cea5866401e",
+    "ptyId": "c5f3e87f-7b91-4d71-9eda-be992dce16be::/Users/user/orca/workspaces/zorca/zorca@@789b88bc",
+    "incarnationId": "684cc83d-7ca5-43ea-94f7-a6fe2e776434",
+    "orphaned": false,
+    "worktreeId": "c5f3e87f-7b91-4d71-9eda-be992dce16be::/Users/user/orca/workspaces/zorca/zorca",
+    "worktreePath": "/Users/user/orca/workspaces/zorca/zorca",
+    "branch": "refs/heads/agents-home-ord-1774",
+    "tabId": "9b4dc6e3-2663-40ab-a72e-63605c069235",
+    "leafId": "1a2be340-9776-4770-b5d8-16b69f655da2",
+    "title": "Mac orchestrator schedules and ORD-1776 resume",
+    "connected": true,
+    "writable": true,
+    "lastOutputAt": 1796604694175,
+    "preview": "[WAITING FOR YOU] Mac  Mac orchestrato-  ctx 59%  week 1%\nagent counts: not read on this machine yet (run zao-numbers --cache-only)\nload 4.5 ok | 2 idle | running 2: ord-1790-watch Show help for, zorca Confirm the watcher | awa…\n⏵⏵ auto mode on (shift+tab to cycle) · PR #14 · ← 3 agents",
+    "executionHostId": "local",
+    "agentIdentity": "claude"
+   },
+   {
+    "handle": "term_49cf755e-1f53-480c-8084-7a8cb4eab252",
+    "ptyId": "6d85ef28-6b2a-42d5-82c0-b0a73693e4f7::/Users/user/orca/workspaces/sparkz/ord-1776-settings-viewer-check@@3d4b2d28",
+    "incarnationId": "849267fb-ae7b-437e-baf0-fb4c7a90098e",
+    "orphaned": false,
+    "worktreeId": "6d85ef28-6b2a-42d5-82c0-b0a73693e4f7::/Users/user/orca/workspaces/sparkz/ord-1776-settings-viewer-check",
+    "worktreePath": "/Users/user/orca/workspaces/sparkz/ord-1776-settings-viewer-check",
+    "branch": "refs/heads/bettercallzaal/ord-1776-settings-viewer-check",
+    "tabId": "0fe9537c-4b7d-4454-b469-af75741af21b",
+    "leafId": "4d9a6b63-bc4d-4e8b-a032-36e765f95c9a",
+    "title": "Fix Sparkz Hearth privacy in ORD-177 | ord-1776-settings-vie...",
+    "connected": true,
+    "writable": true,
+    "lastOutputAt": 1796598165670,
+    "preview": "› Ask Codex to do anything\n  GPT-6-Luna medium · ~/orca/workspaces/sparkz/ord-1776-settings-viewer-check · Fix Sparkz Hearth p…\n  ? for shortcuts",
+    "executionHostId": "local",
+    "agentIdentity": "codex"
+   },
+   {
+    "handle": "term_fb55c200-2af9-4649-a49b-b84c7cb7e386",
+    "ptyId": "d607ff2a-ac96-40d7-8917-0895daab1f4e::/Users/user/orca/workspaces/ZAO OS V1/orchestrator3@@d76b4abd",
+    "incarnationId": "a0cecbfa-c6a9-4412-a4ce-fc5f24535944",
+    "orphaned": false,
+    "worktreeId": "d607ff2a-ac96-40d7-8917-0895daab1f4e::/Users/user/orca/workspaces/ZAO OS V1/orchestrator3",
+    "worktreePath": "/Users/user/orca/workspaces/ZAO OS V1/orchestrator3",
+    "branch": "refs/heads/bettercallzaal/orchestrator3",
+    "tabId": "18b0631b-3037-461e-b672-de04a908b702",
+    "leafId": "0d129686-2bda-47b4-9a7e-5f5d7997b6f6",
+    "title": "⠇ Send task status | orchestrator3",
+    "connected": true,
+    "writable": true,
+    "lastOutputAt": 1796604696038,
+    "preview": "• Working (43m 09s • esc to interrupt)\n  └ Tip: Use /fork to branch the current chat into a new thread.\n› Ask Codex to do anything\n  GPT-6-Luna medium · ~/orca/workspaces/ZAO OS V1/orchestrator3 · Send task status\n  ? for shortcuts",
+    "executionHostId": "local",
+    "agentIdentity": "codex"
+   },
+   {
+    "handle": "term_04716078-94e4-4160-be98-5b5aad593c5c",
+    "ptyId": "c5f3e87f-7b91-4d71-9eda-be992dce16be::/Users/user/orca/workspaces/zorca/ord-1790-watcher-detect@@935d9c48",
+    "incarnationId": "3f89322f-4c21-4294-9aef-65aabbe6e485",
+    "orphaned": false,
+    "worktreeId": "c5f3e87f-7b91-4d71-9eda-be992dce16be::/Users/user/orca/workspaces/zorca/ord-1790-watcher-detect",
+    "worktreePath": "/Users/user/orca/workspaces/zorca/ord-1790-watcher-detect",
+    "branch": "refs/heads/bettercallzaal/ord-1790-watcher-detect",
+    "tabId": "d8f32cc8-f2b3-421d-8d5a-db1e62ca69f4",
+    "leafId": "8294fefc-f8df-429b-adb5-d0568c59d8b4",
+    "title": "ORD-1790 watcher detector PR 1",
+    "connected": true,
+    "writable": true,
+    "lastOutputAt": 1796604695912,
+    "preview": "[WORKING] Mac  ORD-1790 watche-  ctx 32%  week 1%\nagent counts: not read on this machine yet (run zao-numbers --cache-only)\nload 4.5 ok | 2 idle | running 2: ord-1790-watch Show help for, zorca Confirm the watcher | awa…\n⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 3 agents",
+    "executionHostId": "local",
+    "agentIdentity": "claude"
+   },
+   {
+    "handle": "term_06cb294f-deb1-445a-b771-dbeaee7f347c",
+    "ptyId": "d607ff2a-ac96-40d7-8917-0895daab1f4e::/Users/user/orca/workspaces/ZAO OS V1/storage@@c896ce8c",
+    "incarnationId": "a9c947da-75b3-4b8c-b5d1-59222825829e",
+    "orphaned": true,
+    "recordedPaneKey": "664d7ddd-7989-4317-9d85-a3f01189f2ec:f6607c40-d1ad-4f10-bd01-9135193fc2d2",
+    "worktreeId": "d607ff2a-ac96-40d7-8917-0895daab1f4e::/Users/user/orca/workspaces/ZAO OS V1/storage",
+    "worktreePath": "/Users/user/orca/workspaces/ZAO OS V1/storage",
+    "branch": "refs/heads/bettercallzaal/storage-lane-opening",
+    "tabId": "pty:d607ff2a-ac96-40d7-8917-0895daab1f4e::/Users/user/orca/workspaces/ZAO OS V1/storage@@c896ce8c",
+    "leafId": "pty:d607ff2a-ac96-40d7-8917-0895daab1f4e::/Users/user/orca/workspaces/ZAO OS V1/storage@@c896ce8c",
+    "title": "storage",
+    "connected": true,
+    "writable": true,
+    "lastOutputAt": 1796533546855,
+    "preview": "Resume this session with:\nclaude --resume 00000000-0000-0000-0000-000000000000\nuser@host storage %",
+    "executionHostId": "local"
+   }
+  ],
+  "hostScope": {
+   "hostIds": [
+    "local"
+   ],
+   "omittedHostIds": [
+    "runtime:29683dd3-6dc0-4f59-9045-067dc72e10eb"
+   ],
+   "omittedHostSelectors": [
+    {
+     "hostId": "runtime:29683dd3-6dc0-4f59-9045-067dc72e10eb",
+     "selector": "--environment desktop"
+    }
+   ]
+  },
+  "topologyRevisions": {
+   "c5f3e87f-7b91-4d71-9eda-be992dce16be::/Users/user/orca/workspaces/zorca/zorca": 2,
+   "6d85ef28-6b2a-42d5-82c0-b0a73693e4f7::/Users/user/orca/workspaces/sparkz/ord-1776-settings-viewer-check": 126,
+   "d607ff2a-ac96-40d7-8917-0895daab1f4e::/Users/user/orca/workspaces/ZAO OS V1/orchestrator3": 2806,
+   "c5f3e87f-7b91-4d71-9eda-be992dce16be::/Users/user/orca/workspaces/zorca/ord-1790-watcher-detect": 2,
+   "d607ff2a-ac96-40d7-8917-0895daab1f4e::/Users/user/orca/workspaces/ZAO OS V1/storage": 2806
+  },
+  "totalCount": 5,
+  "truncated": false
+ },
+ "_meta": {
+  "runtimeId": "ec2f275b-6fb7-4946-8a70-133291ee9997"
+ }
+}

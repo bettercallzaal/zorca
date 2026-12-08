@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""zorca watcher, part 3 of 3: the nudge (ORD-1790).
+
+Takes detector JSON and, only where it is safe, sends an idle standing-role
+agent pane the tick line from its role file. Sending requires detector output
+from this program and a configured handle-to-role allowlist; --stdin is dry-run
+only. Everything else is left for the phone ping. Python 3 standard library only.
+
+DRY RUN IS THE DEFAULT. Without --send it prints what it would send and to
+which pane, sends nothing and writes nothing of its own.
+
+A pane is nudged only when ALL of this holds:
+  - the detector flagged it NO_OUTPUT and nothing else, and read its rendered
+    screen (a failed or unknown read is never nudged);
+  - it shows no approval or question prompt, to the detector or to a fresh
+    read of its screen taken just before the send;
+  - that fresh read shows an idle agent prompt: an empty input box and no
+    turn in progress;
+  - Orca says it holds an agent (never a shell pane), connected, not orphaned;
+  - its full handle is in standing-panes.json with the matching role, and its
+    title maps to that standing role (orchestrator, coordinator) by a short
+    explicit list: the whole title, or a listed opening such as
+    "Mac orchestrator". A worker pane, finished or not, has no mapping and is
+    never nudged;
+  - it was not nudged in the last 60 minutes, and fewer than 3 panes were
+    nudged this run.
+
+THE ONLY TEXT THIS PROGRAM CAN SEND is a tick line: the one bullet under
+"## Loop" in roles/<role>.md of this repo that names "the full tick". It
+cannot send "y", "yes", "allow", a number or a bare Enter, and it never
+closes, creates or renames a pane.
+
+The send is one command, through one function (orca_sender). It is mail, not
+typing: Orca's own help says never to type into another agent's input.
+
+    orca orchestration send --from <sender> --to <handle> --type handoff
+        --subject "<tick line>" --body "<tick line>" --json
+
+<sender> is the handle this watcher sends as. It must be given, with --from or
+ZORCA_WATCHER_FROM; with --send and no sender, nothing is sent (exit 2).
+
+Output lines carry the pane title and the flag only, never screen text,
+prompt wording or a folder path.
+
+Exit codes: 0 = nudged, or nothing to nudge. 1 = a send failed. 2 = could not
+run (bad or stale input, the detector's own exit 2, unreadable state, no orca,
+no sender identity, a role file that is missing or has no tick line).
+"""
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _sibling(name):
+    """Load the file next to this one as a module, so the screen matchers and
+    the input contract are the detector's and notify's own, not a copy."""
+    loader = importlib.machinery.SourceFileLoader("zorca_watcher_" + name, os.path.join(HERE, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True     # no __pycache__ beside the scripts
+    try:
+        loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = keep
+    return mod
+
+
+D = _sibling("detect")
+N = _sibling("notify")
+
+QUIET_MIN = 60          # one nudge per pane per this many minutes
+CAP = 3                 # nudges per run
+MAX_AGE_MIN = 10        # a detector answer older than this is not acted on
+TICK_MIN, TICK_MAX = 20, 400
+TICK_MARK = "the full tick"
+STATE_VERSION = 1
+STATE_NAME = "nudge-state.json"
+PANES_NAME = "standing-panes.json"
+PANES_ENV = "ZORCA_WATCHER_PANES"
+NUDGE_FLAG = "NO_OUTPUT"
+
+SENT, FAILED = "sent", "failed"
+
+# Standing roles only. A role is here because roles/<file> exists for it.
+ROLE_FILES = {"orchestrator": "orchestrator.md", "coordinator": "coordinator.md"}
+
+# Pane title -> role, after the detector's title clean-up (leading spinner
+# dropped, lower case, single spaces). Two short explicit lists and nothing
+# fuzzy: TITLE_ROLES is the whole title, TITLE_STARTS is the opening words of
+# a title (followed by a space or the end, so "mac orchestrator3" is no match).
+# A role word in the middle of a title never matches: "grader for
+# orchestrator" and "Route task to coordinator" are worker panes.
+TITLE_ROLES = {
+    "orchestrator": "orchestrator",
+    "orchestrator (mac)": "orchestrator",
+    "coordinator": "coordinator",
+    "coordinator (pc)": "coordinator",
+    "coordinator (desktop)": "coordinator",
+}
+TITLE_STARTS = (
+    ("mac orchestrator", "orchestrator"),
+    ("desktop coordinator", "coordinator"),
+)
+TYPE = "handoff"        # orca's help: to make an agent act, send a question or handoff
+FROM_ENV = "ZORCA_WATCHER_FROM"
+
+CannotRun = N.CannotRun
+
+
+# ---------------------------------------------------------------- tick lines
+
+def ok_text(text):
+    """True only for something shaped like a tick line: one plain line of a
+    sentence's length that names the full tick. "y", "yes", "allow", a number
+    and the empty string all fail here."""
+    return (isinstance(text, str) and TICK_MIN <= len(text) <= TICK_MAX
+            and text == text.strip() and text[:1].isalnum()
+            and not any(ord(c) < 32 or ord(c) == 127 for c in text)
+            and TICK_MARK in text)
+
+
+def tick_line(role_text):
+    """The tick line of one role file, or None.
+
+    It is the single "- " bullet under "## Loop" that names the full tick,
+    without the bullet mark. Zero or two such bullets is None: the file is
+    not guessed at.
+    """
+    found, in_loop = [], False
+    for raw in str(role_text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("#"):
+            in_loop = bool(re.match(r"##\s+Loop\s*$", line))
+            continue
+        if in_loop and line.startswith("- ") and TICK_MARK in line:
+            found.append(line[2:].strip())
+    return found[0] if len(found) == 1 and ok_text(found[0]) else None
+
+
+def roles_dir():
+    return os.path.join(N._repo_root(), "roles")
+
+
+def load_ticks(folder):
+    """{role: tick line} for every role file that has exactly one."""
+    ticks = {}
+    for role, name in ROLE_FILES.items():
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                line = tick_line(f.read())
+        except (OSError, ValueError):
+            line = None
+        if line:
+            ticks[role] = line
+    return ticks
+
+
+def role_for(title, mapping, starts=()):
+    t = D._norm_title(title)
+    if t in mapping:
+        return mapping[t]
+    for start, role in starts:
+        if t == start or t.startswith(start + " "):
+            return role
+    return None
+
+
+# ---------------------------------------------------------------- idle check
+
+_BOX = re.compile(r"^\s*[❯›]")
+_EMPTY_BOX = re.compile(r"^\s*[❯›]\s*$")
+_CODEX_PLACEHOLDER = re.compile(r"^\s*›\s+Ask Codex to do anything\s*$")
+_BUSY = re.compile(r"esc to interrupt", re.I)
+
+
+def is_idle_prompt(lines):
+    """True when the bottom of the screen is an agent's empty input box and no
+    turn is running. A box with typed text in it is not idle: a send would be
+    added to someone's draft."""
+    out = [l for l in D._trim(lines) if l.strip()][-D.PROMPT_WINDOW:]
+    if not out or D.find_prompt(lines) or any(_BUSY.search(l) for l in out):
+        return False
+    boxes = [l for l in out if _BOX.match(l)]
+    return bool(boxes) and bool(_EMPTY_BOX.match(boxes[-1]) or _CODEX_PLACEHOLDER.match(boxes[-1]))
+
+
+def read_live(run, orca_path, pane_id, timeout):
+    """(fresh screen, Orca's pane handle) or (None, None) if unavailable."""
+    try:
+        rc, text = run([orca_path, "terminal", "read", "--terminal", pane_id, "--screen", "--json"], timeout)
+        if rc != 0:
+            return None, None
+        doc = json.loads(text)
+        terminal = doc.get("result", {}).get("terminal", {}) if isinstance(doc, dict) else {}
+        lines, source = D.parse_screen(text)
+    except (OSError, subprocess.SubprocessError, D.CannotRun):
+        return None, None
+    except (TypeError, ValueError, AttributeError):
+        return None, None
+    handle = terminal.get("handle") or terminal.get("id")
+    return (lines, handle) if source == "screen" and isinstance(handle, str) else (None, None)
+
+
+def load_standing_panes(path):
+    """Read a strict {full terminal handle: role} allowlist."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        raise CannotRun("standing pane allowlist is missing or unreadable: %s" % path)
+    if not isinstance(doc, dict) or not doc or not all(
+            isinstance(h, str) and _HANDLE.match(h) and role in ROLE_FILES
+            for h, role in doc.items()):
+        raise CannotRun("standing pane allowlist is empty or has an unknown shape: %s" % path)
+    return doc
+
+
+# ---------------------------------------------------------------- state file
+
+def load_nudged(path):
+    """{pane id: time of the last nudge}. {} when there is no file yet."""
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        raise CannotRun("state file %s is unreadable" % path)
+    nudged = doc.get("nudged") if isinstance(doc, dict) and doc.get("version") == STATE_VERSION else None
+    if not isinstance(nudged, dict) or not all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in nudged.values()):
+        raise CannotRun("state file %s has an unknown shape" % path)
+    return nudged
+
+
+def save_nudged(path, nudged):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"version": STATE_VERSION, "nudged": nudged}, f, indent=1)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- sending
+
+def _run(argv, timeout):
+    done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                          encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+    return done.returncode, done.stdout
+
+
+_HANDLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+
+
+def orca_sender(orca_path, run, timeout, allowed, sender_id):
+    """THE ONE PLACE THAT WRITES TO A PANE'S AGENT. -> send(pane_id, text) ->
+    SENT or FAILED. It mails the pane through `orca orchestration send`; it
+    never types into a pane. It refuses, without running anything, any text
+    that is not one of the tick lines in `allowed`, so no caller can make it
+    say anything else. Subject and body are both that one line. Nothing orca
+    prints is passed on."""
+    allowed = frozenset(t for t in allowed if ok_text(t))
+
+    def send(pane_id, text):
+        if text not in allowed or not all(isinstance(h, str) and _HANDLE.match(h) for h in (pane_id, sender_id)):
+            return FAILED
+        try:
+            rc, out = run([orca_path, "orchestration", "send", "--from", sender_id, "--to", pane_id,
+                           "--type", TYPE, "--subject", text, "--body", text, "--json"], timeout)
+        except (OSError, subprocess.SubprocessError):
+            return FAILED
+        if rc != 0:
+            return FAILED
+        try:
+            doc = json.loads(out)
+        except (ValueError, TypeError):
+            return FAILED
+        return SENT if isinstance(doc, dict) and doc.get("ok") is True else FAILED
+    return send
+
+
+# ---------------------------------------------------------------- choosing
+
+def _checked_at(doc):
+    try:
+        return datetime.datetime.strptime(doc.get("checked_at"), "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def candidates(doc, mapping, ticks, starts=()):
+    """Pure. The detector's answer -> ([(pane, role)], [(pane, reason)], bad).
+
+    Only panes flagged NO_OUTPUT are listed at all. `bad` is the sorted roles
+    of panes that were otherwise fit but whose role file gave no tick line.
+    """
+    flags = {}
+    for f in doc["flags"]:
+        if isinstance(f.get("pane_id"), str):
+            flags.setdefault(f["pane_id"], set()).add(f["flag"])
+        for other in f.get("other_panes") if isinstance(f.get("other_panes"), list) else []:
+            if isinstance(other, str):
+                flags.setdefault(other, set()).add(f["flag"])
+    panes = {}
+    for p in doc.get("panes") if isinstance(doc.get("panes"), list) else []:
+        if isinstance(p, dict) and isinstance(p.get("pane_id"), str):
+            panes[p["pane_id"]] = p
+    fit, left, bad = [], [], set()
+    for pane_id in sorted(k for k, v in flags.items() if NUDGE_FLAG in v):
+        p = panes.get(pane_id) or {"pane_id": pane_id, "title": ""}
+        reason = None
+        if "APPROVAL_WAIT" in flags[pane_id] or p.get("prompt"):
+            reason = "a prompt is waiting"
+        elif p.get("read") is not True or not isinstance(p.get("unchanged_min"), (int, float)):
+            reason = "screen not read"
+        elif p.get("orphaned") is not False or p.get("connected") is not True:
+            reason = "pane not live"
+        elif not p.get("agent"):
+            reason = "shell pane"
+        elif flags[pane_id] != {NUDGE_FLAG}:
+            reason = "other flags on it"
+        elif not role_for(p.get("title"), mapping, starts):
+            reason = "not a standing role"
+        elif role_for(p.get("title"), mapping, starts) not in ticks:
+            reason = "no tick line for its role"
+            bad.add(role_for(p.get("title"), mapping, starts))
+        if reason:
+            left.append((p, reason))
+        else:
+            fit.append((p, role_for(p.get("title"), mapping, starts)))
+    # Two panes claiming one role: nobody can say which is the real one.
+    seen = {}
+    for p, role in fit:
+        seen.setdefault(role, []).append(p)
+    for role, members in seen.items():
+        if len(members) > 1:
+            left.extend((p, "two panes claim its role") for p in members)
+    fit = [(p, role) for p, role in fit if len(seen[role]) == 1]
+    return fit, left, sorted(bad)
+
+
+def _name(p):
+    title = N.clean(p.get("title"), N.TITLE_MAX)
+    return "'%s'" % title if title else "pane %s" % N.clean(p.get("pane_id"), 20)
+
+
+def main(argv=None, sender=None, run=None, which=None, now=None, stdin=None, out=None, err=None,
+         roles=None, env=None):
+    ap = argparse.ArgumentParser(prog="nudge", description="Send an idle standing-role agent pane its tick "
+                                 "line. Dry run unless --send is given.")
+    ap.add_argument("--send", action="store_true", help="really send; without it nothing is sent")
+    ap.add_argument("--stdin", action="store_true", help="read the detector JSON from stdin instead of running detect")
+    ap.add_argument("--from", dest="sender_id", default=None, metavar="HANDLE",
+                    help="the handle this watcher sends as (default: $%s); --send needs one" % FROM_ENV)
+    ap.add_argument("--panes", default=None, help="standing pane allowlist (default: $%s or %s)"
+                    % (PANES_ENV, PANES_NAME))
+    ap.add_argument("--map", action="append", default=[], metavar="TITLE=ROLE",
+                    help="also treat the pane with exactly this title as ROLE (%s); may repeat"
+                    % ", ".join(sorted(ROLE_FILES)))
+    ap.add_argument("--state", default=None, help="this command's own state file (default: %s next to the "
+                    "detector's state file)" % STATE_NAME)
+    ap.add_argument("--detect-state", default=None, help="state file handed to detect when this command runs it")
+    ap.add_argument("--detect-timeout", type=float, default=300, help="seconds allowed for the detector run")
+    ap.add_argument("--orca", default="orca", help="orca CLI name or path")
+    ap.add_argument("--timeout", type=float, default=30, help="seconds allowed per orca command")
+    args = ap.parse_args(argv)
+    if args.send and args.stdin:
+        err = err or sys.stderr
+        err.write("nudge: --stdin is for dry runs only; --send needs detector output from this program\n")
+        return 2
+    mapping = dict(TITLE_ROLES)
+    for item in args.map:
+        title, sep, role = item.rpartition("=")
+        if not sep or not D._norm_title(title) or role not in ROLE_FILES:
+            ap.error("--map wants TITLE=ROLE with ROLE one of: %s" % ", ".join(sorted(ROLE_FILES)))
+        mapping[D._norm_title(title)] = role
+    run, which = run or _run, which or shutil.which
+    out, err = out or sys.stdout, err or sys.stderr
+    env = os.environ if env is None else env
+    clock = (now or time.time)()
+    sender_id = args.sender_id or env.get(FROM_ENV) or ""
+    if args.send and not _HANDLE.match(sender_id):
+        err.write("nudge: --send needs a sender identity: --from <handle> or %s; nothing sent\n" % FROM_ENV)
+        return 2
+
+    # 1. the detector's answer; without one there is nothing to act on
+    try:
+        if args.stdin:
+            doc = N.parse_doc((stdin or sys.stdin).read())
+            unreadable = doc["status"] == "unknown" or doc.get("exit_code") == 2
+        else:
+            doc, rc = N.run_detect(run, args.detect_state, args.detect_timeout)
+            unreadable = rc == 2 or doc["status"] == "unknown"
+    except CannotRun as e:
+        err.write("nudge: %s; nothing sent\n" % e)
+        return 2
+    if unreadable:
+        err.write("nudge: the detector could not read everything (its exit 2); this is not an all clear\n")
+    checked = _checked_at(doc)
+    if checked is None or not -60 <= clock - checked <= MAX_AGE_MIN * 60:
+        err.write("nudge: the detector answer has no usable time or is over %d minutes old; nothing sent\n"
+                  % MAX_AGE_MIN)
+        return 2
+
+    panes_path = args.panes or env.get(PANES_ENV) or os.path.join(HERE, PANES_NAME)
+    try:
+        standing = load_standing_panes(panes_path)
+    except CannotRun as e:
+        if args.send:
+            err.write("nudge: %s; nothing sent\n" % e)
+            return 2
+        standing = {}
+
+    # 2. what was already nudged
+    det_state = doc.get("state_file") if isinstance(doc.get("state_file"), str) else args.detect_state
+    state_dir = os.path.dirname(os.path.abspath(det_state)) if det_state else N.default_state_dir()
+    state_path = os.path.abspath(args.state or os.path.join(state_dir, STATE_NAME))
+    if N._inside(state_path, N._repo_root()):
+        err.write("nudge: state file %s is inside the repo; pick a path outside it\n" % state_path)
+        return 2
+    try:
+        nudged = load_nudged(state_path)
+    except CannotRun as e:
+        err.write("nudge: %s; nothing sent, because the one-per-hour memory could not be read\n" % e)
+        return 2
+
+    # 3. who is fit, on the detector's word
+    ticks = load_ticks(roles or roles_dir())
+    # --map is a convenience for dry runs only; it cannot authorize a send.
+    fit, left, bad = candidates(doc, TITLE_ROLES if args.send else mapping, ticks, TITLE_STARTS)
+    if args.send:
+        authorized, refused = [], []
+        for p, role in fit:
+            if standing.get(p["pane_id"]) != role:
+                refused.append((p, "pane handle is not allowlisted for this role"))
+            else:
+                authorized.append((p, role))
+        fit, left = authorized, left + refused
+    flagged = len(fit) + len(left)
+    for role in bad:
+        err.write("nudge: role file roles/%s is missing from this checkout, or has no single 'the full tick' "
+                  "bullet under '## Loop'; panes of that role are not nudged\n" % ROLE_FILES[role])
+    orca_path = which(args.orca) if fit else None
+    if fit and not orca_path:
+        err.write("nudge: orca CLI not found on PATH (looked for %r); nothing sent\n" % args.orca)
+        return 2
+    if args.send and sender is None and fit:
+        sender = orca_sender(orca_path, run, args.timeout, ticks.values(), sender_id)
+    if not args.send:
+        out.write("DRY RUN: nothing sent.\n")
+
+    # 4. one pane at a time: limits, a fresh look at the screen, then the send
+    done, failed, stopped = 0, False, False
+    for p, role in fit:
+        pane_id, text = p["pane_id"], ticks[role]
+        last = nudged.get(pane_id)
+        if last is not None and clock - last <= QUIET_MIN * 60:
+            left.append((p, "nudged in the last %d min" % QUIET_MIN))
+            continue
+        if done >= CAP:
+            left.append((p, "over the cap of %d a run" % CAP))
+            continue
+        if stopped:
+            left.append((p, "an earlier send failed"))
+            continue
+        lines, read_handle = read_live(run, orca_path, pane_id, args.timeout)
+        if lines is None:
+            left.append((p, "screen not read"))
+            continue
+        if args.send and (read_handle != pane_id or standing.get(read_handle) != role):
+            left.append((p, "fresh pane handle does not match the allowlist"))
+            continue
+        if D.find_prompt(lines):
+            left.append((p, "a prompt is waiting"))
+            continue
+        if not is_idle_prompt(lines):
+            left.append((p, "not at an idle agent prompt"))
+            continue
+        if not ok_text(text) or text not in ticks.values():      # belt and braces; orca_sender checks again
+            left.append((p, "no tick line for its role"))
+            continue
+        done += 1
+        if not args.send:
+            note = " [send would refuse: handle is not allowlisted]" if standing.get(pane_id) != role else ""
+            out.write("would nudge: %s %s, text: %s%s\n" % (_name(p), NUDGE_FLAG, text, note))
+        elif sender(pane_id, text) == SENT:
+            nudged[pane_id] = clock
+            out.write("nudged: %s %s\n" % (_name(p), NUDGE_FLAG))
+        else:
+            failed = stopped = True
+            out.write("FAILED, not recorded, will try again next run: %s %s\n" % (_name(p), NUDGE_FLAG))
+    for p, reason in left:
+        out.write("left for the phone: %s %s (%s)\n" % (_name(p), NUDGE_FLAG, reason))
+    if not done:
+        out.write("nothing to nudge (%d pane(s) flagged %s)\n" % (flagged, NUDGE_FLAG))
+
+    if args.send:
+        nudged = {k: v for k, v in nudged.items() if clock - v <= QUIET_MIN * 60}
+        try:
+            save_nudged(state_path, nudged)
+        except OSError as e:
+            err.write("nudge: could not write state file %s (%s); a pane may be nudged again within the hour\n"
+                      % (state_path, type(e).__name__))
+            return 2
+    return 2 if unreadable or bad else (1 if failed else 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
