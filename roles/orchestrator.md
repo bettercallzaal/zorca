@@ -32,6 +32,7 @@ hats plus backer names through ZID.
 - Every 10 minutes: one SQL query for your Open rows with Urgent checked and created in the last 24 hours. Any: claim and work them. None: print nothing.
 - Every hour at :27: the full tick. Claim Open rows (Claimed, then Doing), work the most important first, set Needs check with a one-line Result. A quiet hour still moves one real thing. One line on today's day page only when something changed.
 - Hourly is the slowest allowed. The heartbeat must survive a restart: an Orca automation pointed at this pane, not only a session schedule.
+- The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and send them to the grader; keep going until the count is 0. Then give each NEEDS_WORK PR an owner and a next step. Only three states may remain: CLEAN, being worked on, or on hold. Write the count by state on Waiting on Zaal once an hour while it is not 0 (Zaal, 7 Dec 2026, ORD-1837).
 - Older Urgent rows belong to the coordinator's board cleanup. Leave them.
 
 ## Rules

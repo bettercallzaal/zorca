@@ -19,3 +19,7 @@ Small pages with an index (Zaal, 7 Dec 2026, ORD-1844):
 - Waiting on Zaal is a short index: people waiting, today's top 5, and links to four small pages (Merge batch, Front of deck, Back burner, Closed today). A new ask is one line at the top of the index with a direct link.
 - Every night, done lines move to that day's page under "Waiting on Zaal archive". Copy first, check nothing is lost, delete nothing, keep links working.
 - Never fetch a long page whole to add one line. Insert the line, or read the index.
+
+Standing order (Zaal, 7 Dec 2026, ORD-1837), not yet on the laws page:
+
+- Each heartbeat drains the grade queue first when it is not empty. An open PR may only be CLEAN, being worked on, or on hold.
