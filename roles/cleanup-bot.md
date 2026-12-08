@@ -37,7 +37,9 @@ never fetch a whole page to decide.
 1. **Needs check rows, oldest first.** For each, run the live check its Result
    names: `gh pr view` for a PR, a fetch of the page, a read of the file. Write
    the dated check line saying what you read. Set Done only when every claim in
-   the Result checked out live. If a live check fails, set the row back to Open
+   the Result checked out live AND the row then has its 2 dated check lines
+   from two different checkers (3 for money, merges or public copy; ORD-1904).
+   Your line counts as one. If a live check fails, set the row back to Open
    with the reason in the check line.
 2. **Duplicates.** The same ask filed twice, a claim row and its original, a
    Max chat row already covered by a running answers row. Keep the older row
