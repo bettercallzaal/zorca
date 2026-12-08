@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""zorca watcher: open pull requests that sit in a bad state (ORD-1903).
+
+Flags any open pull request that has sat in a non-allowed state for more than
+one hour, so a drain never stalls silently. Python 3 standard library only.
+
+READ ONLY. It reads from GitHub through the `gh` command and nothing else. It
+writes no file, sends nothing, comments on nothing and never prints a comment
+body.
+
+Non-allowed states (flagged when older than --minutes, default 60):
+  WAITING_ON_GRADE     not a draft, and no verdict comment on the PR.
+  NEEDS_REGRADE        the latest verdict names a head sha that is not the PR's
+                       current head, or names no sha at all.
+  NEEDS_WORK_NO_MOVE   the latest verdict is NEEDS_WORK at the current head and
+                       nothing has been pushed since.
+Allowed (never flagged): a draft; a title containing the word HOLD; a latest
+verdict of CLEAN at the current head (that waits on the owner's merge).
+
+Age: for WAITING_ON_GRADE and NEEDS_REGRADE, time since anything last happened
+on the pull request (its updatedAt, age_source "updatedAt"). No field gh
+returns is a reliable push time: a commit's own date can be days older than
+its push, and check start times are reused when an already-checked sha is
+pushed again. A push always moves updatedAt, so this age can never make a
+fresh push look stale; a comment also moves it, so a pull request under
+discussion is under-aged, never over-aged. For NEEDS_WORK_NO_MOVE, time since the verdict
+comment (age_source "verdict"). The age must be strictly greater than the
+threshold: exactly 60 minutes is not flagged, 61 is.
+
+Verdict comments, three shapes, each matched at the start of a line so a
+sentence that only mentions the word CLEAN never counts:
+  Seat evaluator verdict (read-only code review), head <sha>: **CLEAN**
+  VERDICT: CLEAN at <sha> (...)     Verdict: NEEDS_WORK at <sha>
+  NEEDS_WORK <sha>                  CLEAN <sha>
+An older "VERDICT: X" with no sha is a verdict with an unknown head. A sha may
+be 7 to 40 hex characters and is matched as a prefix of the current head.
+
+Input: by default it runs, for each --owner (repeatable; default bettercallzaal
+and ZAODEVZ),
+  gh search prs --owner <owner> --state open --json repository,number,title,isDraft,updatedAt --limit 200
+and per PR
+  gh pr view <n> --repo <owner/repo> --json headRefOid,isDraft,title,updatedAt,comments
+Every call has a timeout. --from-json FILE reads a list of PR objects instead
+(each with repo or repository, number, and the pr view fields); no network is
+touched. --now ISO_TIME overrides the clock.
+
+Output, JSON on stdout:
+  {"checked": N, "flagged": [{repo, number, title, state, age_minutes, head,
+   age_source}], "unreadable": [{repo, number, reason}]}
+
+Exit codes: 0 = nothing flagged. 1 = at least one flagged. 2 = could not run
+(gh missing, search failed, bad input), or every PR was unreadable, or no PR
+was found at all: an empty result is never a clean bill of health.
+"""
+import argparse
+import datetime
+import json
+import re
+import shutil
+import subprocess
+import sys
+
+DEFAULT_OWNERS = ["bettercallzaal", "ZAODEVZ"]
+DEFAULT_MINUTES = 60.0
+SEARCH_TIMEOUT = 60
+VIEW_TIMEOUT = 45
+TITLE_MAX = 80
+
+WAITING_ON_GRADE = "WAITING_ON_GRADE"
+NEEDS_REGRADE = "NEEDS_REGRADE"
+NEEDS_WORK_NO_MOVE = "NEEDS_WORK_NO_MOVE"
+
+_V = r"(CLEAN|NEEDS_WORK)"
+_SHA = r"([0-9a-fA-F]{7,40})"
+VERDICT_PATTERNS = [
+    # Seat evaluator verdict (read-only code review), head <sha>: **CLEAN**
+    re.compile(r"^\s*Seat evaluator verdict\b[^\n]*?\bhead\s+" + _SHA + r"\s*:\s*\**\s*" + _V + r"\b"),
+    # VERDICT: CLEAN at <sha> ...   /   Verdict: NEEDS_WORK at <sha>   /   VERDICT: CLEAN
+    re.compile(r"^\s*\**verdict\**\s*:\s*\**\s*" + _V + r"\**(?:\s+at\s+" + _SHA + r"\b)?(?=\s|$|[.,;(])",
+               re.IGNORECASE),
+    # NEEDS_WORK <sha>   /   CLEAN <sha>
+    re.compile(r"^\s*" + _V + r"\s+" + _SHA + r"\b"),
+]
+
+
+class CannotRun(Exception):
+    """The run cannot give a trustworthy answer."""
+
+
+def parse_time(text):
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        t = datetime.datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=datetime.timezone.utc)
+    return t
+
+
+def parse_verdict(body):
+    """Return (verdict, sha or None) for the first verdict line, else None."""
+    if not isinstance(body, str):
+        return None
+    for line in body.splitlines():
+        m = VERDICT_PATTERNS[0].match(line)
+        if m:
+            return m.group(2).upper(), m.group(1).lower()
+        m = VERDICT_PATTERNS[1].match(line)
+        if m:
+            return m.group(1).upper(), (m.group(2).lower() if m.group(2) else None)
+        m = VERDICT_PATTERNS[2].match(line)
+        if m:
+            return m.group(1).upper(), m.group(2).lower()
+    return None
+
+
+def latest_verdict(comments):
+    """The newest verdict comment as (verdict, sha, time), or None."""
+    best = None
+    for idx, c in enumerate(comments or []):
+        if not isinstance(c, dict):
+            continue
+        v = parse_verdict(c.get("body"))
+        if v is None:
+            continue
+        t = parse_time(c.get("createdAt"))
+        key = (t.timestamp() if t else float("-inf"), idx)
+        if best is None or key >= best[0]:
+            best = (key, v, t)
+    if best is None:
+        return None
+    return best[1][0], best[1][1], best[2]
+
+
+def head_pushed(pr):
+    """(time, source): last activity on the PR, an upper bound on the push time."""
+    return parse_time(pr.get("updatedAt")), "updatedAt"
+
+
+def classify(pr, now, minutes):
+    """Return a flag dict for one readable PR, or None if allowed or young."""
+    if pr.get("isDraft"):
+        return None
+    title = pr.get("title") or ""
+    if re.search(r"\bHOLD\b", title):
+        return None
+    head = pr.get("headRefOid")
+    if not isinstance(head, str) or not head:
+        raise ValueError("no head sha")
+    head = head.lower()
+    verdict = latest_verdict(pr.get("comments"))
+    if verdict is None:
+        state = WAITING_ON_GRADE
+    else:
+        v, sha, vtime = verdict
+        if sha is None or not head.startswith(sha):
+            state = NEEDS_REGRADE
+        elif v == "CLEAN":
+            return None
+        else:
+            state = NEEDS_WORK_NO_MOVE
+    if state == NEEDS_WORK_NO_MOVE:
+        since, source = vtime, "verdict"
+    else:
+        since, source = head_pushed(pr)
+    if since is None:
+        raise ValueError("no usable time")
+    age = (now - since).total_seconds() / 60.0
+    if not age > minutes:
+        return None
+    return {"title": title[:TITLE_MAX], "state": state, "age_minutes": int(age),
+            "head": head[:8], "age_source": source}
+
+
+def repo_of(obj):
+    r = obj.get("repo")
+    if isinstance(r, str) and r:
+        return r
+    repo = obj.get("repository")
+    if isinstance(repo, dict):
+        return repo.get("nameWithOwner") or None
+    if isinstance(repo, str) and repo:
+        return repo
+    return None
+
+
+def real_run(cmd, timeout):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    return p.returncode, p.stdout
+
+
+def gather(owners, run, which):
+    """Run gh. Returns a list of PR objects, or marks unreadable ones."""
+    if which("gh") is None:
+        raise CannotRun("gh not found")
+    found = []
+    for owner in owners:
+        cmd = ["gh", "search", "prs", "--owner", owner, "--state", "open",
+               "--json", "repository,number,title,isDraft,updatedAt", "--limit", "200"]
+        try:
+            rc, out = run(cmd, SEARCH_TIMEOUT)
+            if rc != 0:
+                raise CannotRun("search failed for owner %s (exit %s)" % (owner, rc))
+            items = json.loads(out)
+        except subprocess.TimeoutExpired:
+            raise CannotRun("search timed out for owner %s" % owner)
+        except (OSError, ValueError) as e:
+            raise CannotRun("search unreadable for owner %s: %s" % (owner, type(e).__name__))
+        if not isinstance(items, list):
+            raise CannotRun("search for owner %s gave no list" % owner)
+        found.extend(i for i in items if isinstance(i, dict))
+    prs = []
+    for it in found:
+        repo, num = repo_of(it), it.get("number")
+        if not repo or not isinstance(num, int):
+            prs.append({"repo": repo, "number": num, "_error": "search row has no repo or number"})
+            continue
+        cmd = ["gh", "pr", "view", str(num), "--repo", repo, "--json",
+               "headRefOid,isDraft,title,updatedAt,comments"]
+        try:
+            rc, out = run(cmd, VIEW_TIMEOUT)
+            if rc != 0:
+                prs.append({"repo": repo, "number": num, "_error": "pr view failed (exit %s)" % rc})
+                continue
+            data = json.loads(out)
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+        except subprocess.TimeoutExpired:
+            prs.append({"repo": repo, "number": num, "_error": "pr view timed out"})
+            continue
+        except (OSError, ValueError):
+            prs.append({"repo": repo, "number": num, "_error": "pr view unreadable"})
+            continue
+        data["repo"], data["number"] = repo, num
+        prs.append(data)
+    return prs
+
+
+def main(argv=None, run=None, which=None, now=None, out=None, err=None):
+    out = out or sys.stdout
+    err = err or sys.stderr
+    run = run or real_run
+    which = which or shutil.which
+    ap = argparse.ArgumentParser(prog="pr-stall", description="flag open PRs stuck in a non-allowed state (read only)")
+    ap.add_argument("--owner", action="append", default=None,
+                    help="GitHub owner to search (repeatable; default: %s)" % ", ".join(DEFAULT_OWNERS))
+    ap.add_argument("--minutes", type=float, default=DEFAULT_MINUTES,
+                    help="flag only past this age in minutes (default %d)" % DEFAULT_MINUTES)
+    ap.add_argument("--from-json", default=None, help="read a list of PR objects from this file instead of running gh")
+    ap.add_argument("--now", default=None, help="ISO time to use as the clock (for tests)")
+    args = ap.parse_args(argv)
+    try:
+        if args.now:
+            clock = parse_time(args.now)
+            if clock is None:
+                raise CannotRun("--now is not an ISO time")
+        else:
+            clock = now or datetime.datetime.now(datetime.timezone.utc)
+        if args.from_json:
+            try:
+                with open(args.from_json, encoding="utf-8") as f:
+                    prs = json.load(f)
+            except (OSError, ValueError) as e:
+                raise CannotRun("cannot read --from-json: %s" % type(e).__name__)
+            if not isinstance(prs, list) or not all(isinstance(p, dict) for p in prs):
+                raise CannotRun("--from-json must hold a list of PR objects")
+        else:
+            prs = gather(args.owner or DEFAULT_OWNERS, run, which)
+        if not prs:
+            raise CannotRun("no open pull requests found; an empty result is not a clean bill")
+        flagged, unreadable = [], []
+        for pr in prs:
+            repo, num = repo_of(pr), pr.get("number")
+            if pr.get("_error") or not repo or not isinstance(num, int):
+                unreadable.append({"repo": repo, "number": num, "reason": pr.get("_error") or "no repo or number"})
+                continue
+            try:
+                res = classify(pr, clock, args.minutes)
+            except ValueError as e:
+                unreadable.append({"repo": repo, "number": num, "reason": str(e)})
+                continue
+            if res:
+                res.update({"repo": repo, "number": num})
+                flagged.append({k: res[k] for k in ("repo", "number", "title", "state", "age_minutes",
+                                                    "head", "age_source")})
+        if len(unreadable) == len(prs):
+            raise CannotRun("every pull request was unreadable")
+    except CannotRun as e:
+        err.write("pr-stall: %s\n" % e)
+        return 2
+    json.dump({"checked": len(prs), "flagged": flagged, "unreadable": unreadable}, out)
+    out.write("\n")
+    return 1 if flagged else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
