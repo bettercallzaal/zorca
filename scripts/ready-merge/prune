@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""zorca ready-merge: drop merged PRs from the "Ready to merge" block (ORD-2013 B).
+
+The "Ready to merge" block sits at the top of Waiting on Zaal. Each line is:
+
+  READY | owner/repo | https://github.com/owner/repo/pull/N | <40-char head> | zao-merge owner/repo N --head <head>
+
+Input: the block's lines, from --file or stdin. Lines that do not start with
+READY are ignored. No model call. Python 3 standard library only.
+
+READ ONLY. It runs `gh pr view <n> --repo <repo> --json state,headRefOid` per
+line and changes nothing. It prints which lines to remove; the caller (the
+coordinator, or a cron wrapper) deletes them from the page.
+
+Per line, one of:
+  remove      gh says the PR is MERGED. Delete the line.
+  keep        the PR is OPEN and its head still matches the line.
+  stale       the PR is CLOSED unmerged, or its head moved. Never auto-removed:
+              the line is no longer safe to run, so it is reported for a person.
+  unreadable  line malformed or gh failed. Never removed on a guess.
+
+Output, JSON on stdout:
+  {"checked": N, "remove": [line...], "keep": [line...],
+   "stale": [{line, reason}], "unreadable": [{line, reason}]}
+
+Exit codes: 0 = nothing to remove. 1 = at least one line to remove.
+2 = could not run (gh missing, no READY lines, or every line unreadable).
+"""
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+
+VIEW_TIMEOUT = 45
+LINE = re.compile(
+    r"^READY\s*\|\s*(?P<repo>[\w.-]+/[\w.-]+)\s*\|\s*https://github\.com/(?P<urepo>[\w.-]+/[\w.-]+)/pull/(?P<num>\d+)\s*\|"
+    r"\s*(?P<head>[0-9a-f]{40})\s*\|\s*zao-merge\b.*$")
+
+
+class CannotRun(Exception):
+    pass
+
+
+def parse_line(line):
+    """Return (repo, number, head) or raise ValueError."""
+    m = LINE.match(line.strip())
+    if not m:
+        raise ValueError("line does not match the READY format")
+    if m.group("repo").lower() != m.group("urepo").lower():
+        raise ValueError("repo and link disagree")
+    return m.group("repo"), int(m.group("num")), m.group("head")
+
+
+def real_run(cmd, timeout):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    return p.returncode, p.stdout
+
+
+def view(repo, num, run):
+    rc, out = run(["gh", "pr", "view", str(num), "--repo", repo, "--json", "state,headRefOid"], VIEW_TIMEOUT)
+    if rc != 0:
+        raise ValueError("pr view failed (exit %s)" % rc)
+    data = json.loads(out)
+    if not isinstance(data, dict) or not isinstance(data.get("state"), str):
+        raise ValueError("pr view gave no state")
+    return data
+
+
+def prune(lines, run):
+    res = {"checked": 0, "remove": [], "keep": [], "stale": [], "unreadable": []}
+    for raw in lines:
+        line = raw.rstrip("\r\n")
+        if not line.strip().startswith("READY"):
+            continue
+        res["checked"] += 1
+        try:
+            repo, num, head = parse_line(line)
+            data = view(repo, num, run)
+        except subprocess.TimeoutExpired:
+            res["unreadable"].append({"line": line, "reason": "pr view timed out"})
+            continue
+        except (ValueError, OSError) as e:
+            res["unreadable"].append({"line": line, "reason": str(e) or type(e).__name__})
+            continue
+        state = data["state"].upper()
+        if state == "MERGED":
+            res["remove"].append(line)
+        elif state == "OPEN":
+            if str(data.get("headRefOid", "")).lower() == head:
+                res["keep"].append(line)
+            else:
+                res["stale"].append({"line": line, "reason": "head moved"})
+        elif state == "CLOSED":
+            res["stale"].append({"line": line, "reason": "closed without merge"})
+        else:
+            res["unreadable"].append({"line": line, "reason": "unknown state"})
+    return res
+
+
+def main(argv=None, run=None, which=None, stdin=None, out=None, err=None):
+    out, err = out or sys.stdout, err or sys.stderr
+    run, which = run or real_run, which or shutil.which
+    ap = argparse.ArgumentParser(prog="prune", description="list merged PRs to drop from the Ready to merge block (read only)")
+    ap.add_argument("--file", default=None, help="read the block's lines from this file (default: stdin)")
+    args = ap.parse_args(argv)
+    try:
+        if which("gh") is None:
+            raise CannotRun("gh not found")
+        if args.file:
+            try:
+                with open(args.file, encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            except OSError as e:
+                raise CannotRun("cannot read --file: %s" % type(e).__name__)
+        else:
+            lines = (stdin or sys.stdin).read().splitlines()
+        res = prune(lines, run)
+        if res["checked"] == 0:
+            raise CannotRun("no READY lines found; an empty block is not checked")
+        if len(res["unreadable"]) == res["checked"]:
+            raise CannotRun("every line was unreadable")
+    except CannotRun as e:
+        err.write("prune: %s\n" % e)
+        return 2
+    json.dump(res, out)
+    out.write("\n")
+    return 1 if res["remove"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
