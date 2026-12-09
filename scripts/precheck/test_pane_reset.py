@@ -21,6 +21,7 @@ _loader.exec_module(pr)
 NOON = datetime.datetime(2026, 12, 9, 12, 0, 0)
 MIDNIGHT = datetime.datetime(2026, 12, 9, 0, 30, 0)
 PATH = "/w/zorca"
+TITLE = "Mac orchestrator hourly tick ORD-1901"
 
 
 def pane(handle, title, state="WAITING FOR YOU", ctx=63, path=PATH, agent="claude"):
@@ -50,7 +51,7 @@ class Orca:
 
 def run(orca, extra=(), now=NOON):
     buf = io.StringIO()
-    argv = ["x", "--title", "ORD-1901", "--path", PATH] + list(extra)
+    argv = ["x", "--title", TITLE, "--path", PATH] + list(extra)
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
         code = pr.main(argv, run=orca, now=now, sleep=lambda s: None, settle=4)
     return code, buf.getvalue()
@@ -72,8 +73,8 @@ class ReadState(unittest.TestCase):
 
 class Reset(unittest.TestCase):
     def test_clears_at_or_over_threshold(self):
-        before = [pane("term_a", "Mac hourly tick ORD-1901", ctx=63)]
-        after = [pane("term_a", "Mac hourly tick ORD-1901", ctx=0)]
+        before = [pane("term_a", TITLE, ctx=63)]
+        after = [pane("term_a", TITLE, ctx=0)]
         orca = Orca([before, after])
         code, out = run(orca)
         self.assertEqual(code, 0)
@@ -82,30 +83,30 @@ class Reset(unittest.TestCase):
         self.assertIn("sent /clear, ctx now 0%", out)
 
     def test_exactly_at_threshold_clears(self):
-        orca = Orca([[pane("term_a", "tick ORD-1901", ctx=55)], [pane("term_a", "tick ORD-1901", ctx=0)]])
+        orca = Orca([[pane("term_a", TITLE, ctx=55)], [pane("term_a", TITLE, ctx=0)]])
         run(orca)
         self.assertEqual(len(orca.sends), 1)
 
     def test_under_threshold_does_nothing(self):
-        orca = Orca([[pane("term_a", "tick ORD-1901", ctx=54)]])
+        orca = Orca([[pane("term_a", TITLE, ctx=54)]])
         code, out = run(orca)
         self.assertEqual((code, orca.sends), (0, []))
         self.assertIn("under 55%", out)
 
     def test_threshold_flag(self):
-        orca = Orca([[pane("term_a", "tick ORD-1901", ctx=30)], [pane("term_a", "tick ORD-1901", ctx=0)]])
+        orca = Orca([[pane("term_a", TITLE, ctx=30)], [pane("term_a", TITLE, ctx=0)]])
         run(orca, ["--threshold", "20"])
         self.assertEqual(len(orca.sends), 1)
 
     def test_working_pane_is_left_alone(self):
-        orca = Orca([[pane("term_a", "tick ORD-1901", state="WORKING", ctx=90)]])
+        orca = Orca([[pane("term_a", TITLE, state="WORKING", ctx=90)]])
         code, out = run(orca)
         self.assertEqual((code, orca.sends), (0, []))
         self.assertIn("working", out)
 
     def test_unknown_state_clears_nothing(self):
         for state in ("REFRESH", "COMPACTING", "STARTING", "SOME NEW STATE"):
-            orca = Orca([[pane("term_a", "tick ORD-1901", state=state, ctx=90)]])
+            orca = Orca([[pane("term_a", TITLE, state=state, ctx=90)]])
             code, out = run(orca)
             self.assertEqual((code, orca.sends), (0, []), state)
             self.assertIn("not a known idle state", out)
@@ -116,21 +117,41 @@ class Reset(unittest.TestCase):
         self.assertEqual((code, orca.sends), (0, []))
         self.assertIn("no matching pane", out)
 
+    def test_longer_or_different_title_clears_nothing(self):
+        # Grader blocker on #26: the title was a substring, case-blind match,
+        # so a person's pane that only contained the order id got /clear.
+        for title in (TITLE + "1 human", "my notes about " + TITLE + " thinking",
+                      "ORD-1901", "ORD-19011 human", TITLE.lower(), TITLE + " ", " " + TITLE,
+                      "Mac orchestrator hourly tick ORD.1901", ""):
+            orca = Orca([[pane("term_a", title, ctx=90)]])
+            code, out = run(orca)
+            self.assertEqual((code, orca.sends), (0, []), title)
+            self.assertIn("no matching pane", out)
+
+    def test_title_is_not_a_pattern(self):
+        orca = Orca([[pane("term_a", "anything at all", ctx=90)]])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = pr.main(["x", "--title", ".*", "--path", PATH], run=orca, now=NOON,
+                           sleep=lambda s: None, settle=4)
+        self.assertEqual((code, orca.sends), (0, []))
+        self.assertIn("no matching pane", buf.getvalue())
+
     def test_two_panes_clears_none(self):
-        orca = Orca([[pane("term_a", "tick ORD-1901", ctx=90), pane("term_b", "old ORD-1901", ctx=90)]])
+        orca = Orca([[pane("term_a", TITLE, ctx=90), pane("term_b", TITLE, ctx=90)]])
         code, out = run(orca)
         self.assertEqual((code, orca.sends), (0, []))
         self.assertIn("2 panes match", out)
 
     def test_other_worktree_and_other_agent_ignored(self):
-        orca = Orca([[pane("term_a", "tick ORD-1901", ctx=90, path="/w/other"),
-                      pane("term_b", "tick ORD-1901", ctx=90, agent="codex")]])
+        orca = Orca([[pane("term_a", TITLE, ctx=90, path="/w/other"),
+                      pane("term_b", TITLE, ctx=90, agent="codex")]])
         code, out = run(orca)
         self.assertEqual(orca.sends, [])
         self.assertIn("no matching pane", out)
 
     def test_unreadable_preview_clears_nothing(self):
-        term = pane("term_a", "tick ORD-1901")
+        term = pane("term_a", TITLE)
         term["preview"] = "no status line here"
         orca = Orca([[term]])
         code, out = run(orca)
@@ -138,23 +159,23 @@ class Reset(unittest.TestCase):
         self.assertIn("could not read", out)
 
     def test_nightly_clears_under_threshold(self):
-        orca = Orca([[pane("term_a", "tick ORD-1901", ctx=12)], [pane("term_a", "tick ORD-1901", ctx=0)]])
+        orca = Orca([[pane("term_a", TITLE, ctx=12)], [pane("term_a", TITLE, ctx=0)]])
         code, out = run(orca, ["--nightly-hour", "0"], now=MIDNIGHT)
         self.assertEqual(len(orca.sends), 1)
         self.assertIn("nightly", out)
 
     def test_nightly_other_hour_does_nothing(self):
-        orca = Orca([[pane("term_a", "tick ORD-1901", ctx=12)]])
+        orca = Orca([[pane("term_a", TITLE, ctx=12)]])
         run(orca, ["--nightly-hour", "0"], now=NOON)
         self.assertEqual(orca.sends, [])
 
     def test_nightly_empty_pane_does_nothing(self):
-        orca = Orca([[pane("term_a", "tick ORD-1901", ctx=0)]])
+        orca = Orca([[pane("term_a", TITLE, ctx=0)]])
         run(orca, ["--nightly-hour", "0"], now=MIDNIGHT)
         self.assertEqual(orca.sends, [])
 
     def test_clear_that_does_not_land_is_reported(self):
-        same = [pane("term_a", "tick ORD-1901", ctx=63)]
+        same = [pane("term_a", TITLE, ctx=63)]
         orca = Orca([same, same, same])
         code, out = run(orca)
         self.assertEqual(code, 0)
@@ -168,13 +189,13 @@ class FailOpen(unittest.TestCase):
         self.assertIn("could not run", out)
 
     def test_send_failure_exits_0(self):
-        orca = Orca([[pane("term_a", "tick ORD-1901", ctx=80)]], send_code=1)
+        orca = Orca([[pane("term_a", TITLE, ctx=80)]], send_code=1)
         code, out = run(orca)
         self.assertEqual(code, 0)
         self.assertIn("send exited 1", out)
 
     def test_bad_arguments_exit_2(self):
-        for argv in (["x"], ["x", "--path", PATH], ["x", "--title", "("],
+        for argv in (["x"], ["x", "--path", PATH],
                      ["x", "--title", "a", "--threshold", "abc"],
                      ["x", "--title", "a", "--nightly-hour", "24"],
                      ["x", "--title", "a", "--nope", "1"]):

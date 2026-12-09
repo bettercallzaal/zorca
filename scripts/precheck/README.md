@@ -11,11 +11,14 @@ run start; any other exit skips it with no model call and no new tab.
 One precheck line runs both, reset first:
 
 ```
-sh -c '$HOME/orca/zorca/scripts/precheck/pane-reset --title ORD-1901 --nightly-hour 0; exec $HOME/orca/zorca/scripts/precheck/has-work tick'
+sh -c '$HOME/orca/zorca/scripts/precheck/pane-reset --title "Mac orchestrator hourly tick ORD-1901" --nightly-hour 0; exec $HOME/orca/zorca/scripts/precheck/has-work tick'
 ```
 
-`--title` is matched against the pane title, so use the order id the automation
-is named for. `pane-reset` clears nothing when no pane or more than one pane
+`--title` is the whole pane title, compared exactly and with case. It is not a
+pattern and not a part of a title: a pane whose title only contains the order
+id is never matched, so a person's pane cannot be cleared by a near name. Read
+the title from `orca terminal list --json`; if the pane is renamed, the reset
+finds nothing and clears nothing. `pane-reset` clears nothing when no pane or more than one pane
 matches, or when the pane is in any state other than `WAITING FOR YOU`.
 
 `pane-reset` goes against two rule lines as they stand: `roles/orchestrator.md`

@@ -8,10 +8,12 @@ deadlock of Wed Dec 9 2026. This script runs as the first half of an
 automation's precheck and sends /clear to that pane before the run is
 dispatched, so the run always starts in a pane with room.
 
-Usage: pane-reset --title REGEX [--path DIR] [--threshold PCT] [--nightly-hour H]
+Usage: pane-reset --title TITLE [--path DIR] [--threshold PCT] [--nightly-hour H]
 
-  --title REGEX     matched (case-insensitive) against the pane title;
-                    use the order id the automation is named for
+  --title TITLE     the whole pane title, compared exactly and with case;
+                    not a pattern and not a part of a title, so a pane
+                    whose title only contains the order id is never
+                    matched. Use the full title of the automation pane
   --path DIR        only panes whose worktree path is DIR
   --threshold PCT   clear when the pane's context is at or above PCT
                     (default 55)
@@ -45,7 +47,7 @@ import time
 DEFAULT_THRESHOLD = 55
 ORCA_FALLBACK = "/Applications/Orca.app/Contents/Resources/bin/orca"
 STATE_RE = re.compile(r"\[([A-Z][A-Z ]+)\][^\n]*?ctx (\d+)%")
-USAGE = "usage: pane-reset --title REGEX [--path DIR] [--threshold PCT] [--nightly-hour H]"
+USAGE = "usage: pane-reset --title TITLE [--path DIR] [--threshold PCT] [--nightly-hour H]"
 SETTLE_SECONDS = 20
 # Allow-list, not a deny-list: /clear goes only to a pane whose status line
 # shows one of these states. Any other state, including one this script has
@@ -87,15 +89,19 @@ def read_state(preview):
     return state.strip(), int(pct)
 
 
-def find_pane(terminals, title_re, path):
-    """Claude panes whose title matches, in the given worktree when one is named."""
+def find_pane(terminals, title, path):
+    """Claude panes whose title is exactly `title`, in the given worktree when one is named.
+
+    A whole-title, case-sensitive compare: /clear is destructive, and a
+    person's pane whose title merely contains the order id must not match.
+    """
     out = []
     for term in terminals:
         if term.get("agentIdentity") != "claude":
             continue
         if path and os.path.normpath(term.get("worktreePath") or "") != os.path.normpath(path):
             continue
-        if not title_re.search(term.get("title") or ""):
+        if (term.get("title") or "") != title:
             continue
         out.append(term)
     return out
@@ -122,8 +128,7 @@ def parse_args(args):
                 return None
         if not 0 <= opts["threshold"] <= 100:
             return None
-        opts["title_re"] = re.compile(opts["title"], re.IGNORECASE)
-    except (ValueError, re.error):
+    except ValueError:
         return None
     return opts
 
@@ -136,7 +141,7 @@ def main(argv, run=run_orca, now=None, sleep=time.sleep, settle=SETTLE_SECONDS):
     now = now or datetime.datetime.now()
     label = "PANE RESET (%s)" % opts["title"]
     try:
-        panes = find_pane(list_terminals(run), opts["title_re"], opts["path"])
+        panes = find_pane(list_terminals(run), opts["title"], opts["path"])
         if not panes:
             print("%s: no matching pane, nothing to clear" % label)
             return 0
