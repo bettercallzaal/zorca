@@ -163,9 +163,12 @@ _PENDING = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTE
 
 
 def ci_state(pr):
-    """"red", "pending" or "green" from gh's statusCheckRollup. No list is unreadable."""
+    """"red", "pending" or "green" from gh's statusCheckRollup.
+
+    No list, or an empty list, is unreadable: green needs at least one check result.
+    """
     rollup = pr.get("statusCheckRollup")
-    if not isinstance(rollup, list):
+    if not isinstance(rollup, list) or not any(isinstance(c, dict) for c in rollup):
         raise ValueError("no check status")
     state = "green"
     for c in rollup:

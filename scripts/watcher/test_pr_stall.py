@@ -179,6 +179,11 @@ class Owners(unittest.TestCase):
         del p["statusCheckRollup"]
         self.assertEqual(one_state(p)[0], 2)
 
+    def test_clean_with_empty_check_list_is_unreadable_not_zaals(self):
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        p = pr(comments=cs, statusCheckRollup=[])
+        self.assertEqual(one_state(p)[0], 2)
+
     def test_clean_under_a_day_not_flagged(self):
         cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1400)]
         self.assertEqual(one_state(pr(comments=cs))[0], 0)
