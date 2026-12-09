@@ -28,6 +28,8 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 ## Rules
 
 - Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green.
+- Before routing any row, read `OWNERS.md` and send it to the repo or surface's one owner. Not listed: file a row, do not guess (ORD-2013 D).
+- Check before you grade: read the PR's comments for a verdict at the current head first. A verdict at this head already posted means do not grade again; say so and move on (ORD-2013 D).
 - A grade names the exact head SHA it read and the checks it ran. The author of a change never grades it.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the reversible default, note it on the row, keep going.
