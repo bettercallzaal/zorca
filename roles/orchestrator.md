@@ -49,6 +49,12 @@ hats plus backer names through ZID.
 - Start every report and Notion write with `[Mac orchestrator, Mac]` and a time read from `date`.
 - Every night: a short day audit, then a HANDOFF line on tomorrow's day page.
 
+## Compaction safety (ORD-2013 C)
+
+- Never dispatch a grade or a heavy order to a pane at or over 55% context. Compact it or open a fresh tab first, then dispatch. Read the percent off the pane, not from memory.
+- A worker that compacted mid-task re-reads its active row or its dispatch before it says "No messages". "No messages" straight after a compact is never a finished state.
+- Every dispatch records `dispatched_at` (UTC, ISO) with repo, PR number, head and pane. `scripts/watcher/grade-drop` reads those records and flags any grade with no verdict at the dispatched head after 15 minutes as dropped. Re-dispatch a dropped grade to a pane under 55%.
+
 ## Naming panes
 
 Zaal tells panes apart by name, so every Orca workspace, tab and pane says what it is and where it runs.

@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""zorca watcher: grade dispatches that never got a verdict (ORD-2013 C).
+
+Every grade dispatch records `dispatched_at`. A dispatch with no verdict at the
+dispatched head after more than --minutes (default 15) is flagged DROPPED_GRADE,
+so a grader pane that compacted or lost the message cannot stall a PR silently.
+Python 3 standard library only. It reuses the verdict parser in `pr-stall`.
+
+READ ONLY. It reads from GitHub through `gh` and writes, sends and comments
+nothing.
+
+Dispatch records: a JSON list, one object per dispatch, kept by whoever
+dispatches (the orchestrator or coordinator, on the dispatch row):
+  {"repo": "owner/name", "number": 12, "head": "<sha, 7 to 40 hex>",
+   "dispatched_at": "2026-12-09T10:00:00Z", "pane": "grader, Codex (Mac)"}
+
+Per record:
+  answered    a verdict comment (CLEAN or NEEDS_WORK) names the dispatched head.
+  young       no verdict yet, but not older than --minutes. Not flagged.
+  DROPPED     no verdict at the dispatched head and older than --minutes.
+              Strictly greater: exactly 15 minutes is not flagged, 16 is.
+  superseded  the PR head moved or the PR is no longer open; the dispatch is
+              moot, never flagged. The caller dispatches a fresh grade.
+  unreadable  bad record or gh failed; reported, never silently dropped.
+
+Input: by default `gh pr view <n> --repo <repo> --json headRefOid,state,comments`
+per record (with a timeout). --prs FILE reads a list of PR objects (repo,
+number, headRefOid, state, comments) instead; no network. --now overrides the
+clock.
+
+Output, JSON on stdout:
+  {"checked": N, "flagged": [{repo, number, head, pane, age_minutes}],
+   "answered": N, "young": N, "superseded": N, "unreadable": [{repo, number, reason}]}
+
+Exit codes: 0 = nothing flagged. 1 = at least one flagged. 2 = could not run
+(no dispatch file, gh missing, bad input, no records, or every record unreadable).
+"""
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_MINUTES = 15.0
+VIEW_TIMEOUT = 45
+
+
+def _load_pr_stall():
+    loader = importlib.machinery.SourceFileLoader("pr_stall", os.path.join(HERE, "pr-stall"))
+    spec = importlib.util.spec_from_loader("pr_stall", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+PS = _load_pr_stall()
+
+
+class CannotRun(Exception):
+    pass
+
+
+def verdict_at_head(comments, head):
+    """True if any comment is a verdict whose sha is a prefix of head."""
+    for c in comments or []:
+        if not isinstance(c, dict):
+            continue
+        v = PS.parse_verdict(c.get("body"))
+        if v and v[1] and head.startswith(v[1]):
+            return True
+    return False
+
+
+def judge(rec, pr, now, minutes):
+    """Return (state, age_minutes). Raises ValueError on a bad record."""
+    head = rec.get("head")
+    if not isinstance(head, str) or len(head) < 7:
+        raise ValueError("record has no head sha")
+    head = head.lower()
+    at = PS.parse_time(rec.get("dispatched_at"))
+    if at is None:
+        raise ValueError("record has no usable dispatched_at")
+    cur = pr.get("headRefOid")
+    if not isinstance(cur, str) or not cur:
+        raise ValueError("no head sha on the PR")
+    if str(pr.get("state", "OPEN")).upper() != "OPEN" or not cur.lower().startswith(head):
+        return "superseded", 0
+    if verdict_at_head(pr.get("comments"), cur.lower()):
+        return "answered", 0
+    age = (now - at).total_seconds() / 60.0
+    return ("DROPPED" if age > minutes else "young"), int(age)
+
+
+def real_run(cmd, timeout):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    return p.returncode, p.stdout
+
+
+def fetch(rec, run):
+    cmd = ["gh", "pr", "view", str(rec["number"]), "--repo", rec["repo"], "--json", "headRefOid,state,comments"]
+    rc, out = run(cmd, VIEW_TIMEOUT)
+    if rc != 0:
+        raise ValueError("pr view failed (exit %s)" % rc)
+    data = json.loads(out)
+    if not isinstance(data, dict):
+        raise ValueError("pr view unreadable")
+    return data
+
+
+def load_json_list(path, what):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise CannotRun("cannot read %s: %s" % (what, type(e).__name__))
+    if not isinstance(data, list) or not all(isinstance(d, dict) for d in data):
+        raise CannotRun("%s must hold a list of objects" % what)
+    return data
+
+
+def main(argv=None, run=None, which=None, now=None, out=None, err=None):
+    out, err = out or sys.stdout, err or sys.stderr
+    run, which = run or real_run, which or shutil.which
+    ap = argparse.ArgumentParser(prog="grade-drop", description="flag grade dispatches with no verdict (read only)")
+    ap.add_argument("--dispatches", required=True, help="JSON list of dispatch records")
+    ap.add_argument("--minutes", type=float, default=DEFAULT_MINUTES, help="flag past this age (default %d)" % DEFAULT_MINUTES)
+    ap.add_argument("--prs", default=None, help="read PR objects from this file instead of running gh")
+    ap.add_argument("--now", default=None, help="ISO time to use as the clock (for tests)")
+    args = ap.parse_args(argv)
+    try:
+        if args.now:
+            clock = PS.parse_time(args.now)
+            if clock is None:
+                raise CannotRun("--now is not an ISO time")
+        else:
+            clock = now or datetime.datetime.now(datetime.timezone.utc)
+        recs = load_json_list(args.dispatches, "--dispatches")
+        if not recs:
+            raise CannotRun("no dispatch records; an empty list is not a clean bill")
+        prs = None
+        if args.prs:
+            prs = {}
+            for p in load_json_list(args.prs, "--prs"):
+                prs[(PS.repo_of(p), p.get("number"))] = p
+        elif which("gh") is None:
+            raise CannotRun("gh not found")
+        flagged, unreadable = [], []
+        counts = {"answered": 0, "young": 0, "superseded": 0}
+        for rec in recs:
+            repo, num = rec.get("repo"), rec.get("number")
+            if not isinstance(repo, str) or not repo or not isinstance(num, int):
+                unreadable.append({"repo": repo if isinstance(repo, str) else None, "number": num,
+                                   "reason": "record has no repo or number"})
+                continue
+            try:
+                if prs is not None:
+                    pr = prs.get((repo, num))
+                    if pr is None:
+                        raise ValueError("PR not in --prs")
+                else:
+                    pr = fetch(rec, run)
+                state, age = judge(rec, pr, clock, args.minutes)
+            except subprocess.TimeoutExpired:
+                unreadable.append({"repo": repo, "number": num, "reason": "pr view timed out"})
+                continue
+            except (ValueError, OSError) as e:
+                unreadable.append({"repo": repo, "number": num, "reason": str(e) or type(e).__name__})
+                continue
+            if state == "DROPPED":
+                flagged.append({"repo": repo, "number": num, "head": rec["head"].lower()[:8],
+                                "pane": rec.get("pane"), "age_minutes": age})
+            else:
+                counts[state] += 1
+        if len(unreadable) == len(recs):
+            raise CannotRun("every dispatch record was unreadable")
+    except CannotRun as e:
+        err.write("grade-drop: %s\n" % e)
+        return 2
+    json.dump({"checked": len(recs), "flagged": flagged, "answered": counts["answered"],
+               "young": counts["young"], "superseded": counts["superseded"], "unreadable": unreadable}, out)
+    out.write("\n")
+    return 1 if flagged else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
