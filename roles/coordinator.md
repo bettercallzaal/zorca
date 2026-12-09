@@ -38,6 +38,12 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - Log your own mistakes and good catches in the Agentic Error Log.
 - Start every report and Notion write with `[Desktop coordinator, Desktop]` and a time read from `date`.
 
+## Compaction safety (ORD-2013 C)
+
+- Never dispatch a grade or a heavy order to a pane at or over 55% context. Compact it or open a fresh tab first, then dispatch. Read the percent off the pane, not from memory.
+- A worker that compacted mid-task re-reads its active row or its dispatch before it says "No messages". "No messages" straight after a compact is never a finished state.
+- Every dispatch records `dispatched_at` (UTC, ISO) with repo, PR number, head and pane. `scripts/watcher/grade-drop` reads those records and flags any grade with no verdict at the dispatched head after 15 minutes as dropped. Re-dispatch a dropped grade to a pane under 55%.
+
 ## Ready to merge block (ORD-2013 B)
 
 One block at the top of Waiting on Zaal holds every PR that can be merged now. Max chat reads only this block for merge lists.

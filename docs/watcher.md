@@ -348,6 +348,10 @@ still exits 2.
 - **The scheduler.** Run `notify --send` every 2 to 5 minutes on the Mac and the
   Windows desktop. `nudge --send` joins it only after a first supervised send.
 
+## Dropped grades (ORD-2013 C)
+
+`scripts/watcher/grade-drop --dispatches FILE` flags a grade dispatch with no verdict at the dispatched head after more than 15 minutes. It is read only, makes no model call, and reuses the verdict parser in `pr-stall`. Records are `{repo, number, head, dispatched_at, pane}`. A moved head or a closed PR is `superseded`, never flagged. Tests: `python3 scripts/watcher/test_grade_drop.py`.
+
 ## Credit
 
 The shape of the check (look at one pane, return a verdict, let the caller
