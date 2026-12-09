@@ -45,9 +45,12 @@ class Filters(unittest.TestCase):
         names = [c["status"]["equals"] for c in f["and"][1]["or"]]
         self.assertEqual(names, ["Open", "Claimed", "Doing"])
 
-    def test_cleanup_filter_has_no_agent(self):
+    def test_cleanup_filter_has_no_agent_and_skips_checked_rows(self):
         f = hw.build_filter("cleanup", "A", "select", NOW)
-        self.assertEqual(f, {"property": "Status", "select": {"equals": "Needs check"}})
+        self.assertEqual(f, {"and": [
+            {"property": "Status", "select": {"equals": "Needs check"}},
+            {"property": "Result", "rich_text": {"does_not_contain": "[Cleanup bot, Mac]"}},
+        ]})
 
 
 class HasRows(unittest.TestCase):
@@ -62,8 +65,8 @@ class HasRows(unittest.TestCase):
         got = hw.has_rows("cleanup", "A", "t",
                           post=poster([(400, None), (200, {"results": [{}]})], seen), now=NOW)
         self.assertTrue(got)
-        self.assertIn("status", seen[0]["filter"])
-        self.assertIn("select", seen[1]["filter"])
+        self.assertIn("status", seen[0]["filter"]["and"][0])
+        self.assertIn("select", seen[1]["filter"]["and"][0])
 
     def test_401_raises(self):
         with self.assertRaises(RuntimeError):

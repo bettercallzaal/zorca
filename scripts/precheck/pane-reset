@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""No-LLM reset of a reused automation pane (ORD-1980 part 1, ORD-1945 item 3).
+
+A reused automation session keeps its context from run to run. Once it
+passes the role file's limit it stops and asks for /compact, and every
+later run lands in a pane that is waiting on a person: the reused-session
+deadlock of Wed Dec 9 2026. This script runs as the first half of an
+automation's precheck, before the run is dispatched, so the run always
+starts in a pane with room.
+
+It never sends /clear. The method is Zaal's ruling of 06:30 EST Wed Dec 9
+2026 on ORD-1980: "NO /clear. When a pane reaches 55% context (or
+nightly): a pane in the middle of a task runs /compact; an automation run
+that has finished writes its Result, then a new session starts in a new
+tab and the old tab is closed."
+
+  pane idle (`WAITING FOR YOU`), at or over the threshold, or on the
+  nightly hour with any context: the last run has finished, so the pane is
+  closed with `orca terminal close`. The run that follows this precheck
+  finds no pane to reuse and starts a new session in a new tab.
+
+  pane `WORKING`, at or over the threshold: it is in the middle of a task,
+  so it is sent /compact and left open. The nightly hour alone never
+  touches a working pane.
+
+Usage: pane-reset --title TITLE [--path DIR] [--threshold PCT] [--nightly-hour H]
+
+  --title TITLE     the whole pane title, compared exactly and with case;
+                    not a pattern and not a part of a title, so a pane
+                    whose title only contains the order id is never
+                    matched. Use the full title of the automation pane
+  --path DIR        only panes whose worktree path is DIR
+  --threshold PCT   act when the pane's context is at or above PCT
+                    (default 55)
+  --nightly-hour H  also close an idle pane on any run in local hour H
+                    (0 to 23) when it holds any context at all
+
+It always exits 0, except 2 for bad arguments: a reset that cannot run
+must never stop a heartbeat. What it did, or why it did nothing, is
+printed on one line.
+
+It does nothing when no pane matches (the run opens a fresh one), when
+more than one pane matches (it will not guess), when the pane is in any
+state other than `WAITING FOR YOU` or `WORKING` (an allow-list, so a
+state this script has never seen is left alone), or when it cannot read
+the context figure.
+
+What it reads: `orca terminal list --json`. The state and the context
+figure come from the pane preview, which holds the Claude Code status
+line in the form `[WAITING FOR YOU] ... ctx 57%`. If that status line
+changes shape this script reports "could not read" and does nothing.
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+DEFAULT_THRESHOLD = 55
+ORCA_FALLBACK = "/Applications/Orca.app/Contents/Resources/bin/orca"
+STATE_RE = re.compile(r"\[([A-Z][A-Z ]+)\][^\n]*?ctx (\d+)%")
+USAGE = "usage: pane-reset --title TITLE [--path DIR] [--threshold PCT] [--nightly-hour H]"
+SETTLE_SECONDS = 20
+# Allow-lists, not deny-lists. A pane is closed only when its status line
+# shows a state in IDLE_STATES (its last run has finished), and is sent
+# /compact only in a state in BUSY_STATES (it is in the middle of a task).
+# Any other state, including one this script has never seen, is left alone.
+IDLE_STATES = ("WAITING FOR YOU",)
+BUSY_STATES = ("WORKING",)
+
+
+def orca_bin():
+    return shutil.which("orca") or ORCA_FALLBACK
+
+
+def run_orca(args):
+    """Run orca with args. Returns (exit_code, stdout)."""
+    proc = subprocess.run([orca_bin()] + list(args), capture_output=True, text=True, timeout=30)
+    return proc.returncode, proc.stdout
+
+
+def list_terminals(run=run_orca):
+    code, out = run(["terminal", "list", "--json"])
+    if code != 0:
+        raise RuntimeError("orca terminal list exited %s" % code)
+    data = json.loads(out)
+    terminals = (data.get("result") or {}).get("terminals")
+    if not isinstance(terminals, list):
+        raise RuntimeError("orca terminal list returned no terminals list")
+    return terminals
+
+
+def read_state(preview):
+    """(state, ctx_percent) from a pane preview, or None when it is not there.
+
+    The last status line in the preview wins: a preview can hold an older
+    one further up the screen.
+    """
+    found = STATE_RE.findall(preview or "")
+    if not found:
+        return None
+    state, pct = found[-1]
+    return state.strip(), int(pct)
+
+
+def find_pane(terminals, title, path):
+    """Claude panes whose title is exactly `title`, in the given worktree when one is named.
+
+    A whole-title, case-sensitive compare: closing a pane is destructive, and
+    a person's pane whose title merely contains the order id must not match.
+    """
+    out = []
+    for term in terminals:
+        if term.get("agentIdentity") != "claude":
+            continue
+        if path and os.path.normpath(term.get("worktreePath") or "") != os.path.normpath(path):
+            continue
+        if (term.get("title") or "") != title:
+            continue
+        out.append(term)
+    return out
+
+
+def parse_args(args):
+    opts = {"title": None, "path": None, "threshold": DEFAULT_THRESHOLD, "nightly_hour": None}
+    names = {"--title": "title", "--path": "path",
+             "--threshold": "threshold", "--nightly-hour": "nightly_hour"}
+    i = 0
+    while i < len(args):
+        key = names.get(args[i])
+        if key is None or i + 1 >= len(args):
+            return None
+        opts[key] = args[i + 1]
+        i += 2
+    if not opts["title"]:
+        return None
+    try:
+        opts["threshold"] = int(opts["threshold"])
+        if opts["nightly_hour"] is not None:
+            opts["nightly_hour"] = int(opts["nightly_hour"])
+            if not 0 <= opts["nightly_hour"] <= 23:
+                return None
+        if not 0 <= opts["threshold"] <= 100:
+            return None
+    except ValueError:
+        return None
+    return opts
+
+
+def main(argv, run=run_orca, now=None, sleep=time.sleep, settle=SETTLE_SECONDS):
+    opts = parse_args(argv[1:])
+    if opts is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    now = now or datetime.datetime.now()
+    label = "PANE RESET (%s)" % opts["title"]
+    try:
+        panes = find_pane(list_terminals(run), opts["title"], opts["path"])
+        if not panes:
+            print("%s: no matching pane, nothing to reset" % label)
+            return 0
+        if len(panes) > 1:
+            print("%s: %d panes match, reset none" % (label, len(panes)))
+            return 0
+        pane = panes[0]
+        state = read_state(pane.get("preview"))
+        if state is None:
+            print("%s: could not read state or context from the pane preview, did nothing" % label)
+            return 0
+        name, pct = state
+        over = pct >= opts["threshold"]
+        if name in BUSY_STATES:
+            if not over:
+                print("%s: pane is working at ctx %d%%, under %d%%, did nothing"
+                      % (label, pct, opts["threshold"]))
+                return 0
+            code, _ = run(["terminal", "send", "--terminal", pane["handle"],
+                           "--text", "/compact", "--enter", "--json"])
+            if code != 0:
+                print("%s: pane is working at ctx %d%%, but orca terminal send exited %s"
+                      % (label, pct, code))
+                return 0
+            print("%s: pane is working at ctx %d%% at or over %d%%, sent /compact, left it open"
+                  % (label, pct, opts["threshold"]))
+            return 0
+        if name not in IDLE_STATES:
+            print("%s: pane state %r is not a known state, did nothing" % (label, name))
+            return 0
+        nightly = opts["nightly_hour"] is not None and now.hour == opts["nightly_hour"] and pct > 0
+        if not over and not nightly:
+            print("%s: ctx %d%% is under %d%%, did nothing" % (label, pct, opts["threshold"]))
+            return 0
+        why = "ctx %d%% at or over %d%%" % (pct, opts["threshold"]) if over else "nightly"
+        code, _ = run(["terminal", "close", "--terminal", pane["handle"], "--json"])
+        if code != 0:
+            print("%s: %s, but orca terminal close exited %s" % (label, why, code))
+            return 0
+        gone = False
+        waited = 0
+        while waited < settle:
+            sleep(2)
+            waited += 2
+            if not [t for t in list_terminals(run) if t.get("handle") == pane["handle"]]:
+                gone = True
+                break
+        if gone:
+            print("%s: %s, last run finished, closed the old pane; this run starts a new session"
+                  % (label, why))
+        else:
+            print("%s: %s, sent close, but the old pane was still listed after %ds"
+                  % (label, why, settle))
+        return 0
+    except Exception as err:  # never stop a heartbeat
+        print("%s: could not run: %s" % (label, err))
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

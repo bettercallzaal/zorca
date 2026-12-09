@@ -42,6 +42,14 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - A worker that compacted mid-task re-reads its active row or its dispatch before it says "No messages". "No messages" straight after a compact is never a finished state.
 - Every dispatch records `dispatched_at` (UTC, ISO) with repo, PR number, head and pane. `scripts/watcher/grade-drop` reads those records and flags any grade with no verdict at the dispatched head after 15 minutes as dropped. Re-dispatch a dropped grade to a pane under 55%.
 
+## Ready to merge block (ORD-2013 B)
+
+One block at the top of Waiting on Zaal holds every PR that can be merged now. Max chat reads only this block for merge lists.
+
+- A grader that posts CLEAN on a green, non-draft PR adds one line in the same turn: `READY | owner/repo | PR link | full 40-char head | zao-merge owner/repo N --head <head>`.
+- A line whose head no longer matches the PR is not run; regrade and replace it.
+- Removal is a zero-token check, not a model task: `scripts/ready-merge/prune` reads the block's lines and prints the ones gh shows as merged. Delete exactly those lines. It never removes a closed PR or a moved head; those it reports as `stale`.
+
 ## Naming panes
 
 Zaal tells panes apart by name, so every Orca workspace, tab and pane says what it is and where it runs.
