@@ -97,7 +97,7 @@ class OfficeViewTest(unittest.TestCase):
 
     def test_no_em_dash_or_emoji_in_output(self):
         _, page = run([pane("ZOE")])
-        self.assertFalse(any(c == "—" or ord(c) > 0x1F000 for c in page))
+        self.assertFalse(any(c == chr(0x2014) or ord(c) > 0x1F000 for c in page))
 
     def test_main_writes_file(self):
         t = write({"result": {"terminals": [pane("Muse ZAO", "ctx 5%")]}})
