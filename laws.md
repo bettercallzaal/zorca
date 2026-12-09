@@ -23,3 +23,8 @@ Small pages with an index (Zaal, 7 Dec 2026, ORD-1844):
 Standing order (Zaal, 7 Dec 2026, ORD-1837), not yet on the laws page:
 
 - Each heartbeat drains the grade queue first when it is not empty. An open PR may only be CLEAN, being worked on, or on hold.
+
+Tier C only waits (Zaal, ORD-2013 A):
+
+- Only Tier C acts ever wait for Zaal's go: merges, deletes, outward sends or posts, money and onchain, and automation or settings edits.
+- Everything else never waits: routine Notion row writes (claims, notes, status, send-backs), posting a verdict, and moving to the next ordered row. This holds after an interrupted turn too: pick up the active row and carry on.
