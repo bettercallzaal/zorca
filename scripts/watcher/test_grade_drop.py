@@ -38,8 +38,8 @@ def pr(number=1, head=HEAD, state="OPEN", comments=None):
     return {"repo": "acme/widgets", "number": number, "headRefOid": head, "state": state, "comments": comments or []}
 
 
-def verdict(sha=HEAD, v="CLEAN"):
-    return {"body": "VERDICT: %s at %s (checks ran)" % (v, sha), "createdAt": ago(1)}
+def verdict(sha=HEAD, v="CLEAN", login="bettercallzaal"):
+    return {"body": "VERDICT: %s at %s (checks ran)" % (v, sha), "createdAt": ago(1), "author": {"login": login}}
 
 
 def run_main(recs, prs, *extra):
@@ -81,6 +81,16 @@ class GradeDropTests(unittest.TestCase):
 
     def test_verdict_at_other_head_does_not_answer(self):
         rc, res, _ = run_main([rec(60)], [pr(comments=[verdict(OTHER)])])
+        self.assertEqual(rc, 1)
+
+    def test_verdict_from_another_account_does_not_answer(self):
+        rc, res, _ = run_main([rec(60)], [pr(comments=[verdict(login="stranger")])])
+        self.assertEqual(rc, 1)
+
+    def test_verdict_with_no_author_does_not_answer(self):
+        c = verdict()
+        del c["author"]
+        rc, res, _ = run_main([rec(60)], [pr(comments=[c])])
         self.assertEqual(rc, 1)
 
     def test_sentence_mentioning_clean_does_not_answer(self):

@@ -65,10 +65,24 @@ class CannotRun(Exception):
     pass
 
 
+# Only the account that posts every seat verdict counts. On a public repo anyone
+# can comment, so a verdict-shaped comment from any other author is ignored.
+VERDICT_AUTHORS = {"bettercallzaal"}
+
+
+def comment_author(c):
+    a = c.get("author")
+    if isinstance(a, dict):
+        return a.get("login")
+    return None
+
+
 def verdict_at_head(comments, head):
-    """True if any comment is a verdict whose sha is a prefix of head."""
+    """True if a comment by a verdict author is a verdict whose sha is a prefix of head."""
     for c in comments or []:
         if not isinstance(c, dict):
+            continue
+        if comment_author(c) not in VERDICT_AUTHORS:
             continue
         v = PS.parse_verdict(c.get("body"))
         if v and v[1] and head.startswith(v[1]):
