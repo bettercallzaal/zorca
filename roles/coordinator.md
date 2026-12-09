@@ -33,6 +33,8 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - A grade names the exact head SHA it read and the checks it ran. The author of a change never grades it.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the reversible default, note it on the row, keep going.
+- Onchain and other reads use one plain command or a committed script (`scripts/orec-read` for OREC), never a long one-liner with nested `$(...)` or date math: it trips the built-in removal check and a prompt nobody answers stalls the run (ORD-1949).
+- After any refusal or hook hold, write the BLOCKED line with the exact message at once and carry on; never wait on it (ORD-1949).
 - Write only to your own rows. Never edit the Mac orchestrator's row; answer on yours or file a new one with Kind set.
 - Never force-push, never push to main.
 - Log your own mistakes and good catches in the Agentic Error Log.

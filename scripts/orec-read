@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""zorca orec-read: read the ZAO OREC contract on Optimism (ORD-1949).
+
+One plain command so a lane never needs a long one-liner with nested
+substitution. Python 3 standard library only.
+
+READ ONLY. It sends eth_call and eth_getLogs requests to a public RPC and
+nothing else. No key, no signing, no file written. Every network call has a
+timeout.
+
+Usage:
+  scripts/orec-read                 windows, minWeight, recent proposals
+  scripts/orec-read PROP_ID         one proposal (0x plus 64 hex characters)
+  scripts/orec-read --json ...      same, as one JSON object
+  scripts/orec-read --rpc URL ...   use another RPC (default mainnet.optimism.io)
+
+For a proposal it prints: exists, stage, vote status, createTime, yes and no
+weight, voteLen, vetoLen, and executable_at (createTime + voteLen + vetoLen,
+UTC and unix). A proposal can be executed once vote status is Passed (stage
+Execution), which is at or after executable_at.
+
+Exit codes: 0 read ok; 2 bad arguments; 3 the RPC could not be read (never an
+empty or zero state printed as real); 4 the proposal does not exist.
+
+Sources (public, committed):
+  Address and chain: bettercallzaal/ZAOOS src/lib/ordao/client.ts line 9 and
+    research/governance/2562-zao-fractal-state-and-build-plan/README.md
+    (voteLen and vetoLen 259200s, cast call against mainnet.optimism.io).
+  Functions: sim31/ordao contracts/packages/orec/contracts/Orec.sol
+    (voteLen, vetoLen, minWeight, proposals, proposalExists, getStage,
+    getVoteStatus; ProposalCreated event).
+"""
+import argparse
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+sys.dont_write_bytecode = True
+
+OREC = "0xcB05F9254765CA521F7698e61E0A6CA6456Be532"  # Optimism (chain id 10)
+DEFAULT_RPC = "https://mainnet.optimism.io"
+TIMEOUT = 15
+
+# 4-byte selectors, from `cast sig`.
+SEL = {
+    "voteLen": "0xcb156a4a",
+    "vetoLen": "0x0ee572fd",
+    "minWeight": "0x0c2ee55e",
+    "proposals": "0x32ed5b12",
+    "getStage": "0xae844f74",
+    "getVoteStatus": "0x0cfe734d",
+    "proposalExists": "0x4410a944",
+}
+# topic0 of event ProposalCreated(PropId indexed propId)
+CREATED_TOPIC = "0x288a29bca04edb18fcdb2c76d6e3b03b8a137c85c70d1a4cb8aacfa868d60510"
+
+STAGES = {0: "Voting", 1: "Veto", 2: "Execution", 3: "Expired"}
+STATUSES = {0: "Passing", 1: "Failing", 2: "Passed", 3: "Failed"}
+
+LOG_CHUNK = 10000
+LOOKBACK_BLOCKS = 302400  # about 7 days at 2s blocks
+PROP_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+
+
+class RpcError(Exception):
+    pass
+
+
+def rpc(url, method, params, opener=None):
+    """One JSON-RPC call. Raises RpcError on any failure; never returns junk."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    req = urllib.request.Request(url, data=body, headers={"content-type": "application/json", "user-agent": "zorca-orec-read"})
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=TIMEOUT) as r:
+            doc = json.loads(r.read().decode())
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise RpcError("RPC %s failed for %s: %s" % (method, url, e))
+    if not isinstance(doc, dict) or "error" in doc or "result" not in doc:
+        raise RpcError("RPC %s returned no result: %s" % (method, json.dumps(doc)[:200]))
+    return doc["result"]
+
+
+def call(url, data, opener=None):
+    res = rpc(url, "eth_call", [{"to": OREC, "data": data}, "latest"], opener)
+    if not isinstance(res, str) or not res.startswith("0x") or len(res) < 66:
+        raise RpcError("eth_call returned empty data (%r); not a real state" % (res,))
+    return res
+
+
+def words(res):
+    h = res[2:]
+    if len(h) % 64:
+        raise RpcError("eth_call result is not whole 32-byte words")
+    return [int(h[i:i + 64], 16) for i in range(0, len(h), 64)]
+
+
+def arg(prop):
+    return prop[2:].lower().rjust(64, "0")
+
+
+def read_windows(url, opener=None):
+    return {
+        "voteLen": words(call(url, SEL["voteLen"], opener))[0],
+        "vetoLen": words(call(url, SEL["vetoLen"], opener))[0],
+        "minWeight": words(call(url, SEL["minWeight"], opener))[0],
+    }
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def read_proposal(url, prop, windows, opener=None):
+    exists = words(call(url, SEL["proposalExists"] + arg(prop), opener))[0] == 1
+    if not exists:
+        return {"propId": prop, "exists": False}
+    create, yes, no = words(call(url, SEL["proposals"] + arg(prop), opener))[:3]
+    stage = words(call(url, SEL["getStage"] + arg(prop), opener))[0]
+    status = words(call(url, SEL["getVoteStatus"] + arg(prop), opener))[0]
+    exe = create + windows["voteLen"] + windows["vetoLen"]
+    return {
+        "propId": prop,
+        "exists": True,
+        "stage": STAGES.get(stage, "Unknown(%d)" % stage),
+        "voteStatus": STATUSES.get(status, "Unknown(%d)" % status),
+        "createTime": create,
+        "createTimeUtc": iso(create),
+        "yesWeight": yes,
+        "noWeight": no,
+        "executableAt": exe,
+        "executableAtUtc": iso(exe),
+    }
+
+
+def recent_proposals(url, opener=None):
+    head = int(rpc(url, "eth_blockNumber", [], opener), 16)
+    frm = max(0, head - LOOKBACK_BLOCKS)
+    logs = []
+    lo = frm
+    while lo <= head:  # the public RPC caps eth_getLogs at a 10,000 block range
+        hi = min(lo + LOG_CHUNK - 1, head)
+        part = rpc(url, "eth_getLogs", [{"address": OREC, "fromBlock": hex(lo), "toBlock": hex(hi), "topics": [CREATED_TOPIC]}], opener)
+        if not isinstance(part, list):
+            raise RpcError("eth_getLogs returned a non-list")
+        logs.extend(part)
+        lo = hi + 1
+    seen, out = set(), []
+    for lg in sorted(logs, key=lambda x: int(x["blockNumber"], 16), reverse=True):
+        pid = lg["topics"][1]
+        if pid not in seen:
+            seen.add(pid)
+            out.append(pid)
+    return out
+
+
+def main(argv, opener=None, out=None):
+    out = out or sys.stdout
+    ap = argparse.ArgumentParser(prog="orec-read", description="Read the ZAO OREC contract on Optimism (read only).")
+    ap.add_argument("prop_id", nargs="?", help="0x plus 64 hex characters")
+    ap.add_argument("--rpc", default=DEFAULT_RPC)
+    ap.add_argument("--json", action="store_true")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+    if a.prop_id and not PROP_RE.match(a.prop_id):
+        print("orec-read: PROP_ID must be 0x plus 64 hex characters", file=sys.stderr)
+        return 2
+    try:
+        windows = read_windows(a.rpc, opener)
+        if a.prop_id:
+            result = {"contract": OREC, "chain": "optimism", "windows": windows, "proposal": read_proposal(a.rpc, a.prop_id, windows, opener)}
+        else:
+            ids = recent_proposals(a.rpc, opener)
+            props = [read_proposal(a.rpc, p, windows, opener) for p in ids[:10]]
+            result = {"contract": OREC, "chain": "optimism", "windows": windows, "recent": props, "recent_count_7d": len(ids)}
+    except RpcError as e:
+        print("orec-read: COULD NOT READ: %s" % e, file=sys.stderr)
+        return 3
+    if a.json:
+        print(json.dumps(result, indent=2), file=out)
+    else:
+        w = windows
+        print("OREC %s (Optimism)" % OREC, file=out)
+        print("voteLen %d s, vetoLen %d s, minWeight %d" % (w["voteLen"], w["vetoLen"], w["minWeight"]), file=out)
+        for p in ([result["proposal"]] if a.prop_id else result["recent"]):
+            if not p["exists"]:
+                print("%s: does not exist" % p["propId"], file=out)
+                continue
+            print("%s: stage %s, status %s, yes %d, no %d, created %s, executable_at %s (%d)" % (
+                p["propId"], p["stage"], p["voteStatus"], p["yesWeight"], p["noWeight"],
+                p["createTimeUtc"], p["executableAtUtc"], p["executableAt"]), file=out)
+        if not a.prop_id:
+            print("proposals in last ~7 days: %d (showing up to 10)" % result["recent_count_7d"], file=out)
+        print("read at %s" % iso(int(time.time())), file=out)
+    if a.prop_id and not result["proposal"]["exists"]:
+        return 4
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

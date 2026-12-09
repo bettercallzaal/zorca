@@ -42,6 +42,8 @@ hats plus backer names through ZID.
 - Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the sensible, reversible default, note it on the row, keep going.
+- Onchain and other reads use one plain command or a committed script (`scripts/orec-read` for OREC), never a long one-liner with nested `$(...)` or date math: it trips the built-in removal check and a prompt nobody answers stalls the run (ORD-1949).
+- After any refusal or hook hold, write the BLOCKED line with the exact message at once and carry on; never wait on it (ORD-1949).
 - Notes go in Notion. Never write Claude memory files or anything outside your working folder.
 - Write only to your own rows. A row you create has Checker = `Desktop coordinator` and a Kind.
 - For other people (for example IMan): one Notion or GitHub link, never pasted text.
