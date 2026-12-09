@@ -155,6 +155,30 @@ class Owners(unittest.TestCase):
         f = res["flagged"][0]
         self.assertEqual((code, f["state"], f["owner"]), (1, "CLEAN_WAITING_ON_ZAAL", "zaal"))
 
+    def test_clean_with_failed_check_goes_to_builder_not_zaal(self):
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        p = pr(comments=cs, statusCheckRollup=[{"conclusion": "SUCCESS", "status": "COMPLETED"},
+                                              {"conclusion": "FAILURE", "status": "COMPLETED"}])
+        code, res = one_state(p)
+        f = res["flagged"][0]
+        self.assertEqual((code, f["state"], f["owner"]), (1, "CLEAN_CI_RED", "builder"))
+
+    def test_clean_with_pending_check_not_flagged(self):
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        p = pr(comments=cs, statusCheckRollup=[{"status": "IN_PROGRESS", "conclusion": ""}])
+        self.assertEqual(one_state(p)[0], 0)
+
+    def test_clean_with_green_checks_still_wakes_zaal(self):
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        p = pr(comments=cs, statusCheckRollup=[{"conclusion": "SUCCESS", "status": "COMPLETED"}])
+        self.assertEqual(one_state(p)[1]["flagged"][0]["state"], "CLEAN_WAITING_ON_ZAAL")
+
+    def test_clean_without_check_status_is_unreadable_not_zaals(self):
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        p = pr(comments=cs)
+        del p["statusCheckRollup"]
+        self.assertEqual(one_state(p)[0], 2)
+
     def test_clean_under_a_day_not_flagged(self):
         cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1400)]
         self.assertEqual(one_state(pr(comments=cs))[0], 0)

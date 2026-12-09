@@ -17,6 +17,11 @@ Non-allowed states (flagged when older than --minutes, default 60):
   CLEAN_WAITING_ON_ZAAL  the latest verdict is CLEAN at the current head and it
                        has sat longer than --clean-minutes (default 1440, one
                        day) since the verdict comment (ORD-1951).
+  CLEAN_CI_RED         the latest verdict is CLEAN at the current head but a check
+                       at that head has failed; flagged past --minutes since the
+                       verdict, owner builder. A CLEAN with checks still pending
+                       is not flagged yet, and a CLEAN is only ever handed to
+                       Zaal with CI green.
 Allowed (never flagged): a draft; a title containing the word HOLD; a latest
 verdict of CLEAN at the current head, until it passes --clean-minutes.
 
@@ -78,9 +83,11 @@ WAITING_ON_GRADE = "WAITING_ON_GRADE"
 NEEDS_REGRADE = "NEEDS_REGRADE"
 NEEDS_WORK_NO_MOVE = "NEEDS_WORK_NO_MOVE"
 CLEAN_WAITING_ON_ZAAL = "CLEAN_WAITING_ON_ZAAL"
+CLEAN_CI_RED = "CLEAN_CI_RED"
 DEFAULT_CLEAN_MINUTES = 1440.0
 OWNERS = {WAITING_ON_GRADE: "grader", NEEDS_REGRADE: "grader",
-          NEEDS_WORK_NO_MOVE: "builder", CLEAN_WAITING_ON_ZAAL: "zaal"}
+          NEEDS_WORK_NO_MOVE: "builder", CLEAN_WAITING_ON_ZAAL: "zaal",
+          CLEAN_CI_RED: "builder"}
 
 _V = r"(CLEAN|NEEDS_WORK)"
 _SHA = r"([0-9a-fA-F]{7,40})"
@@ -151,6 +158,28 @@ def head_pushed(pr):
     return parse_time(pr.get("updatedAt")), "updatedAt"
 
 
+_BAD = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+_PENDING = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
+
+
+def ci_state(pr):
+    """"red", "pending" or "green" from gh's statusCheckRollup. No list is unreadable."""
+    rollup = pr.get("statusCheckRollup")
+    if not isinstance(rollup, list):
+        raise ValueError("no check status")
+    state = "green"
+    for c in rollup:
+        if not isinstance(c, dict):
+            continue
+        outcome = str(c.get("conclusion") or c.get("state") or "").upper()
+        status = str(c.get("status") or "").upper()
+        if outcome in _BAD:
+            return "red"
+        if outcome in _PENDING or (status and status != "COMPLETED"):
+            state = "pending"
+    return state
+
+
 def classify(pr, now, minutes, clean_minutes=DEFAULT_CLEAN_MINUTES):
     """Return a flag dict for one readable PR, or None if allowed or young."""
     if pr.get("isDraft"):
@@ -170,10 +199,13 @@ def classify(pr, now, minutes, clean_minutes=DEFAULT_CLEAN_MINUTES):
         if sha is None or not head.startswith(sha):
             state = NEEDS_REGRADE
         elif v == "CLEAN":
-            state = CLEAN_WAITING_ON_ZAAL
+            ci = ci_state(pr)
+            if ci == "pending":
+                return None
+            state = CLEAN_CI_RED if ci == "red" else CLEAN_WAITING_ON_ZAAL
         else:
             state = NEEDS_WORK_NO_MOVE
-    if state in (NEEDS_WORK_NO_MOVE, CLEAN_WAITING_ON_ZAAL):
+    if state in (NEEDS_WORK_NO_MOVE, CLEAN_WAITING_ON_ZAAL, CLEAN_CI_RED):
         since, source = vtime, "verdict"
     else:
         since, source = head_pushed(pr)
@@ -231,7 +263,7 @@ def gather(owners, run, which):
             prs.append({"repo": repo, "number": num, "_error": "search row has no repo or number"})
             continue
         cmd = ["gh", "pr", "view", str(num), "--repo", repo, "--json",
-               "headRefOid,isDraft,title,updatedAt,comments"]
+               "headRefOid,isDraft,title,updatedAt,comments,statusCheckRollup"]
         try:
             rc, out = run(cmd, VIEW_TIMEOUT)
             if rc != 0:
