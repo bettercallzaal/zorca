@@ -103,6 +103,13 @@ class Reset(unittest.TestCase):
         self.assertEqual((code, orca.sends), (0, []))
         self.assertIn("working", out)
 
+    def test_unknown_state_clears_nothing(self):
+        for state in ("REFRESH", "COMPACTING", "STARTING", "SOME NEW STATE"):
+            orca = Orca([[pane("term_a", "tick ORD-1901", state=state, ctx=90)]])
+            code, out = run(orca)
+            self.assertEqual((code, orca.sends), (0, []), state)
+            self.assertIn("not a known idle state", out)
+
     def test_no_pane(self):
         orca = Orca([[pane("term_b", "Cleanup bot ORD-1905", ctx=90)]])
         code, out = run(orca)
