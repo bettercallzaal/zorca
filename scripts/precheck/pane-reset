@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""No-LLM reset of a reused automation pane (ORD-1980 part 1, ORD-1945 item 3).
+
+A reused automation session keeps its context from run to run. Once it
+passes the role file's limit it stops and asks for /compact, and every
+later run lands in a pane that is waiting on a person: the reused-session
+deadlock of Wed Dec 9 2026. This script runs as the first half of an
+automation's precheck and sends /clear to that pane before the run is
+dispatched, so the run always starts in a pane with room.
+
+Usage: pane-reset --title REGEX [--path DIR] [--threshold PCT] [--nightly-hour H]
+
+  --title REGEX     matched (case-insensitive) against the pane title;
+                    use the order id the automation is named for
+  --path DIR        only panes whose worktree path is DIR
+  --threshold PCT   clear when the pane's context is at or above PCT
+                    (default 55)
+  --nightly-hour H  also clear on any run in local hour H (0 to 23)
+                    when the pane holds any context at all
+
+It always exits 0, except 2 for bad arguments: a reset that cannot run
+must never stop a heartbeat. What it did, or why it did nothing, is
+printed on one line.
+
+It does nothing when no pane matches (the run opens a fresh one), when
+more than one pane matches (it will not guess), when the pane is working,
+or when it cannot read the context figure.
+
+What it reads: `orca terminal list --json`. The state and the context
+figure come from the pane preview, which holds the Claude Code status
+line in the form `[WAITING FOR YOU] ... ctx 57%`. If that status line
+changes shape this script reports "could not read" and clears nothing.
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+DEFAULT_THRESHOLD = 55
+ORCA_FALLBACK = "/Applications/Orca.app/Contents/Resources/bin/orca"
+STATE_RE = re.compile(r"\[([A-Z][A-Z ]+)\][^\n]*?ctx (\d+)%")
+USAGE = "usage: pane-reset --title REGEX [--path DIR] [--threshold PCT] [--nightly-hour H]"
+SETTLE_SECONDS = 20
+
+
+def orca_bin():
+    return shutil.which("orca") or ORCA_FALLBACK
+
+
+def run_orca(args):
+    """Run orca with args. Returns (exit_code, stdout)."""
+    proc = subprocess.run([orca_bin()] + list(args), capture_output=True, text=True, timeout=30)
+    return proc.returncode, proc.stdout
+
+
+def list_terminals(run=run_orca):
+    code, out = run(["terminal", "list", "--json"])
+    if code != 0:
+        raise RuntimeError("orca terminal list exited %s" % code)
+    data = json.loads(out)
+    terminals = (data.get("result") or {}).get("terminals")
+    if not isinstance(terminals, list):
+        raise RuntimeError("orca terminal list returned no terminals list")
+    return terminals
+
+
+def read_state(preview):
+    """(state, ctx_percent) from a pane preview, or None when it is not there.
+
+    The last status line in the preview wins: a preview can hold an older
+    one further up the screen.
+    """
+    found = STATE_RE.findall(preview or "")
+    if not found:
+        return None
+    state, pct = found[-1]
+    return state.strip(), int(pct)
+
+
+def find_pane(terminals, title_re, path):
+    """Claude panes whose title matches, in the given worktree when one is named."""
+    out = []
+    for term in terminals:
+        if term.get("agentIdentity") != "claude":
+            continue
+        if path and os.path.normpath(term.get("worktreePath") or "") != os.path.normpath(path):
+            continue
+        if not title_re.search(term.get("title") or ""):
+            continue
+        out.append(term)
+    return out
+
+
+def parse_args(args):
+    opts = {"title": None, "path": None, "threshold": DEFAULT_THRESHOLD, "nightly_hour": None}
+    names = {"--title": "title", "--path": "path",
+             "--threshold": "threshold", "--nightly-hour": "nightly_hour"}
+    i = 0
+    while i < len(args):
+        key = names.get(args[i])
+        if key is None or i + 1 >= len(args):
+            return None
+        opts[key] = args[i + 1]
+        i += 2
+    if not opts["title"]:
+        return None
+    try:
+        opts["threshold"] = int(opts["threshold"])
+        if opts["nightly_hour"] is not None:
+            opts["nightly_hour"] = int(opts["nightly_hour"])
+            if not 0 <= opts["nightly_hour"] <= 23:
+                return None
+        if not 0 <= opts["threshold"] <= 100:
+            return None
+        opts["title_re"] = re.compile(opts["title"], re.IGNORECASE)
+    except (ValueError, re.error):
+        return None
+    return opts
+
+
+def main(argv, run=run_orca, now=None, sleep=time.sleep, settle=SETTLE_SECONDS):
+    opts = parse_args(argv[1:])
+    if opts is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    now = now or datetime.datetime.now()
+    label = "PANE RESET (%s)" % opts["title"]
+    try:
+        panes = find_pane(list_terminals(run), opts["title_re"], opts["path"])
+        if not panes:
+            print("%s: no matching pane, nothing to clear" % label)
+            return 0
+        if len(panes) > 1:
+            print("%s: %d panes match, cleared none" % (label, len(panes)))
+            return 0
+        pane = panes[0]
+        state = read_state(pane.get("preview"))
+        if state is None:
+            print("%s: could not read state or context from the pane preview, cleared nothing" % label)
+            return 0
+        name, pct = state
+        if name == "WORKING":
+            print("%s: pane is working at ctx %d%%, cleared nothing" % (label, pct))
+            return 0
+        nightly = opts["nightly_hour"] is not None and now.hour == opts["nightly_hour"] and pct > 0
+        if pct < opts["threshold"] and not nightly:
+            print("%s: ctx %d%% is under %d%%, cleared nothing" % (label, pct, opts["threshold"]))
+            return 0
+        why = "nightly" if pct < opts["threshold"] else "ctx %d%% at or over %d%%" % (pct, opts["threshold"])
+        code, _ = run(["terminal", "send", "--terminal", pane["handle"],
+                       "--text", "/clear", "--enter", "--json"])
+        if code != 0:
+            print("%s: %s, but orca terminal send exited %s" % (label, why, code))
+            return 0
+        after = None
+        waited = 0
+        while waited < settle:
+            sleep(2)
+            waited += 2
+            again = [t for t in list_terminals(run) if t.get("handle") == pane["handle"]]
+            after = read_state(again[0].get("preview")) if again else None
+            if after is not None and after[1] < pct:
+                break
+        if after is not None and after[1] < pct:
+            print("%s: %s, sent /clear, ctx now %d%%" % (label, why, after[1]))
+        else:
+            print("%s: %s, sent /clear, but the pane did not show a lower figure in %ds"
+                  % (label, why, settle))
+        return 0
+    except Exception as err:  # never stop a heartbeat
+        print("%s: could not run: %s" % (label, err))
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

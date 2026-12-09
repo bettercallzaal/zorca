@@ -11,7 +11,10 @@ Usage: has-work MODE [--agent NAME]
   urgent   Open rows for the agent with Urgent checked, created in the
            last 24 hours (the 10-minute urgent check).
   tick     Open, Claimed or Doing rows for the agent (the hourly tick).
-  cleanup  Needs check rows for any agent (the cleanup bot).
+  cleanup  Needs check rows for any agent that do not yet hold a
+           "[Cleanup bot, Mac]" check line in Result (the cleanup bot).
+           A row the bot has already checked cannot move until a second
+           checker writes on it, so it is not work for the bot.
 
 Exit codes:
   0  work found, or the check could not run (fail open: a broken
@@ -36,6 +39,7 @@ API = "https://api.notion.com/v1/data_sources/%s/query" % DATA_SOURCE
 NOTION_VERSION = "2025-09-03"
 DEFAULT_AGENT = "Orca orchestrator"
 MODES = ("urgent", "tick", "cleanup")
+CLEANUP_MARK = "[Cleanup bot, Mac]"  # the prefix roles/cleanup-bot.md gives every check line
 TIMEOUT = 20
 
 
@@ -75,7 +79,10 @@ def build_filter(mode, agent, status_type, now):
             {"or": [status_is("Open"), status_is("Claimed"), status_is("Doing")]},
         ]}
     if mode == "cleanup":
-        return status_is("Needs check")
+        return {"and": [
+            status_is("Needs check"),
+            {"property": "Result", "rich_text": {"does_not_contain": CLEANUP_MARK}},
+        ]}
     raise ValueError(mode)
 
 
