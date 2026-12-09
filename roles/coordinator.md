@@ -36,6 +36,14 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - Log your own mistakes and good catches in the Agentic Error Log.
 - Start every report and Notion write with `[Desktop coordinator, Desktop]` and a time read from `date`.
 
+## Ready to merge block (ORD-2013 B)
+
+One block at the top of Waiting on Zaal holds every PR that can be merged now. Max chat reads only this block for merge lists.
+
+- A grader that posts CLEAN on a green, non-draft PR adds one line in the same turn: `READY | owner/repo | PR link | full 40-char head | zao-merge owner/repo N --head <head>`.
+- A line whose head no longer matches the PR is not run; regrade and replace it.
+- Removal is a zero-token check, not a model task: `scripts/ready-merge/prune` reads the block's lines and prints the ones gh shows as merged. Delete exactly those lines. It never removes a closed PR or a moved head; those it reports as `stale`.
+
 ## Naming panes
 
 Zaal tells panes apart by name, so every Orca workspace, tab and pane says what it is and where it runs.
