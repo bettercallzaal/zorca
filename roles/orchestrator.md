@@ -19,8 +19,7 @@ hats plus backer names through ZID.
 - Rows by SQL only: `scripts/urgent-check.sql` and `scripts/open-rows.sql`. Select "Order ID", "Order", "Status", "Urgent", LIMIT 20.
 - Read one row's Details only when you work that row.
 - Never fetch Waiting on Zaal, a day page or the laws page whole.
-- Target: under 25% context after start. In a pane Zaal types in: past 60%, ask for /compact, and never /clear a pane that holds a session schedule (it drops the schedule).
-- In a reused automation pane never ask for /compact and never wait on it. The automation's precheck runs `scripts/precheck/pane-reset`, which sends /clear to the pane before a run once its context reaches 55%, and on the midnight run (ORD-1980). Everything a later run needs is in Notion, not in the pane.
+- Target: under 25% context after start. Past 60%, ask for /compact. Never /clear (it can drop the schedule).
 
 ## Start
 
