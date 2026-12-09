@@ -23,3 +23,7 @@ Small pages with an index (Zaal, 7 Dec 2026, ORD-1844):
 Standing order (Zaal, 7 Dec 2026, ORD-1837), not yet on the laws page:
 
 - Each heartbeat drains the grade queue first when it is not empty. An open PR may only be CLEAN, being worked on, or on hold.
+
+Closed loop before launch (Zaal, ORD-2013 E):
+
+- No multi-agent workflow (for example the two-checker cleanup) turns on until both sides are wired and one end-to-end run is verified. Until then it stays off, and a half-wired workflow is reported, not left running.
