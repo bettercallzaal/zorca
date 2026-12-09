@@ -148,6 +148,16 @@ class VerdictFormats(unittest.TestCase):
         body = "Seat evaluator verdict (read-only code review), head %s: **NEEDS_WORK**" % HEAD
         self.assertEqual(P.parse_verdict(body), ("NEEDS_WORK", HEAD))
 
+    def test_re_verdict_and_desktop_forms(self):
+        # ORD-2002: these grades were read as no verdict, so the PR showed NEEDS_REGRADE.
+        body = "Seat evaluator re-verdict (fresh-context subagent, read-only), head %s: **NEEDS_WORK**" % HEAD
+        self.assertEqual(P.parse_verdict(body), ("NEEDS_WORK", HEAD))
+        body = "Desktop coordinator verdict (read-only, not the author), head %s: **CLEAN**" % HEAD
+        self.assertEqual(P.parse_verdict(body), ("CLEAN", HEAD))
+        body = "Desktop coordinator verdict, CORRECTION (read-only), head %s: **NEEDS_WORK**. Replaces" % HEAD
+        self.assertEqual(P.parse_verdict(body), ("NEEDS_WORK", HEAD))
+        self.assertIsNone(P.parse_verdict("The Desktop coordinator verdict head %s: CLEAN is pending" % HEAD))
+
     def test_verdict_at_form(self):
         self.assertEqual(P.parse_verdict("VERDICT: CLEAN at abcdef1 (all green)"), ("CLEAN", "abcdef1"))
         self.assertEqual(P.parse_verdict("Verdict: NEEDS_WORK at abcdef1"), ("NEEDS_WORK", "abcdef1"))

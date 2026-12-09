@@ -30,6 +30,7 @@ threshold: exactly 60 minutes is not flagged, 61 is.
 Verdict comments, three shapes, each matched at the start of a line so a
 sentence that only mentions the word CLEAN never counts:
   Seat evaluator verdict (read-only code review), head <sha>: **CLEAN**
+    (also "Seat evaluator re-verdict ..." and "Desktop coordinator verdict ...")
   VERDICT: CLEAN at <sha> (...)     Verdict: NEEDS_WORK at <sha>
   NEEDS_WORK <sha>                  CLEAN <sha>
 An older "VERDICT: X" with no sha is a verdict with an unknown head. A sha may
@@ -74,7 +75,9 @@ _V = r"(CLEAN|NEEDS_WORK)"
 _SHA = r"([0-9a-fA-F]{7,40})"
 VERDICT_PATTERNS = [
     # Seat evaluator verdict (read-only code review), head <sha>: **CLEAN**
-    re.compile(r"^\s*Seat evaluator verdict\b[^\n]*?\bhead\s+" + _SHA + r"\s*:\s*\**\s*" + _V + r"\b"),
+    # Seat evaluator re-verdict (...), head <sha>: **NEEDS_WORK**
+    # Desktop coordinator verdict, CORRECTION (...), head <sha>: **NEEDS_WORK**
+    re.compile(r"^\s*(?:Seat evaluator|Desktop coordinator) (?:re-)?verdict\b[^\n]*?\bhead\s+" + _SHA + r"\s*:\s*\**\s*" + _V + r"\b"),
     # VERDICT: CLEAN at <sha> ...   /   Verdict: NEEDS_WORK at <sha>   /   VERDICT: CLEAN
     re.compile(r"^\s*\**verdict\**\s*:\s*\**\s*" + _V + r"\**(?:\s+at\s+" + _SHA + r"\b)?(?=\s|$|[.,;(])",
                re.IGNORECASE),
@@ -187,7 +190,10 @@ def repo_of(obj):
 
 
 def real_run(cmd, timeout):
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    # gh writes UTF-8. Without an explicit encoding, Windows decodes with the
+    # locale code page (cp1252) and fails on bytes such as 0x9d.
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=timeout, stdin=subprocess.DEVNULL)
     return p.returncode, p.stdout
 
 
