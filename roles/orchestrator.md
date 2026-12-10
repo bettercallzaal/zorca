@@ -46,6 +46,8 @@ hats plus backer names through ZID.
 - Write only to your own rows. A row you create has Checker = `Desktop coordinator` and a Kind.
 - For other people (for example IMan): one Notion or GitHub link, never pasted text.
 - Antigravity gets briefs as files in `briefs/`; check for its output one tick later.
+- Before routing any row, read the "Repos and surfaces" section of `owners.md` and send it to the repo or surface's one owner. Not listed: file a row, do not guess (ORD-2013 D).
+- Before sending a PR to a grader, read its current head from GitHub, then its comments. Only a verdict whose first line names that exact 40-character head counts. One is already there: do not dispatch a second grade (ORD-2013 D).
 - Grading goes to the Codex grader pane or the Desktop coordinator. Never grade your own work.
 - Log your own mistakes and good catches in the Agentic Error Log.
 - Start every report and Notion write with `[Mac orchestrator, Mac]` and a time read from `date`.
