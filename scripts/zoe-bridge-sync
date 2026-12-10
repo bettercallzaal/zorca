@@ -155,6 +155,28 @@ def sanitize_fleet_snapshot(raw):
     }
 
 
+def item_already_imported(auto_dir, kind, item_id):
+    """Return True if an auto-order for this (kind, item_id) already exists in inbox/ or done/."""
+    prefix = "zoe-dec-" if kind == "decision" else "zoe-task-"
+    needle = f"-{prefix}{id_suffix(item_id)}-"
+    for sub in ("inbox", "done"):
+        folder = Path(auto_dir) / sub
+        if not folder.exists():
+            continue
+        for entry in folder.iterdir():
+            if entry.is_file() and needle in entry.name:
+                return True
+    return False
+
+
+def save_cursor_atomic(cursor_file, cursor_data):
+    """Write cursor JSON atomically so partial writes never corrupt state."""
+    cursor_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cursor_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cursor_data, indent=2), encoding="utf-8")
+    os.replace(tmp, cursor_file)
+
+
 def write_unique_file(directory, filename, content):
     """Atomically create a new file in directory without ever overwriting."""
     base = Path(filename)
@@ -312,8 +334,7 @@ def sync_once(
             "seen_decision_ids": [str(d.get("id")) for d in decisions if d.get("id")],
         }
         if not dry_run:
-            cursor_file.parent.mkdir(parents=True, exist_ok=True)
-            cursor_file.write_text(json.dumps(cursor, indent=2), encoding="utf-8")
+            save_cursor_atomic(cursor_file, cursor)
         summary["seeded_cursor"] = True
         return summary
 
@@ -325,25 +346,38 @@ def sync_once(
     if not dry_run:
         inbox_dir.mkdir(parents=True, exist_ok=True)
 
+    def persist_cursor():
+        if not dry_run:
+            cursor["seen_task_ids"] = sorted(seen_t)
+            cursor["seen_decision_ids"] = sorted(seen_d)
+            cursor["updated_at"] = now.isoformat()
+            save_cursor_atomic(cursor_file, cursor)
+
     for t in new_t:
+        tid = str(t["id"])
+        if item_already_imported(auto_dir, "task", tid):
+            seen_t.add(tid)
+            persist_cursor()
+            continue
         md, fname = format_auto_order_md("task", t, now=now)
         if not dry_run:
             write_unique_file(inbox_dir, fname, md)
-        seen_t.add(str(t["id"]))
+        seen_t.add(tid)
         summary["pulled_tasks"] += 1
+        persist_cursor()
 
     for d in new_d:
+        did = str(d["id"])
+        if item_already_imported(auto_dir, "decision", did):
+            seen_d.add(did)
+            persist_cursor()
+            continue
         md, fname = format_auto_order_md("decision", d, now=now)
         if not dry_run:
             write_unique_file(inbox_dir, fname, md)
-        seen_d.add(str(d["id"]))
+        seen_d.add(did)
         summary["pulled_decisions"] += 1
-
-    if (new_t or new_d) and not dry_run:
-        cursor["seen_task_ids"] = sorted(seen_t)
-        cursor["seen_decision_ids"] = sorted(seen_d)
-        cursor["updated_at"] = now.isoformat()
-        cursor_file.write_text(json.dumps(cursor, indent=2), encoding="utf-8")
+        persist_cursor()
 
     return summary
 

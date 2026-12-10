@@ -207,6 +207,44 @@ class ZoeBridgeSyncTests(unittest.TestCase):
             for marker in ("FIRST_TASK_BODY", "SECOND_TASK_BODY", "FIRST_DEC_BODY", "SECOND_DEC_BODY"):
                 self.assertIn(marker, combined)
 
+    def test_retry_after_partial_write_before_cursor_save_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            inbox = home / ".zao" / "auto-orders" / "inbox"
+            done = home / ".zao" / "auto-orders" / "done"
+            inbox.mkdir(parents=True)
+            done.mkdir(parents=True)
+            cursor_file = home / ".zao" / "zoe-bridge-cursor.json"
+            cursor_file.write_text(json.dumps({"seen_task_ids": [], "seen_decision_ids": []}))
+
+            # Simulate crash after writing t-501 into inbox/ and d-601 already moved to done/,
+            # BEFORE cursor_file recorded either ID.
+            t_item = {"id": "t-501", "title": "Crash retry task", "description": "BODY"}
+            d_item = {"id": "d-601", "decision": "Crash retry dec", "rationale": "WHY"}
+            md_t, fn_t = zb.format_auto_order_md("task", t_item, now=NOW)
+            md_d, fn_d = zb.format_auto_order_md("decision", d_item, now=NOW)
+            (inbox / fn_t).write_text(md_t, encoding="utf-8")
+            (done / fn_d).write_text(md_d, encoding="utf-8")
+
+            def fake_ssh(host, cmd, stdin_data=None, timeout=15):
+                if stdin_data is not None:
+                    return 0, "", ""
+                return 0, json.dumps({"tasks": [t_item], "decisions": [d_item]}), ""
+
+            res = zb.sync_once(
+                home=home,
+                ssh_fn=fake_ssh,
+                fetch_fn=lambda url: {"week_pct": 4},
+                now=NOW,
+            )
+            self.assertEqual(res["pulled_tasks"], 0)
+            self.assertEqual(res["pulled_decisions"], 0)
+            self.assertEqual(len(list(inbox.glob("*.md"))), 1)
+            self.assertEqual(len(list(done.glob("*.md"))), 1)
+            saved = json.loads(cursor_file.read_text(encoding="utf-8"))
+            self.assertIn("t-501", saved["seen_task_ids"])
+            self.assertIn("d-601", saved["seen_decision_ids"])
+
 
 if __name__ == "__main__":
     argv = list(sys.argv[1:])
