@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
-"""Poll Agent orders and ring configured local coordinators."""
+r"""Poll Agent orders and ring configured local coordinators.
+
+Desktop setup
+    Zaal adds %USERPROFILE%\.zao\private\notion-precheck.env himself.
+    It can contain a bare value or a NOTION_TOKEN assignment.
+    Make python, claude and orca available on the scheduled user's PATH.
+    Run install-doorbell-desktop.cmd to preview the task, then use --apply
+    to register it. Keep Orca running with the coordinator pane connected.
+    Set DOORBELL_PANE_MATCH if the worktree is named other than zorca-desktop.
+    The task and ring helper append to ~/.zao/logs/doorbell-desktop.log.
+"""
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +30,7 @@ NOTION_VERSION = "2025-09-03"
 MACHINES = {"Orca orchestrator": "Mac", "Desktop coordinator": "Desktop"}
 WINDOW = dt.timedelta(minutes=10)
 RATE_LIMIT = dt.timedelta(minutes=5)
+STALE_WINDOW = dt.timedelta(hours=2)
 
 
 def utcnow():
@@ -85,11 +97,10 @@ def answer_edited_at(page):
     return parse_time(prop_value(page, "Zaal's answer edited time"))
 
 
-def candidate(page, now):
-    props = properties(page)
+def candidate(page, now, selected_machine=None):
     agent = prop_value(page, "Agent")
     machine = MACHINES.get(agent)
-    if not machine:
+    if not machine or (selected_machine and machine != selected_machine):
         return None
     status = prop_value(page, "Status")
     created = parse_time(prop_value(page, "Created")) or parse_time(page.get("created_time"))
@@ -103,19 +114,23 @@ def candidate(page, now):
     # pages; fixture projections may provide the property's own timestamp.
     answer_edited = answer_time or edited
     is_answer_recent = bool(answer.strip()) and answer_edited and now - WINDOW <= answer_edited <= now
-    if not (is_open_recent or is_answer_recent):
+    is_stale = status in ("Claimed", "Doing") and edited and edited < now - STALE_WINDOW
+    if not (is_open_recent or is_answer_recent or is_stale):
         return None
     title = rich_text(prop_value(page, "Order")) or rich_text(prop_value(page, "Name")) or page.get("title", "")
     order_id = prop_value(page, "Order ID") or page.get("id", "")
-    return {"id": page.get("id", ""), "machine": machine, "order_id": str(order_id), "title": title}
+    return {
+        "id": page.get("id", ""), "machine": machine, "order_id": str(order_id), "title": title,
+        "kind": "answer" if is_answer_recent else "new" if is_open_recent else "stale",
+    }
 
 
 def read_fixture(path):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    return data.get("results", data if isinstance(data, list) else [])
+    return data if isinstance(data, list) else data.get("results", [])
 
 
-def query_notion(token, now):
+def query_notion(token, now, machine=None):
     cutoff = (now - WINDOW).isoformat(timespec="seconds")
     filt = {
         "or": [
@@ -130,8 +145,21 @@ def query_notion(token, now):
                 {"property": "Zaal's answer", "rich_text": {"is_not_empty": True}},
                 {"timestamp": "last_edited_time", "last_edited_time": {"on_or_after": cutoff}},
             ]},
+            {"and": [
+                {"or": [
+                    {"property": "Status", "status": {"equals": "Claimed"}},
+                    {"property": "Status", "status": {"equals": "Doing"}},
+                ]},
+                {"timestamp": "last_edited_time", "last_edited_time": {
+                    "before": (now - STALE_WINDOW).isoformat(),
+                }},
+            ]},
         ]
     }
+    if machine:
+        agent = next(agent for agent, target in MACHINES.items() if target == machine)
+        for branch in filt["or"]:
+            branch["and"].append({"property": "Agent", "select": {"equals": agent}})
     results = []
     cursor = None
     while True:
@@ -158,9 +186,19 @@ def token_from(path):
         info = path.stat()
     except FileNotFoundError:
         return None
-    if stat.S_IMODE(info.st_mode) & 0o077:
+    if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
         raise PermissionError("token file permissions must be 600 or stricter")
-    return path.read_text(encoding="utf-8").strip()
+    contents = path.read_text(encoding="utf-8-sig").strip()
+    for line in contents.splitlines():
+        key, sep, value = line.strip().removeprefix("export ").partition("=")
+        if sep and key.strip() == "NOTION_TOKEN":
+            value = value.strip()
+            if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+                value = value[1:-1]
+            return value or None
+    if "=" not in contents and len(contents.splitlines()) == 1:
+        return contents or None
+    return None
 
 
 def load_state(path):
@@ -197,7 +235,48 @@ def command_for(machine):
     if machine == "Mac":
         return shlex.split(os.environ.get("DOORBELL_MAC_CMD", "~/bin/zao-notify.sh").replace("~", str(Path.home()), 1))
     configured = os.environ.get("DOORBELL_DESKTOP_CMD")
-    return shlex.split(configured) if configured else None
+    if not configured:
+        return None
+    if os.name != "nt":
+        return shlex.split(configured)
+    # Preserve backslashes in Windows paths while grouping quoted arguments.
+    lexer = shlex.shlex(configured, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    lexer.escape = ""
+    return list(lexer)
+
+
+def event_updates(item, page, now, events, known):
+    page_id = item["id"]
+    if item["kind"] == "stale":
+        key = page_id + ":stale"
+        previous = parse_time(events.get(key))
+        return None if previous and now - previous < STALE_WINDOW else {key: now.isoformat()}
+    if item["machine"] == "Mac":
+        return None if page_id in known else {}
+
+    # A page-level edit is also the fallback timestamp for answers. Track the
+    # answer content so unrelated edits do not masquerade as new answers.
+    answer = rich_text(prop_value(page, "Zaal's answer")).strip()
+    answer_time = answer_edited_at(page)
+    updates = {}
+    if item["kind"] == "answer":
+        key = page_id + ":answer"
+        fingerprint = hashlib.sha256((str(answer_time) + "\n" + answer).encode()).hexdigest()
+        if events.get(key) != fingerprint:
+            updates[key] = fingerprint
+
+    if prop_value(page, "Status") == "Open":
+        key = page_id + ":new"
+        version = page.get("last_edited_time") or page.get("created_time") or ""
+        edited = parse_time(version)
+        if item["kind"] == "new" or (edited and now - WINDOW <= edited <= now):
+            if events.get(key) != version:
+                if not updates:
+                    item["kind"] = "new"
+                updates[key] = version
+    return updates or None
 
 
 def main(argv=None):
@@ -205,14 +284,21 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--fixture")
     parser.add_argument("--once", action="store_true", help="run one poll; this is the default")
+    parser.add_argument("--machine", choices=sorted(MACHINES.values()))
+    parser.add_argument("--json-candidates", action="store_true", help="pass candidate JSON to the Desktop command")
     args = parser.parse_args(argv)
+    machine = args.machine or os.environ.get("DOORBELL_MACHINE") or None
+    if machine and machine not in MACHINES.values():
+        parser.error("DOORBELL_MACHINE must be Mac or Desktop")
     home = Path.home()
     now = utcnow()
     if args.fixture:
         pages = read_fixture(args.fixture)
     else:
         try:
-            token = token_from(home / ".zao" / "notion-token")
+            override = os.environ.get("DOORBELL_TOKEN_FILE")
+            token_path = Path(override).expanduser() if override else home / ".zao" / "notion-token"
+            token = token_from(token_path)
         except PermissionError as exc:
             print(str(exc), file=sys.stderr)
             return 2
@@ -220,48 +306,65 @@ def main(argv=None):
             print("no token file")
             return 3
         try:
-            pages = query_notion(token, now)
+            pages = query_notion(token, now, machine)
         except Exception as exc:
             print("Notion query failed: " + type(exc).__name__, file=sys.stderr)
             return 1
-    candidates = [item for page in pages if (item := candidate(page, now))]
+    candidates = [(item, page) for page in pages if (item := candidate(page, now, machine))]
     if not candidates:
         return 0
     state_path = home / ".zao" / "doorbell-state.json"
     state = load_state(state_path)
     known = set(state["pages"])
     last_ring = state["last_ring"]
+    events = state.setdefault("events", {})
     eligible = []
-    for item in candidates:
-        if item["id"] in known:
-            continue
+    for item, page in candidates:
         previous = parse_time(last_ring.get(item["machine"]))
         if previous and now - previous < RATE_LIMIT:
             continue
-        eligible.append(item)
+        updates = event_updates(item, page, now, events, known)
+        if updates is not None:
+            eligible.append((item, updates))
     if args.dry_run:
-        for item in eligible:
+        for item, _ in eligible:
             print("{} {} {} {}".format(now.isoformat(timespec="seconds").replace("+00:00", "Z"),
                                        item["machine"], item["order_id"], item["title"]))
         return 0
     new_pages = []
     new_rings = dict(last_ring)
-    for item in eligible:
-        command = command_for(item["machine"])
-        if command is None:
-            if item["machine"] == "Desktop":
+    rung = False
+    failed = False
+    for item, updates in eligible:
+        try:
+            command = command_for(item["machine"])
+            if not command:
                 print("desktop ring not configured")
+                continue
+            line = "New row: {}. Run it now.".format(item["title"])
+            options = {}
+            if item["machine"] == "Desktop" and args.json_candidates:
+                options = {"input": json.dumps(item), "text": True}
+            subprocess.run(command + [line], check=True, **options)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            detail = f"exit {exc.returncode}" if isinstance(exc, subprocess.CalledProcessError) else type(exc).__name__
+            print(f"Ring failed for {item['order_id']}: {detail}", file=sys.stderr)
+            failed = True
             continue
-        subprocess.run(command + ["New row: {}. Run it now.".format(item["title"])], check=True)
-        new_pages.append(item["id"])
+        if item["kind"] == "stale":
+            updates[item["id"] + ":stale"] = utcnow().isoformat()
+        else:
+            new_pages.append(item["id"])
+        events.update(updates)
+        rung = True
         new_rings[item["machine"]] = now.isoformat(timespec="seconds").replace("+00:00", "Z")
         print("{} {} {} {}".format(now.isoformat(timespec="seconds").replace("+00:00", "Z"),
                                    item["machine"], item["order_id"], item["title"]))
-    if new_pages:
+    if rung:
         state["pages"] = list(known.union(new_pages))
         state["last_ring"] = new_rings
         save_state(state_path, state)
-    return 0
+    return int(failed)
 
 
 if __name__ == "__main__":
