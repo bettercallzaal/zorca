@@ -47,7 +47,7 @@ class FakeRunner:
                       "precheck": {"command": "pane-reset --threshold 18"}, "rrule": "27 * * * *"}]
             return 0, json.dumps({"result": {"automations": autos}}), ""
         if args[0] == "df":
-            return 0, "Filesystem Size Used Avail Capacity\n/dev/disk3 460Gi 419Gi 41Gi 91%\n", ""
+            return 0, "Filesystem 1024-blocks Used Available Capacity\n/dev/disk3 482344960 440000000 42344960 91%\n", ""
         return 1, "", f"unhandled: {cmd}"
 
 
@@ -70,21 +70,25 @@ class TailscaleDashboardTests(unittest.TestCase):
         self.assertEqual(c["state"], "CODEX")
         self.assertIsNone(c["ctx"])
 
-    def test_snapshot_handles_offline_desktop_and_renders_escaped_html(self):
+    def test_snapshot_alerts_and_safe_html_escaping(self):
         runner = FakeRunner(
             mac_terms=[{
                 "handle": "term_1",
                 "title": "Tick <script>alert(1)</script>",
-                "preview": "[WAITING FOR YOU] Mac ctx 11% week 4% cache COLD: 120k",
+                "preview": "[WAITING FOR YOU] Mac ctx 19% week 4% cache COLD: 120k",
             }],
             desk_fail=True,
         )
         cache = td.StateCache(enable_gh=False, run=runner)
-        snap = cache.snapshot(sync_gh=False, now=datetime.datetime(2026, 12, 10, 14, 45, 0))
+        snap = cache.snapshot(sync_gh=False, now=datetime.datetime(2026, 12, 10, 14, 52, 0))
         self.assertTrue(snap["mac"]["reachable"])
         self.assertFalse(snap["desktop"]["reachable"])
         self.assertEqual(snap["week_pct"], 4)
         self.assertEqual(snap["countdown"]["singapore_days"], 14)
+        # Alerts should flag Desktop offline and pane >= 18% ctx
+        alert_texts = " ".join(a["text"] for a in snap["alerts"])
+        self.assertIn("Desktop", alert_texts)
+        self.assertIn("18%", alert_texts)
 
         page = td.render_html(snap, ts_ip="100.81.77.87")
         self.assertIn("ZAO Fleet Command", page)
