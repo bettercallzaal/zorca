@@ -113,6 +113,13 @@ class TailscaleDashboardTests(unittest.TestCase):
         self.assertEqual(v_unp, "STALE_GRADE")
         self.assertFalse(pin_unp)
 
+        # Short 8-char prefix must NOT count as a full 40-char pinned verdict
+        v_short, pin_short = td.parse_pinned_verdict(
+            [{"body": f"VERDICT: CLEAN at {head[:8]}\n"}], head
+        )
+        self.assertEqual(v_short, "STALE_GRADE")
+        self.assertFalse(pin_short)
+
         # Pinned CLEAN on current head succeeds
         v_ok, pin_ok = td.parse_pinned_verdict(
             [{"body": f"Seat evaluator verdict, head {head}: **CLEAN**\n"}], head

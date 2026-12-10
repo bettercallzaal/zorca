@@ -42,13 +42,13 @@ VERDICT_RE = re.compile(r"\b(CLEAN|NEEDS_WORK|BLOCKED|SUPERSEDED)\b")
 def parse_pinned_verdict(comments, head):
     """Return (verdict, pinned) from comments.
 
-    Only a verdict whose comment pins the current PR head SHA (full 40-char or
-    exact 8-char prefix on the first non-empty line, or anywhere in the verdict
-    header line) counts as a fresh pinned verdict. Stale CLEAN comments on older
-    commits return ('STALE_GRADE', False) so changed code never shows Ready.
+    Only a verdict whose first non-empty line carries the full 40-character
+    current PR head SHA counts as a fresh pinned verdict (per the seat verdict
+    convention). Short SHA prefixes and stale CLEAN comments on older commits
+    return ('STALE_GRADE', False) so changed code never shows Ready.
     """
-    head_l = (head or "").lower()
-    short_l = head_l[:8] if len(head_l) >= 8 else ""
+    head_l = (head or "").strip().lower()
+    valid_full = len(head_l) == 40 and all(ch in "0123456789abcdef" for ch in head_l)
     for c in reversed(comments or []):
         body = c.get("body") or ""
         first_line = ""
@@ -61,7 +61,7 @@ def parse_pinned_verdict(comments, head):
             continue
         verdict = m.group(1)
         fl_lower = first_line.lower()
-        pinned = bool(head_l and (head_l in fl_lower or (short_l and short_l in fl_lower)))
+        pinned = bool(valid_full and head_l in fl_lower)
         if pinned:
             return verdict, True
         return ("STALE_GRADE" if verdict == "CLEAN" else verdict), False
