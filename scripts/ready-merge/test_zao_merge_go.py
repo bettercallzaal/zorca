@@ -3,10 +3,16 @@
 
 Supports `--against FILE` for red-control verification.
 """
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
+import json
 import os
 import sys
+import tempfile
+import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -155,6 +161,107 @@ class ZaoMergeGoTests(unittest.TestCase):
         )
         self.assertEqual(res2["exit_code"], 1)
         self.assertEqual(res2["verified"][0]["main_state"], "VERIFY-MISSING-SHA")
+
+    def test_live_progress_streaming_and_deterministic_order(self):
+        emitted = []
+        barrier = threading.Barrier(2)
+
+        def fake_runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                # Proves parallel preflight: both PRs must enter simultaneously or barrier times out
+                barrier.wait(timeout=2.0)
+                if "113" in cmd:
+                    time.sleep(0.05)
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                sha = M1 if "113" in cmd else M2
+                return 0, f"merged\nMAIN-PENDING: main at {sha[:8]} still running", ""
+            if "--verify-main-only" in cmd:
+                if cmd[-1] == M1:
+                    time.sleep(0.05)
+                return 0, f"MAIN-GREEN: main at {cmd[-1][:8]} is clean", ""
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        entries = [
+            {"repo": "bettercallzaal/DJ-ZAO", "number": 113, "head": H1, "extra_args": []},
+            {"repo": "bettercallzaal/poidhz", "number": 273, "head": H2, "extra_args": []},
+        ]
+        res = zmg.run_batch(
+            entries,
+            execute=True,
+            max_workers=2,
+            runner=fake_runner,
+            meta_fn=lambda r, n, runner=None: (M1 if n == 113 else M2, ""),
+            on_progress=emitted.append,
+            retry_delay=0,
+        )
+        self.assertEqual(res["exit_code"], 0)
+        # Results preserve original input order even though PR #273 finished first
+        self.assertEqual([r["number"] for r in res["preflight"]], [113, 273])
+        self.assertEqual([r["number"] for r in res["verified"]], [113, 273])
+        joined = "\n".join(emitted)
+        self.assertIn("starting 2 PR(s)", joined)
+        self.assertIn("[1] Preflight", joined)
+        self.assertIn("[2] Fast Merge", joined)
+        self.assertIn("MERGING", joined)
+        self.assertIn("[3] Parallel MAIN-GREEN Verification", joined)
+        self.assertIn("=== Done: 2/2 merged, 2/2 MAIN-GREEN ===", joined)
+
+    def test_preflight_retries_transient_orca_timeout_once(self):
+        attempts = {"count": 0}
+        emitted = []
+
+        def flaky_runner(cmd, timeout=180):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return 1, "REFUSED: cannot name the caller: orca worktree list timed out after 10 s.\n", ""
+            return 0, "DRY RUN: every pre-merge gate passed", ""
+
+        res = zmg.run_batch(
+            [{"repo": "bettercallzaal/zorca", "number": 35, "head": H1, "extra_args": []}],
+            execute=False,
+            runner=flaky_runner,
+            on_progress=emitted.append,
+            retry_delay=0,
+        )
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual(res["exit_code"], 0)
+        self.assertEqual(res["preflight"][0]["status"], "PASS")
+        self.assertTrue(any("RETRY" in line for line in emitted))
+
+    def test_main_streams_once_and_json_stays_pure(self):
+        orig_subproc_run = zmg.subprocess.run
+
+        class FakeProc:
+            returncode = 0
+            stdout = "DRY RUN: every pre-merge gate passed"
+            stderr = ""
+
+        try:
+            zmg.subprocess.run = lambda *a, **kw: FakeProc()
+            with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tf:
+                tf.write(f"bettercallzaal/DJ-ZAO 113 {H1}\n")
+                batch_path = tf.name
+            try:
+                buf_text = io.StringIO()
+                with contextlib.redirect_stdout(buf_text):
+                    rc1 = zmg.main([batch_path])
+                self.assertEqual(rc1, 0)
+                out_text = buf_text.getvalue()
+                self.assertIn("starting 1 PR(s)", out_text)
+                self.assertEqual(out_text.count("=== zao-merge-go (DRY-RUN PLAN)"), 1)
+
+                buf_json = io.StringIO()
+                with contextlib.redirect_stdout(buf_json):
+                    rc2 = zmg.main([batch_path, "--json"])
+                self.assertEqual(rc2, 0)
+                parsed = json.loads(buf_json.getvalue())
+                self.assertEqual(parsed["exit_code"], 0)
+                self.assertEqual(parsed["preflight"][0]["status"], "PASS")
+            finally:
+                os.unlink(batch_path)
+        finally:
+            zmg.subprocess.run = orig_subproc_run
 
 
 if __name__ == "__main__":
