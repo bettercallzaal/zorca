@@ -18,6 +18,7 @@ Strictly zero secrets printed or synced. Safe to run every 2 minutes via launchd
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -29,10 +30,147 @@ from pathlib import Path
 DEFAULT_DASHBOARD_URL = "http://100.81.77.87:8787/api/state"
 DEFAULT_VPS_HOST = "vps"
 
+PR_ALLOWED_KEYS = (
+    "repo",
+    "number",
+    "title",
+    "updated",
+    "url",
+    "head",
+    "mergeable",
+    "draft",
+    "ci",
+    "verdict",
+    "verdict_pinned",
+    "merge_cmd",
+)
+
 
 def slugify(text, limit=36):
     s = re.sub(r"[^a-zA-Z0-9]+", "-", (text or "").lower()).strip("-")
     return (s[:limit] or "item").strip("-")
+
+
+def id_suffix(raw_id, limit=20):
+    raw = str(raw_id or "")
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6]
+    clean = slugify(raw, limit=limit)
+    return f"{clean}-{digest}"
+
+
+def sanitize_fleet_snapshot(raw):
+    """Build a strict allowlisted fleet snapshot safe to push off-machine to VPS.
+
+    Drops terminal snippets, auto-order file previews/bodies, raw precheck
+    commands, handles, and any unknown keys.
+    """
+    if not isinstance(raw, dict):
+        return {}
+
+    sys_in = raw.get("system") if isinstance(raw.get("system"), dict) else {}
+    ssd_in = sys_in.get("ssd") if isinstance(sys_in.get("ssd"), dict) else {}
+    ao_in = sys_in.get("auto_orders") if isinstance(sys_in.get("auto_orders"), dict) else {}
+
+    def clean_host(h):
+        if not isinstance(h, dict):
+            return {"reachable": False, "working_count": 0, "panes": [], "automations": []}
+        panes = []
+        for p in h.get("panes") or []:
+            if not isinstance(p, dict):
+                continue
+            panes.append({
+                "title": p.get("title"),
+                "state": p.get("state"),
+                "ctx": p.get("ctx"),
+                "week": p.get("week"),
+                "cold": bool(p.get("cold")),
+            })
+        autos = []
+        for a in h.get("automations") or []:
+            if not isinstance(a, dict):
+                continue
+            autos.append({
+                "name": a.get("name"),
+                "enabled": bool(a.get("enabled")),
+                "reuse": bool(a.get("reuse")),
+                "has_precheck": bool(a.get("precheck")),
+            })
+        return {
+            "reachable": bool(h.get("reachable")),
+            "working_count": int(h.get("working_count") or 0),
+            "panes": panes,
+            "automations": autos,
+        }
+
+    def clean_prs(items):
+        out = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            out.append({k: item.get(k) for k in PR_ALLOWED_KEYS if k in item})
+        return out
+
+    prs_in = raw.get("prs") if isinstance(raw.get("prs"), dict) else {}
+    alerts_out = []
+    for a in raw.get("alerts") or []:
+        if isinstance(a, dict):
+            alerts_out.append({"level": a.get("level"), "text": a.get("text")})
+    cd_in = raw.get("countdown") if isinstance(raw.get("countdown"), dict) else {}
+
+    return {
+        "generated_at": raw.get("generated_at"),
+        "generated_date": raw.get("generated_date"),
+        "week_pct": raw.get("week_pct"),
+        "total_working": raw.get("total_working"),
+        "system": {
+            "zoe": sys_in.get("zoe"),
+            "err_vps": sys_in.get("err_vps"),
+            "grill_queued": sys_in.get("grill_queued"),
+            "open_prs_cached": sys_in.get("open_prs_cached"),
+            "ci": sys_in.get("ci"),
+            "ci_repo": sys_in.get("ci_repo"),
+            "load": sys_in.get("load"),
+            "ssd": {k: ssd_in.get(k) for k in ("size", "avail", "pct_free") if k in ssd_in},
+            "auto_orders_counts": {
+                "inbox": len(ao_in.get("inbox") or []),
+                "done": len(ao_in.get("done") or []),
+            },
+        },
+        "mac": clean_host(raw.get("mac")),
+        "desktop": clean_host(raw.get("desktop")),
+        "prs": {
+            "total_open": prs_in.get("total_open"),
+            "inspected": prs_in.get("inspected"),
+            "fetched_at": prs_in.get("fetched_at"),
+            "batch_merge_cmd": prs_in.get("batch_merge_cmd"),
+            "ready": clean_prs(prs_in.get("ready")),
+            "attention": clean_prs(prs_in.get("attention")),
+        },
+        "alerts": alerts_out,
+        "countdown": {
+            k: cd_in.get(k)
+            for k in ("gainesville_days", "singapore_days")
+            if k in cd_in
+        },
+    }
+
+
+def write_unique_file(directory, filename, content):
+    """Atomically create a new file in directory without ever overwriting."""
+    base = Path(filename)
+    stem = base.stem
+    suffix = base.suffix or ".md"
+    for attempt in range(1, 1000):
+        candidate_name = filename if attempt == 1 else f"{stem}-{attempt}{suffix}"
+        dest = Path(directory) / candidate_name
+        try:
+            fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return dest
+    raise RuntimeError(f"Could not allocate unique filename for {filename}")
 
 
 def fetch_fleet_state(url=DEFAULT_DASHBOARD_URL, timeout=10):
@@ -61,27 +199,29 @@ def diff_new_zoe_items(tasks, decisions, seen_task_ids, seen_decision_ids):
 def format_auto_order_md(kind, item, now=None):
     now = now or datetime.datetime.now()
     stamp = now.strftime("%Y-%m-%d %H:%M EST")
+    item_id = str(item.get("id") or "")
+    id_part = id_suffix(item_id)
     if kind == "decision":
         title = (item.get("decision") or "ZOE decision")[:90]
         rationale = item.get("rationale") or ""
         return (
             f"# Auto-Order from ZOE Telegram Decision ({stamp})\n"
-            f"- **Source:** ZOE (Telegram VPS, id `{item.get('id', '')}`)\n"
+            f"- **Source:** ZOE (Telegram VPS, id `{item_id}`)\n"
             f"- **Owner:** Orca orchestrator (Mac) — apply decision in Notion & route to owning lane, then move to `done/`\n\n"
             f"## Decision\n{item.get('decision') or ''}\n\n"
             f"## Rationale / Context\n{rationale}\n"
-        ), f"{now.strftime('%Y-%m-%d-%H%M')}-zoe-dec-{slugify(title)}.md"
+        ), f"{now.strftime('%Y-%m-%d-%H%M')}-zoe-dec-{id_part}-{slugify(title, limit=28)}.md"
 
     title = (item.get("title") or "ZOE task")[:90]
     desc = item.get("description") or ""
     prio = item.get("priority") or "normal"
     return (
         f"# Auto-Order from ZOE Telegram Task ({stamp})\n"
-        f"- **Source:** ZOE (Telegram VPS, id `{item.get('id', '')}`, priority `{prio}`)\n"
+        f"- **Source:** ZOE (Telegram VPS, id `{item_id}`, priority `{prio}`)\n"
         f"- **Owner:** Orca orchestrator (Mac) — create/update Notion Agent orders row, then move to `done/`\n\n"
         f"## Title\n{title}\n\n"
         f"## Details\n{desc}\n"
-    ), f"{now.strftime('%Y-%m-%d-%H%M')}-zoe-task-{slugify(title)}.md"
+    ), f"{now.strftime('%Y-%m-%d-%H%M')}-zoe-task-{id_part}-{slugify(title, limit=28)}.md"
 
 
 def run_ssh(host, remote_cmd, stdin_data=None, timeout=15):
@@ -113,10 +253,11 @@ def sync_once(
 
     summary = {"pushed_fleet": False, "pushed_grill": False, "pulled_tasks": 0, "pulled_decisions": 0, "seeded_cursor": False}
 
-    # 1. Push live fleet-state.json to VPS
+    # 1. Push strict allowlisted live fleet-state.json to VPS
     try:
         state = fetch_fn(dashboard_url)
-        payload = json.dumps(state, indent=2)
+        safe_state = sanitize_fleet_snapshot(state)
+        payload = json.dumps(safe_state, indent=2)
         if not dry_run:
             code, _, err = ssh_fn(
                 vps_host,
@@ -187,14 +328,14 @@ def sync_once(
     for t in new_t:
         md, fname = format_auto_order_md("task", t, now=now)
         if not dry_run:
-            (inbox_dir / fname).write_text(md, encoding="utf-8")
+            write_unique_file(inbox_dir, fname, md)
         seen_t.add(str(t["id"]))
         summary["pulled_tasks"] += 1
 
     for d in new_d:
         md, fname = format_auto_order_md("decision", d, now=now)
         if not dry_run:
-            (inbox_dir / fname).write_text(md, encoding="utf-8")
+            write_unique_file(inbox_dir, fname, md)
         seen_d.add(str(d["id"]))
         summary["pulled_decisions"] += 1
 

@@ -85,8 +85,127 @@ class ZoeBridgeSyncTests(unittest.TestCase):
             self.assertEqual(res2["pulled_decisions"], 1)
             files = sorted(p.name for p in (home / ".zao" / "auto-orders" / "inbox").glob("*.md"))
             self.assertEqual(len(files), 2)
-            self.assertTrue(any("zoe-task-ship-singapore-page" in f for f in files))
-            self.assertTrue(any("zoe-dec-merge-fractal-bot-42" in f for f in files))
+            self.assertTrue(any("zoe-task-" in f and "ship-singapore-page" in f for f in files))
+            self.assertTrue(any("zoe-dec-" in f and "merge-fractal-bot-42" in f for f in files))
+
+    def test_pushed_fleet_snapshot_strips_snippets_previews_and_unknown_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".zao" / "auto-orders").mkdir(parents=True)
+            pushed = {}
+
+            def fake_ssh(host, cmd, stdin_data=None, timeout=15):
+                if stdin_data is not None and "fleet-state.json" in cmd:
+                    pushed["fleet"] = stdin_data
+                    return 0, "", ""
+                return 0, json.dumps({"tasks": [], "decisions": []}), ""
+
+            raw_snapshot = {
+                "generated_at": "15:10 EST",
+                "week_pct": 4,
+                "total_working": 1,
+                "private_extra": "SECRET_EXTRA_LEAK",
+                "system": {
+                    "zoe": "ok",
+                    "auto_orders": {
+                        "inbox": [{"name": "a.md", "preview": "PRIVATE_ORDER_BODY_LEAK"}],
+                        "done": [{"name": "b.md", "preview": "OLD_BODY_LEAK"}],
+                    },
+                    "ssd": {"avail": "40G", "size": "228G", "pct_free": 18},
+                },
+                "mac": {
+                    "reachable": True,
+                    "working_count": 1,
+                    "panes": [{
+                        "handle": "term_secret123",
+                        "title": "Mac tick",
+                        "state": "WORKING",
+                        "ctx": 15,
+                        "week": 4,
+                        "cold": False,
+                        "snippet": "PRIVATE_TERMINAL_PROMPT_LEAK",
+                    }],
+                    "automations": [{
+                        "name": "Mac hourly tick",
+                        "enabled": True,
+                        "reuse": True,
+                        "precheck": "/secret/path/cmd --arg",
+                    }],
+                },
+                "desktop": {
+                    "reachable": True,
+                    "working_count": 0,
+                    "panes": [{"title": "Desk", "state": "IDLE", "snippet": "DESKTOP_SNIPPET_LEAK"}],
+                    "automations": [],
+                },
+                "prs": {
+                    "total_open": 1,
+                    "inspected": 1,
+                    "ready": [{"repo": "bettercallzaal/zorca", "number": 33, "title": "test", "url": "https://x", "head": "a"*40, "mergeable": "MERGEABLE", "draft": False, "ci": "GREEN", "verdict": "CLEAN", "verdict_pinned": True, "merge_cmd": "zao-merge ...", "raw_body": "RAW_BODY_LEAK"}],
+                    "attention": [],
+                },
+            }
+
+            zb.sync_once(
+                home=home,
+                ssh_fn=fake_ssh,
+                fetch_fn=lambda url: raw_snapshot,
+                now=NOW,
+            )
+            self.assertIn("fleet", pushed)
+            raw_text = pushed["fleet"]
+            for forbidden in (
+                "PRIVATE_TERMINAL_PROMPT_LEAK",
+                "DESKTOP_SNIPPET_LEAK",
+                "PRIVATE_ORDER_BODY_LEAK",
+                "OLD_BODY_LEAK",
+                "SECRET_EXTRA_LEAK",
+                "RAW_BODY_LEAK",
+                "term_secret123",
+                "/secret/path/cmd",
+            ):
+                self.assertNotIn(forbidden, raw_text)
+            parsed = json.loads(raw_text)
+            self.assertEqual(parsed["week_pct"], 4)
+            self.assertEqual(parsed["system"]["auto_orders_counts"], {"inbox": 1, "done": 1})
+            self.assertEqual(parsed["mac"]["panes"][0]["title"], "Mac tick")
+            self.assertTrue(parsed["mac"]["automations"][0]["has_precheck"])
+            self.assertEqual(parsed["prs"]["ready"][0]["number"], 33)
+
+    def test_same_title_tasks_in_same_minute_do_not_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cursor_file = home / ".zao" / "zoe-bridge-cursor.json"
+            cursor_file.parent.mkdir(parents=True)
+            cursor_file.write_text(json.dumps({"seen_task_ids": [], "seen_decision_ids": []}))
+
+            def fake_ssh(host, cmd, stdin_data=None, timeout=15):
+                if stdin_data is not None:
+                    return 0, "", ""
+                return 0, json.dumps({
+                    "tasks": [
+                        {"id": "t-101", "title": "Fix WaveWarZ", "description": "FIRST_TASK_BODY"},
+                        {"id": "t-102", "title": "Fix WaveWarZ", "description": "SECOND_TASK_BODY"},
+                    ],
+                    "decisions": [
+                        {"id": "d-201", "decision": "Approve launch", "rationale": "FIRST_DEC_BODY"},
+                        {"id": "d-202", "decision": "Approve launch", "rationale": "SECOND_DEC_BODY"},
+                    ],
+                }), ""
+
+            res = zb.sync_once(
+                home=home,
+                ssh_fn=fake_ssh,
+                fetch_fn=lambda url: {"week_pct": 4},
+                now=NOW,
+            )
+            self.assertEqual(res["pulled_tasks"], 2)
+            self.assertEqual(res["pulled_decisions"], 2)
+            files = sorted((home / ".zao" / "auto-orders" / "inbox").glob("*.md"))
+            self.assertEqual(len(files), 4)
+            combined = "\n".join(p.read_text(encoding="utf-8") for p in files)
+            for marker in ("FIRST_TASK_BODY", "SECOND_TASK_BODY", "FIRST_DEC_BODY", "SECOND_DEC_BODY"):
+                self.assertIn(marker, combined)
 
 
 if __name__ == "__main__":
