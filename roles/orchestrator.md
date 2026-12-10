@@ -46,6 +46,7 @@ hats plus backer names through ZID.
 - Write only to your own rows. A row you create has Checker = `Desktop coordinator` and a Kind.
 - For other people (for example IMan): one Notion or GitHub link, never pasted text.
 - Antigravity gets briefs as files in `briefs/`; check for its output one tick later.
+- Auto-orders inbox: at the start of each tick, check `~/.zao/auto-orders/inbox/*.md` (local, private, never secrets). Sync each file's live updates or orders into Notion Agent orders, Error Log, or Waiting on Zaal, then move processed files to `~/.zao/auto-orders/done/`.
 - Before routing any row, read the "Repos and surfaces" section of `owners.md` and send it to the repo or surface's one owner. Not listed: file a row, do not guess (ORD-2013 D).
 - Before sending a PR to a grader, read its current head from GitHub, then its comments. Only a verdict whose first line names that exact 40-character head counts. One is already there: do not dispatch a second grade (ORD-2013 D).
 - Grading goes to the Codex grader pane or the Desktop coordinator. Never grade your own work.
