@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""zoe-bridge-sync: bidirectional zero-LLM bridge between Mac and VPS ZOE.
+
+Works over Mac -> VPS SSH (works reliably even behind Mac firewall and buffers
+safely on VPS whenever the MacBook lid is closed on flights):
+
+  1. Mac -> VPS: pushes live fleet snapshot (`fleet-state.json` from the local
+     Tailscale Command Dashboard API) and fresh ranked grill (`current-grill.md`
+     from `~/.zao/auto-orders/grill-for-zoe.md`) so ZOE can answer "status" and
+     "grill me" on Telegram with live truth (no Notion token needed on VPS).
+  2. VPS -> Mac: tails new entries in VPS `~/.zao/zoe/tasks.json` and
+     `~/.zao/zoe/decisions.jsonl` strictly after a persisted cursor (on first
+     run, seeds the cursor to existing IDs so historical items are never
+     re-imported) and writes each new Telegram decision/order into Mac's
+     `~/.zao/auto-orders/inbox/` for the Mac orchestrator to sync into Notion.
+
+Strictly zero secrets printed or synced. Safe to run every 2 minutes via launchd.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+DEFAULT_DASHBOARD_URL = "http://100.81.77.87:8787/api/state"
+DEFAULT_VPS_HOST = "vps"
+
+
+def slugify(text, limit=36):
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", (text or "").lower()).strip("-")
+    return (s[:limit] or "item").strip("-")
+
+
+def fetch_fleet_state(url=DEFAULT_DASHBOARD_URL, timeout=10):
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def diff_new_zoe_items(tasks, decisions, seen_task_ids, seen_decision_ids):
+    """Return (new_tasks, new_decisions) whose IDs are not yet in seen sets."""
+    new_tasks = []
+    for t in tasks or []:
+        tid = str(t.get("id") or "")
+        if not tid or tid in seen_task_ids:
+            continue
+        new_tasks.append(t)
+    new_decisions = []
+    for d in decisions or []:
+        did = str(d.get("id") or "")
+        if not did or did in seen_decision_ids:
+            continue
+        new_decisions.append(d)
+    return new_tasks, new_decisions
+
+
+def format_auto_order_md(kind, item, now=None):
+    now = now or datetime.datetime.now()
+    stamp = now.strftime("%Y-%m-%d %H:%M EST")
+    if kind == "decision":
+        title = (item.get("decision") or "ZOE decision")[:90]
+        rationale = item.get("rationale") or ""
+        return (
+            f"# Auto-Order from ZOE Telegram Decision ({stamp})\n"
+            f"- **Source:** ZOE (Telegram VPS, id `{item.get('id', '')}`)\n"
+            f"- **Owner:** Orca orchestrator (Mac) — apply decision in Notion & route to owning lane, then move to `done/`\n\n"
+            f"## Decision\n{item.get('decision') or ''}\n\n"
+            f"## Rationale / Context\n{rationale}\n"
+        ), f"{now.strftime('%Y-%m-%d-%H%M')}-zoe-dec-{slugify(title)}.md"
+
+    title = (item.get("title") or "ZOE task")[:90]
+    desc = item.get("description") or ""
+    prio = item.get("priority") or "normal"
+    return (
+        f"# Auto-Order from ZOE Telegram Task ({stamp})\n"
+        f"- **Source:** ZOE (Telegram VPS, id `{item.get('id', '')}`, priority `{prio}`)\n"
+        f"- **Owner:** Orca orchestrator (Mac) — create/update Notion Agent orders row, then move to `done/`\n\n"
+        f"## Title\n{title}\n\n"
+        f"## Details\n{desc}\n"
+    ), f"{now.strftime('%Y-%m-%d-%H%M')}-zoe-task-{slugify(title)}.md"
+
+
+def run_ssh(host, remote_cmd, stdin_data=None, timeout=15):
+    proc = subprocess.run(
+        ["ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes", host, remote_cmd],
+        input=stdin_data,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def sync_once(
+    home=None,
+    dashboard_url=DEFAULT_DASHBOARD_URL,
+    vps_host=DEFAULT_VPS_HOST,
+    dry_run=False,
+    ssh_fn=run_ssh,
+    fetch_fn=fetch_fleet_state,
+    now=None,
+):
+    now = now or datetime.datetime.now()
+    home_path = Path(home) if home else Path.home()
+    auto_dir = home_path / ".zao" / "auto-orders"
+    inbox_dir = auto_dir / "inbox"
+    grill_file = auto_dir / "grill-for-zoe.md"
+    cursor_file = home_path / ".zao" / "zoe-bridge-cursor.json"
+
+    summary = {"pushed_fleet": False, "pushed_grill": False, "pulled_tasks": 0, "pulled_decisions": 0, "seeded_cursor": False}
+
+    # 1. Push live fleet-state.json to VPS
+    try:
+        state = fetch_fn(dashboard_url)
+        payload = json.dumps(state, indent=2)
+        if not dry_run:
+            code, _, err = ssh_fn(
+                vps_host,
+                "mkdir -p ~/.zao/zoe && cat > ~/.zao/zoe/fleet-state.json.tmp && mv ~/.zao/zoe/fleet-state.json.tmp ~/.zao/zoe/fleet-state.json",
+                stdin_data=payload,
+            )
+            if code != 0:
+                raise RuntimeError(err.strip() or f"ssh exit {code}")
+        summary["pushed_fleet"] = True
+    except Exception as err:
+        summary["fleet_error"] = str(err)[:120]
+
+    # 2. Push current-grill.md to VPS if present
+    if grill_file.exists():
+        grill_text = grill_file.read_text(encoding="utf-8", errors="replace")
+        if not dry_run:
+            code, _, err = ssh_fn(
+                vps_host,
+                "mkdir -p ~/.zao/zoe && cat > ~/.zao/zoe/current-grill.md.tmp && mv ~/.zao/zoe/current-grill.md.tmp ~/.zao/zoe/current-grill.md",
+                stdin_data=grill_text,
+            )
+            if code != 0:
+                summary["grill_error"] = (err or f"ssh exit {code}").strip()[:120]
+            else:
+                summary["pushed_grill"] = True
+        else:
+            summary["pushed_grill"] = True
+
+    # 3. Pull new ZOE tasks & decisions from VPS -> Mac ~/.zao/auto-orders/inbox/
+    pull_py = (
+        "python3 -c 'import json,os; "
+        "p1=os.path.expanduser(\"~/.zao/zoe/tasks.json\"); "
+        "p2=os.path.expanduser(\"~/.zao/zoe/decisions.jsonl\"); "
+        "t=json.load(open(p1)) if os.path.exists(p1) else []; "
+        "d=[json.loads(l) for l in open(p2) if l.strip()] if os.path.exists(p2) else []; "
+        "print(json.dumps({\"tasks\":t,\"decisions\":d}))'"
+    )
+    code, out, err = ssh_fn(vps_host, pull_py)
+    if code != 0:
+        summary["pull_error"] = (err or f"ssh exit {code}").strip()[:120]
+        return summary
+
+    remote = json.loads(out)
+    tasks = remote.get("tasks") or []
+    decisions = remote.get("decisions") or []
+
+    # First run: seed cursor with existing IDs so historical backlog is NEVER re-imported
+    if not cursor_file.exists():
+        cursor = {
+            "seeded_at": now.isoformat(),
+            "seen_task_ids": [str(t.get("id")) for t in tasks if t.get("id")],
+            "seen_decision_ids": [str(d.get("id")) for d in decisions if d.get("id")],
+        }
+        if not dry_run:
+            cursor_file.parent.mkdir(parents=True, exist_ok=True)
+            cursor_file.write_text(json.dumps(cursor, indent=2), encoding="utf-8")
+        summary["seeded_cursor"] = True
+        return summary
+
+    cursor = json.loads(cursor_file.read_text(encoding="utf-8"))
+    seen_t = set(cursor.get("seen_task_ids") or [])
+    seen_d = set(cursor.get("seen_decision_ids") or [])
+    new_t, new_d = diff_new_zoe_items(tasks, decisions, seen_t, seen_d)
+
+    if not dry_run:
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+
+    for t in new_t:
+        md, fname = format_auto_order_md("task", t, now=now)
+        if not dry_run:
+            (inbox_dir / fname).write_text(md, encoding="utf-8")
+        seen_t.add(str(t["id"]))
+        summary["pulled_tasks"] += 1
+
+    for d in new_d:
+        md, fname = format_auto_order_md("decision", d, now=now)
+        if not dry_run:
+            (inbox_dir / fname).write_text(md, encoding="utf-8")
+        seen_d.add(str(d["id"]))
+        summary["pulled_decisions"] += 1
+
+    if (new_t or new_d) and not dry_run:
+        cursor["seen_task_ids"] = sorted(seen_t)
+        cursor["seen_decision_ids"] = sorted(seen_d)
+        cursor["updated_at"] = now.isoformat()
+        cursor_file.write_text(json.dumps(cursor, indent=2), encoding="utf-8")
+
+    return summary
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Bidirectional Mac <-> VPS ZOE bridge")
+    parser.add_argument("--url", default=DEFAULT_DASHBOARD_URL)
+    parser.add_argument("--vps", default=DEFAULT_VPS_HOST)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    res = sync_once(dashboard_url=args.url, vps_host=args.vps, dry_run=args.dry_run)
+    print(f"ZOE BRIDGE SYNC: {json.dumps(res)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
