@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""No-LLM reaper for finished stale Orca automation terminals.
+
+Fresh-session automations (reuseSession=false, such as Desktop hourly tick,
+Cleanup bot hourly, or Nightly day prep) open a new Orca tab on every run and
+leave the finished tab behind. Running this script as a precheck or scheduled
+sweep closes only matching finished automation panes with `orca terminal close`
+so stale tabs never pile up.
+
+Strict allow-list safety model:
+  - Requires at least one explicit --title (exact) or --title-prefix (prefix),
+    case-sensitive. Refuses to run with no title filter (exit 2).
+  - Never closes a pane in WORKING or any state other than WAITING FOR YOU.
+  - Never closes a pane showing an interactive prompt or picker.
+  - Requires a completed-turn marker (Claude's `· done <time>` footer or
+    `cache COLD:`) so a freshly opened pane or unanswered question stays open.
+  - Optionally closes matching exited Claude shells only with
+    --include-exited-shell.
+  - Always closes one pane handle at a time (`orca terminal close --terminal`),
+    never --tab and never --all.
+  - Always exits 0 (except 2 for bad arguments) so a reaper error never blocks
+    an automation heartbeat.
+
+Usage:
+  reap-stale-tabs (--title TITLE | --title-prefix PREFIX)...
+                  [--path DIR] [--keep-newest N]
+                  [--include-exited-shell] [--dry-run]
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+ORCA_FALLBACK = "/Applications/Orca.app/Contents/Resources/bin/orca"
+STATE_RE = re.compile(r"\[([A-Z][A-Z ]+)\][^\n]*?ctx (\d+)%")
+FINISHED_RE = re.compile(r"(?:\u00b7\s*done\s+\S|cache COLD:)")
+EXITED_SHELL_RE = re.compile(r"Resume this session with:")
+PROMPT_BLOCK_RE = re.compile(
+    r"(?:Allow once|Allow always|Do you want to proceed|Enter to select|Esc to cancel)"
+)
+IDLE_STATES = ("WAITING FOR YOU",)
+BUSY_STATES = ("WORKING",)
+USAGE = (
+    "usage: reap-stale-tabs (--title TITLE | --title-prefix PREFIX)... "
+    "[--path DIR] [--keep-newest N] [--include-exited-shell] [--dry-run]"
+)
+
+
+def orca_bin():
+    found = shutil.which("orca")
+    if found:
+        return found
+    if os.path.exists(ORCA_FALLBACK):
+        return ORCA_FALLBACK
+    return "orca"
+
+
+def run_orca(args):
+    """Run orca with args. Returns (exit_code, stdout)."""
+    proc = subprocess.run([orca_bin()] + list(args), capture_output=True, text=True, timeout=30)
+    return proc.returncode, proc.stdout
+
+
+def list_terminals(run=run_orca):
+    code, out = run(["terminal", "list", "--json"])
+    if code != 0:
+        raise RuntimeError("orca terminal list exited %s" % code)
+    data = json.loads(out)
+    terminals = (data.get("result") or {}).get("terminals")
+    if not isinstance(terminals, list):
+        raise RuntimeError("orca terminal list returned no terminals list")
+    return terminals
+
+
+def norm_path(value):
+    if not value:
+        return ""
+    return os.path.normpath(value.replace("\\", "/"))
+
+
+def read_state(preview):
+    """(state, ctx_percent) from the last Claude status line in preview, or None."""
+    found = STATE_RE.findall(preview or "")
+    if not found:
+        return None
+    state, pct = found[-1]
+    return state.strip(), int(pct)
+
+
+def title_matches(title, titles, prefixes):
+    if not title:
+        return False
+    if title in titles:
+        return True
+    return any(title.startswith(p) for p in prefixes)
+
+
+def classify_pane(term, include_exited_shell=False):
+    """Return ('close', reason) or ('skip', reason) for a title-matched pane."""
+    preview = term.get("preview") or ""
+    if PROMPT_BLOCK_RE.search(preview):
+        return "skip", "interactive prompt visible"
+
+    state = read_state(preview)
+    if state is not None:
+        name, pct = state
+        if name in BUSY_STATES:
+            return "skip", "pane is working (ctx %d%%)" % pct
+        if name not in IDLE_STATES:
+            return "skip", "state %r is not idle" % name
+        if not FINISHED_RE.search(preview):
+            return "skip", "idle without finished marker (ctx %d%%)" % pct
+        return "close", "finished idle pane (ctx %d%%)" % pct
+
+    if include_exited_shell and EXITED_SHELL_RE.search(preview):
+        if "[WORKING]" in preview:
+            return "skip", "working marker present"
+        return "close", "exited session shell"
+
+    return "skip", "no readable finished status line"
+
+
+def find_candidates(terminals, titles, prefixes, path=None):
+    want_path = norm_path(path) if path else None
+    out = []
+    for term in terminals:
+        if not title_matches(term.get("title") or "", titles, prefixes):
+            continue
+        if want_path and norm_path(term.get("worktreePath") or "") != want_path:
+            continue
+        out.append(term)
+    return out
+
+
+def parse_args(args):
+    opts = {
+        "titles": [],
+        "prefixes": [],
+        "path": None,
+        "keep_newest": 0,
+        "include_exited_shell": False,
+        "dry_run": False,
+    }
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--title":
+            if i + 1 >= len(args) or not args[i + 1]:
+                return None
+            opts["titles"].append(args[i + 1])
+            i += 2
+        elif arg == "--title-prefix":
+            if i + 1 >= len(args) or not args[i + 1]:
+                return None
+            opts["prefixes"].append(args[i + 1])
+            i += 2
+        elif arg == "--path":
+            if i + 1 >= len(args) or not args[i + 1]:
+                return None
+            opts["path"] = args[i + 1]
+            i += 2
+        elif arg == "--keep-newest":
+            if i + 1 >= len(args):
+                return None
+            try:
+                opts["keep_newest"] = int(args[i + 1])
+            except ValueError:
+                return None
+            if opts["keep_newest"] < 0:
+                return None
+            i += 2
+        elif arg == "--include-exited-shell":
+            opts["include_exited_shell"] = True
+            i += 1
+        elif arg == "--dry-run":
+            opts["dry_run"] = True
+            i += 1
+        else:
+            return None
+    if not opts["titles"] and not opts["prefixes"]:
+        return None
+    return opts
+
+
+def main(argv, run=run_orca):
+    opts = parse_args(argv[1:])
+    if opts is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        terminals = list_terminals(run)
+        matched = find_candidates(terminals, opts["titles"], opts["prefixes"], opts["path"])
+        if not matched:
+            print("REAP STALE TABS: 0 matching panes, did nothing")
+            return 0
+
+        closeable = []
+        skipped = 0
+        for term in matched:
+            action, reason = classify_pane(term, include_exited_shell=opts["include_exited_shell"])
+            if action == "close":
+                closeable.append((term, reason))
+            else:
+                skipped += 1
+
+        if closeable and all("createdAt" in t for t, _ in closeable):
+            closeable.sort(key=lambda item: item[0]["createdAt"])
+
+        keep = opts["keep_newest"]
+        to_close = closeable[:-keep] if keep > 0 else closeable
+        kept = len(closeable) - len(to_close)
+
+        if not to_close:
+            print(
+                "REAP STALE TABS: matched %d, closed 0, kept %d, skipped %d"
+                % (len(matched), kept, skipped)
+            )
+            return 0
+
+        closed = 0
+        failed = 0
+        for term, reason in to_close:
+            handle = term.get("handle") or ""
+            title = term.get("title") or ""
+            if not handle:
+                failed += 1
+                continue
+            if opts["dry_run"]:
+                print("REAP STALE TABS [dry-run]: would close %s (%s) -- %s" % (handle, title, reason))
+                closed += 1
+                continue
+            code, _ = run(["terminal", "close", "--terminal", handle, "--json"])
+            if code == 0:
+                closed += 1
+                print("REAP STALE TABS: closed %s (%s) -- %s" % (handle, title, reason))
+            else:
+                failed += 1
+                print("REAP STALE TABS: failed closing %s (%s), exit %s" % (handle, title, code))
+
+        print(
+            "REAP STALE TABS: matched %d, %s %d, kept %d, skipped %d, failed %d"
+            % (
+                len(matched),
+                "would close" if opts["dry_run"] else "closed",
+                closed,
+                kept,
+                skipped,
+                failed,
+            )
+        )
+        return 0
+    except Exception as err:  # never stop a heartbeat
+        print("REAP STALE TABS: could not run: %s" % err)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
