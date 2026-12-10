@@ -245,6 +245,39 @@ class ZoeBridgeSyncTests(unittest.TestCase):
             self.assertIn("t-501", saved["seen_task_ids"])
             self.assertIn("d-601", saved["seen_decision_ids"])
 
+    def test_failed_write_never_exposes_partial_md_and_retries_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            inbox = home / ".zao" / "auto-orders" / "inbox"
+            inbox.mkdir(parents=True)
+            t_item = {"id": "t-777", "title": "Interrupted write", "description": "FULL_CONTENT"}
+            md_t, fn_t = zb.format_auto_order_md("task", t_item, now=NOW)
+
+            # Simulate an interrupted write (error mid-write) by mocking os.fdopen to raise
+            # after opening the file, which fails on the old O_EXCL direct-to-final implementation
+            # because the truncated final .md file stays behind in inbox/.
+            orig_fdopen = os.fdopen
+
+            def boom_fdopen(fd, *args, **kwargs):
+                os.write(fd, b"# partial")
+                os.close(fd)
+                raise OSError("simulated crash mid-write")
+
+            os.fdopen = boom_fdopen
+            try:
+                with self.assertRaises(OSError):
+                    zb.write_unique_file(inbox, fn_t, md_t)
+            finally:
+                os.fdopen = orig_fdopen
+
+            # After crash: NO .md file exists in inbox/, and item_already_imported is False
+            self.assertEqual(list(inbox.glob("*.md")), [])
+            self.assertFalse(zb.item_already_imported(home / ".zao" / "auto-orders", "task", "t-777"))
+
+            # Subsequent clean write publishes the complete file
+            dest = zb.write_unique_file(inbox, fn_t, md_t)
+            self.assertEqual(dest.read_text(encoding="utf-8"), md_t)
+
 
 if __name__ == "__main__":
     argv = list(sys.argv[1:])
