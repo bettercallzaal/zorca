@@ -50,7 +50,8 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 
 One block at the top of Waiting on Zaal holds every PR that can be merged now. Max chat reads only this block for merge lists.
 
-- A grader that posts CLEAN on a green, non-draft PR adds one line in the same turn: `READY | owner/repo | PR link | full 40-char head | zao-merge owner/repo N --head <head>`.
+- Every grader (including standing Codex `ORD-1135`) must put the **full 40-character head SHA** on line 1 (`Seat evaluator verdict (...), head <40-hex>: **CLEAN|NEEDS_WORK**` or `VERDICT: CLEAN|NEEDS_WORK at <40-hex> (...)`). A short 8-char prefix never counts as Ready.
+- Before adding a line to Ready, run `zao-merge owner/repo N --head <40-hex> --dry-run`. Only a passing dry-run goes into Ready (`READY | owner/repo | PR link | full 40-char head | zao-merge owner/repo N --head <head>`). If dry-run asks for a human flag (`--allow-shrink`, `--known-red-ok`), surface that flag explicitly.
 - A line whose head no longer matches the PR is not run; regrade and replace it.
 - Removal is a zero-token check, not a model task: `scripts/ready-merge/prune` reads the block's lines and prints the ones gh shows as merged. Delete exactly those lines. It never removes a closed PR or a moved head; those it reports as `stale`.
 
