@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""office-view: a read-only HTML "office" of the agent lanes. Standard library only.
+
+One desk per lane. Pane data comes from `orca terminal list --json` (or a
+fixture via --terminals). Optional --orders and --needs-you JSON files carry
+Notion data that this script never fetches itself. No network, no writes
+except the --out file.
+
+Layout idea only (read-only reference, MIT): a desk per agent plus a
+"Needs you" board on the side, as in the Don't Be Michael README.
+
+  scripts/office-view [--terminals f.json] [--orders f.json]
+                      [--needs-you f.json] [--out page.html]
+"""
+import argparse
+import datetime
+import html
+import json
+import re
+import subprocess
+import sys
+
+# lane name -> regex matched (case-insensitive) against the pane title
+LANES = [
+    ("Mac orchestrator", r"mac orchestrator|mac hourly tick"),
+    ("Desktop coordinator", r"desktop coordinator|coordinator"),
+    ("Fractal lane", r"fractal lane"),
+    ("Paragraph", r"paragraph"),
+    ("Graders", r"grader|grade"),
+    ("Watchers", r"watcher"),
+    ("Antigravity", r"antigravity"),
+    ("Notion AI", r"notion ai"),
+    ("ZOE", r"\bzoe\b"),
+    ("Muse ZAO", r"\bmuse\b"),
+]
+
+WORKING_WINDOW_MS = 120_000  # output within this window counts as working
+
+CTX_RE = re.compile(r"ctx\s*[:=]?\s*(\d{1,3})\s*%", re.I)
+WEEK_RE = re.compile(r"week\s*[:=]?\s*(\d{1,3})\s*%", re.I)
+STATUSES = ("working", "idle", "waiting on Zaal", "stuck", "unknown")
+
+
+def parse_pct(pattern, text):
+    m = pattern.search(text or "")
+    return int(m.group(1)) if m else None
+
+
+def pct_text(v):
+    return "unknown" if v is None else "%d%%" % v
+
+
+def load_terminals(path):
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            raise SystemExit("office-view: cannot read terminals file: %s" % e)
+    else:
+        try:
+            p =subprocess.run(["orca", "terminal", "list", "--json"],
+                               capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise SystemExit("office-view: cannot run orca: %s" % e)
+        if p.returncode != 0:
+            raise SystemExit("office-view: orca terminal list failed (exit %d): %s"
+                             % (p.returncode, p.stderr.strip()[:200]))
+        try:
+            data = json.loads(p.stdout)
+        except ValueError as e:
+            raise SystemExit("office-view: orca output is not JSON: %s" % e)
+    if isinstance(data, dict):
+        data = data.get("result", data)
+        if isinstance(data, dict):
+            data = data.get("terminals")
+    if not isinstance(data, list):
+        raise SystemExit("office-view: no terminal list found in input")
+    return [t for t in data if isinstance(t, dict)]
+
+
+def load_list(path, what):
+    if not path:
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit("office-view: cannot read %s file: %s" % (what, e))
+    if not isinstance(data, list):
+        raise SystemExit("office-view: %s file must be a JSON list" % what)
+    return [x for x in data if isinstance(x, dict)]
+
+
+def pane_status(pane, now_ms):
+    last = pane.get("lastOutputAt")
+    if not isinstance(last, (int, float)) or pane.get("connected") is False:
+        return "unknown"
+    return "working" if now_ms - last <= WORKING_WINDOW_MS else "idle"
+
+
+def build_desks(terminals, orders, now_ms):
+    desks = []
+    for lane, pat in LANES:
+        rx = re.compile(pat, re.I)
+        panes = [t for t in terminals if rx.search(str(t.get("title", "")))]
+        panes.sort(key=lambda t: t.get("lastOutputAt") or 0, reverse=True)
+        desk = {"lane": lane, "panes": len(panes), "status": "no pane seen",
+                "ctx": None, "week": None, "pane_title": None,
+                "order": None}
+        if panes:
+            p = panes[0]
+            desk["status"] = pane_status(p, now_ms)
+            desk["pane_title"] = str(p.get("title", ""))
+            desk["ctx"] = parse_pct(CTX_RE, p.get("preview"))
+            desk["week"] = parse_pct(WEEK_RE, p.get("preview"))
+        for o in orders:
+            if str(o.get("agent", "")).strip().lower() == lane.lower():
+                desk["order"] = o
+                st = o.get("status")
+                if st in ("waiting on Zaal", "stuck"):
+                    desk["status"] = st
+                break
+        desks.append(desk)
+    return desks
+
+
+def e(v):
+    return html.escape("" if v is None else str(v), quote=True)
+
+
+def link(url, label):
+    u = str(url or "")
+    if u.startswith(("http://", "https://")):
+        return '<a href="%s" rel="noopener noreferrer">%s</a>' % (e(u), e(label))
+    return e(label)
+
+
+def desk_html(d):
+    st = d["status"]
+    cls = re.sub(r"[^a-z]+", "-", st.lower()).strip("-")
+    o = d["order"]
+    if o:
+        order = "%s %s" % (e(o.get("order_id", "")),
+                           link(o.get("url"), o.get("title") or "(no title)"))
+        hb = e(o.get("last_heartbeat") or "unknown")
+    else:
+        order = "unknown"
+        hb = "unknown"
+    pane = ("pane: %s (%d seen)" % (e(d["pane_title"]), d["panes"])
+            if d["pane_title"] is not None else "pane: none")
+    return (
+        '<article class="desk s-%s"><h3>%s</h3>'
+        '<p class="st">%s</p>'
+        '<dl><dt>Current order</dt><dd>%s</dd>'
+        '<dt>Last heartbeat</dt><dd>%s</dd>'
+        '<dt>Context</dt><dd>%s</dd>'
+        '<dt>Week usage</dt><dd>%s</dd></dl>'
+        '<p class="meta">%s</p></article>'
+    ) % (cls, e(d["lane"]), e(st), order, hb, pct_text(d["ctx"]),
+         pct_text(d["week"]), pane)
+
+
+def needs_html(needs):
+    if not needs:
+        return "<p>Nothing waiting (or no needs-you file given).</p>"
+    items = "".join("<li>%s</li>" % link(n.get("url"), n.get("text") or "(no text)")
+                    for n in needs)
+    return "<ul>%s</ul>" % items
+
+
+CSS = """
+:root{--bg:#f6f5f2;--fg:#1c1c1e;--card:#fff;--line:#d9d6cf;--mut:#6a6a6a;--acc:#1a5fb4;
+--working:#2e7d32;--idle:#6a6a6a;--waiting:#b26a00;--stuck:#c62828;--unknown:#6a6a6a}
+@media (prefers-color-scheme:dark){:root{--bg:#141416;--fg:#ececec;--card:#1e1e22;
+--line:#34343a;--mut:#9a9aa2;--acc:#7ab0ff;--working:#66bb6a;--idle:#9a9aa2;
+--waiting:#ffb74d;--stuck:#ef5350;--unknown:#9a9aa2}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);
+font:15px/1.4 system-ui,sans-serif}
+h1{font-size:20px;margin:0 0 4px}.read{color:var(--mut);margin:0 0 16px;font-size:13px}
+.wrap{display:grid;grid-template-columns:1fr;gap:16px}
+@media (min-width:900px){.wrap{grid-template-columns:3fr 1fr}}
+.desks{display:grid;grid-template-columns:1fr;gap:12px}
+@media (min-width:640px){.desks{grid-template-columns:1fr 1fr}}
+.desk,.board{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px}
+.desk h3{margin:0 0 4px;font-size:16px}.board h2{margin:0 0 8px;font-size:17px}
+.st{margin:0 0 8px;font-weight:600;text-transform:uppercase;font-size:12px;letter-spacing:.04em}
+.s-working .st{color:var(--working)}.s-idle .st{color:var(--idle)}
+.s-waiting-on-zaal .st{color:var(--waiting)}.s-stuck .st{color:var(--stuck)}
+.s-unknown .st,.s-no-pane-seen .st{color:var(--unknown)}
+dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:2px 10px}
+dt{color:var(--mut)}dd{margin:0;overflow-wrap:anywhere}
+.meta{color:var(--mut);font-size:12px;margin:8px 0 0;overflow-wrap:anywhere}
+a{color:var(--acc)}ul{padding-left:18px;margin:0}li{margin:0 0 6px;overflow-wrap:anywhere}
+"""
+
+
+def render(desks, needs, read_at):
+    stamp = e(read_at)
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<title>Agent office</title><style>%s</style></head><body>"
+        "<h1>Agent office</h1>"
+        '<p class="read">Data read at %s (system clock at run time). Read-only view.</p>'
+        '<div class="wrap"><section class="desks">%s</section>'
+        '<aside class="board"><h2>Needs you</h2>%s</aside></div></body></html>'
+    ) % (CSS, stamp, "".join(desk_html(d) for d in desks), needs_html(needs))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--terminals", help="fixture JSON instead of calling orca")
+    ap.add_argument("--orders", help="JSON list of {agent, order_id, title, url, status, last_heartbeat}")
+    ap.add_argument("--needs-you", dest="needs", help="JSON list of {text, url}")
+    ap.add_argument("--out", help="output HTML path (default stdout)")
+    a = ap.parse_args(argv)
+    now = datetime.datetime.now().astimezone()
+    terminals = load_terminals(a.terminals)
+    desks = build_desks(terminals, load_list(a.orders, "orders"),
+                        now.timestamp() * 1000)
+    page = render(desks, load_list(a.needs, "needs-you"),
+                  now.strftime("%Y-%m-%d %H:%M:%S %Z"))
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as f:
+            f.write(page)
+    else:
+        sys.stdout.write(page)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
