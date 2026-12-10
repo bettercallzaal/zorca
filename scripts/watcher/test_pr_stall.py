@@ -20,8 +20,9 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def _load():
-    loader = importlib.machinery.SourceFileLoader("pr_stall", os.path.join(HERE, "pr-stall"))
+def _load(path=None):
+    target = path or os.environ.get("PR_STALL_TARGET") or os.path.join(HERE, "pr-stall")
+    loader = importlib.machinery.SourceFileLoader("pr_stall", target)
     spec = importlib.util.spec_from_loader("pr_stall", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
@@ -277,6 +278,32 @@ class Exits(unittest.TestCase):
         secret = "SECRET-BODY-TEXT"
         code, res, err = run_main([pr(comments=[cm("VERDICT: NEEDS_WORK at %s\n%s" % (HEAD[:8], secret), age=300)])])
         self.assertNotIn(secret, json.dumps(res) + err)
+
+    def test_parses_seat_evaluator_re_verdict(self):
+        line = "Seat evaluator re-verdict (fresh-context, read-only), head %s: **CLEAN**" % HEAD
+        self.assertEqual(P.parse_verdict(line), ("CLEAN", HEAD))
+
+    def test_real_run_forces_utf8_encoding_for_windows(self):
+        captured = {}
+
+        class FakeProc:
+            returncode = 0
+            stdout = "ok"
+
+        orig_run = P.subprocess.run
+
+        def fake_subproc(cmd, **kwargs):
+            captured.update(kwargs)
+            return FakeProc()
+
+        P.subprocess.run = fake_subproc
+        try:
+            rc, out = P.real_run(["gh", "--version"], 5)
+        finally:
+            P.subprocess.run = orig_run
+        self.assertEqual((rc, out), (0, "ok"))
+        self.assertEqual(captured.get("encoding"), "utf-8")
+        self.assertEqual(captured.get("errors"), "replace")
 
 
 class FakeGh(unittest.TestCase):
