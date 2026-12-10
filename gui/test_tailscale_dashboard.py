@@ -96,6 +96,47 @@ class TailscaleDashboardTests(unittest.TestCase):
         self.assertNotIn("<script>alert(1)</script>", page)
         self.assertIn("Offline / unreachable", page)
 
+    def test_strict_ready_gate_rejects_stale_sha_noci_and_unknown_mergeable(self):
+        head = "4c05a37e4d638b334e0e6598a0e9968019141620"
+        old_head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        # Stale CLEAN on old head must NOT be ready
+        v_stale, pin_stale = td.parse_pinned_verdict(
+            [{"body": f"Seat evaluator verdict, head {old_head}: **CLEAN**\n"}], head
+        )
+        self.assertEqual(v_stale, "STALE_GRADE")
+        self.assertFalse(pin_stale)
+
+        # Unrelated comment mentioning CLEAN without head SHA must NOT be ready
+        v_unp, pin_unp = td.parse_pinned_verdict(
+            [{"body": "Looks CLEAN to me!\n"}], head
+        )
+        self.assertEqual(v_unp, "STALE_GRADE")
+        self.assertFalse(pin_unp)
+
+        # Pinned CLEAN on current head succeeds
+        v_ok, pin_ok = td.parse_pinned_verdict(
+            [{"body": f"Seat evaluator verdict, head {head}: **CLEAN**\n"}], head
+        )
+        self.assertEqual(v_ok, "CLEAN")
+        self.assertTrue(pin_ok)
+
+        base_row = {
+            "repo": "bettercallzaal/zao-fractal-bot",
+            "number": 42,
+            "title": "feat: timer",
+            "head": head,
+            "verdict": "CLEAN",
+            "verdict_pinned": True,
+            "mergeable": "MERGEABLE",
+            "ci": "GREEN",
+            "draft": False,
+        }
+        self.assertTrue(td.is_pr_strictly_ready(base_row))
+        self.assertFalse(td.is_pr_strictly_ready({**base_row, "ci": "NO-CI"}))
+        self.assertFalse(td.is_pr_strictly_ready({**base_row, "mergeable": "UNKNOWN"}))
+        self.assertFalse(td.is_pr_strictly_ready({**base_row, "verdict_pinned": False}))
+        self.assertFalse(td.is_pr_strictly_ready({**base_row, "title": "HOLD: wait"}))
+
 
 if __name__ == "__main__":
     argv = list(sys.argv[1:])

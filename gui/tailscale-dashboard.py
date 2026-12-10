@@ -39,6 +39,51 @@ WEEK_RE = re.compile(r"week (\d+)%")
 VERDICT_RE = re.compile(r"\b(CLEAN|NEEDS_WORK|BLOCKED|SUPERSEDED)\b")
 
 
+def parse_pinned_verdict(comments, head):
+    """Return (verdict, pinned) from comments.
+
+    Only a verdict whose comment pins the current PR head SHA (full 40-char or
+    exact 8-char prefix on the first non-empty line, or anywhere in the verdict
+    header line) counts as a fresh pinned verdict. Stale CLEAN comments on older
+    commits return ('STALE_GRADE', False) so changed code never shows Ready.
+    """
+    head_l = (head or "").lower()
+    short_l = head_l[:8] if len(head_l) >= 8 else ""
+    for c in reversed(comments or []):
+        body = c.get("body") or ""
+        first_line = ""
+        for ln in body.splitlines():
+            if ln.strip():
+                first_line = ln.strip()
+                break
+        m = VERDICT_RE.search(first_line)
+        if not m:
+            continue
+        verdict = m.group(1)
+        fl_lower = first_line.lower()
+        pinned = bool(head_l and (head_l in fl_lower or (short_l and short_l in fl_lower)))
+        if pinned:
+            return verdict, True
+        return ("STALE_GRADE" if verdict == "CLEAN" else verdict), False
+    return "UNGRADED", False
+
+
+def is_pr_strictly_ready(row):
+    """Strict Ready-to-Merge gate: pinned CLEAN + MERGEABLE + GREEN CI + not draft/HOLD."""
+    is_hold = (
+        "HOLD" in (row.get("title") or "").upper()
+        or (row.get("repo") == "bettercallzaal/CoCConcertZ" and row.get("number") == 109)
+    )
+    return (
+        row.get("verdict") == "CLEAN"
+        and bool(row.get("verdict_pinned"))
+        and row.get("mergeable") == "MERGEABLE"
+        and row.get("ci") == "GREEN"
+        and not row.get("draft")
+        and not is_hold
+    )
+
+
 def which_bin(name, fallback=None):
     found = shutil.which(name)
     if found:
@@ -233,6 +278,7 @@ def collect_disk_and_status(home=None, run=run_cmd):
     return {
         "zoe": status.get("zoe", "unknown"),
         "err_vps": status.get("err_vps", 0),
+        "grill_queued": status.get("grill_queued", "?"),
         "open_prs_cached": status.get("open_prs", "?"),
         "ci": status.get("ci", "?"),
         "ci_repo": status.get("ci_repo", ""),
@@ -286,13 +332,8 @@ def collect_github_prs(run=run_cmd):
             if (c.get("conclusion") or c.get("state")) not in ("SUCCESS", "NEUTRAL", "SKIPPED")
         ]
         ci = "GREEN" if (checks and not bad) else ("NO-CI" if not checks else f"RED({bad[0]})")
-        verdict = "UNGRADED"
-        for c in reversed(d.get("comments") or []):
-            m = VERDICT_RE.search(c.get("body") or "")
-            if m:
-                verdict = m.group(1)
-                break
         head = d.get("headRefOid") or ""
+        verdict, verdict_pinned = parse_pinned_verdict(d.get("comments") or [], head)
         return {
             "repo": repo,
             "number": num,
@@ -304,6 +345,7 @@ def collect_github_prs(run=run_cmd):
             "draft": bool(d.get("isDraft")),
             "ci": ci,
             "verdict": verdict,
+            "verdict_pinned": verdict_pinned,
             "merge_cmd": f"zao-merge {repo} {num} --head {head}",
         }
 
@@ -313,17 +355,7 @@ def collect_github_prs(run=run_cmd):
         for row in ex.map(inspect_one, subset):
             if row is None:
                 continue
-            is_hold = (
-                "HOLD" in row["title"].upper()
-                or (row["repo"] == "bettercallzaal/CoCConcertZ" and row["number"] == 109)
-            )
-            if (
-                row["verdict"] == "CLEAN"
-                and row["mergeable"] != "CONFLICTING"
-                and not row["ci"].startswith("RED")
-                and not is_hold
-                and not row["draft"]
-            ):
+            if is_pr_strictly_ready(row):
                 ready.append(row)
             else:
                 attention.append(row)
@@ -882,8 +914,12 @@ function renderAll(){{
     <div class="trip-box"><div class="trip-days">${{cd.gainesville_days}}d</div><div class="trip-name">Gainesville Work Trip</div><div class="trip-sub">Sun Dec 13 – Tue Dec 22</div></div>
     <div class="trip-box"><div class="trip-days" style="color:var(--purp)">${{cd.singapore_days}}d</div><div class="trip-name">Singapore WZC 2026</div><div class="trip-sub">Thu Dec 24 TK82 · #ROAR</div></div>`;
 
-  // Agents
-  document.getElementById("agentGrid").innerHTML = renderHostCard("MacBook Air (Mac)", s.mac) + renderHostCard("Windows Desktop", s.desktop);
+  // Agents (Mac + Windows Desktop + VPS ZOE)
+  const zoePill = sys.zoe === "active" ? `<span class="pill ok">ACTIVE</span>` : `<span class="pill bad">${{esc(sys.zoe)}}</span>`;
+  const zoeCard = `<div class="card"><div class="card-hdr"><h3>VPS — ZOE Concierge ${{zoePill}}</h3><span class="cnt">24/7 Telegram</span></div>
+    <div class="pane"><div class="pane-top"><span class="ptitle">zoe-bot (Hermes-brain)</span><span class="badges">${{zoePill}}<span class="pill idle">grill queue: ${{esc(sys.grill_queued || '?')}}</span></span></div>
+    <div class="snip">Always-on VPS bot (works when MacBook lid is closed). Runs alongside zao-bus &amp; zao-devz-stack.</div></div></div>`;
+  document.getElementById("agentGrid").innerHTML = renderHostCard("MacBook Air (Mac)", s.mac) + renderHostCard("Windows Desktop", s.desktop) + zoeCard;
 
   // PRs
   renderPrs();
