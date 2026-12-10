@@ -118,6 +118,44 @@ class ZaoMergeGoTests(unittest.TestCase):
         self.assertEqual(res["exit_code"], 1)
         self.assertEqual(res["verified"][0]["main_state"], "MAIN-RED")
 
+    def test_main_pending_unknown_and_missing_sha_all_fail_batch(self):
+        # MAIN-PENDING / MAIN-UNKNOWN with rc=0 must still fail exit_code
+        for label in ("MAIN-PENDING", "MAIN-UNKNOWN"):
+            def fake_runner(cmd, timeout=180, lbl=label):
+                if "--dry-run" in cmd:
+                    return 0, "DRY RUN: every pre-merge gate passed", ""
+                if "--no-wait-main" in cmd:
+                    return 0, "merged", ""
+                if "--verify-main-only" in cmd:
+                    return 0, f"{lbl}: main at {M1[:8]}", ""
+                return 1, "", ""
+
+            res = zmg.run_batch(
+                [{"repo": "bettercallzaal/DJ-ZAO", "number": 113, "head": H1, "extra_args": []}],
+                execute=True,
+                runner=fake_runner,
+                meta_fn=lambda r, n, runner=None: (M1, ""),
+            )
+            self.assertEqual(res["exit_code"], 1, label)
+            self.assertEqual(res["verified"][0]["main_state"], label)
+
+        # Missing merge SHA (neither stdout nor gh meta returns SHA) must fail exit_code
+        def no_sha_runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                return 0, "merged with no sha printed", ""
+            raise AssertionError("should not call verify without sha")
+
+        res2 = zmg.run_batch(
+            [{"repo": "bettercallzaal/DJ-ZAO", "number": 113, "head": H1, "extra_args": []}],
+            execute=True,
+            runner=no_sha_runner,
+            meta_fn=lambda r, n, runner=None: (None, ""),
+        )
+        self.assertEqual(res2["exit_code"], 1)
+        self.assertEqual(res2["verified"][0]["main_state"], "VERIFY-MISSING-SHA")
+
 
 if __name__ == "__main__":
     argv = list(sys.argv[1:])

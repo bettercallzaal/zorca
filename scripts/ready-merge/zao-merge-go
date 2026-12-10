@@ -181,6 +181,15 @@ def run_batch(
         results["merged"].append({**e, "merged": True, "merge_sha": final_sha})
         if final_sha:
             to_verify.append({**e, "merge_sha": final_sha})
+        else:
+            results["verified"].append({
+                **e,
+                "merge_sha": None,
+                "main_state": "VERIFY-MISSING-SHA",
+                "rc": 1,
+                "output": "could not determine merge_commit_sha to verify main",
+            })
+            results["exit_code"] = 1
         for old_num in vp.extract_superseded_prs(body):
             if old_num != e["number"]:
                 results["superseded_to_close"].append({
@@ -198,7 +207,7 @@ def run_batch(
         state = "MAIN-GREEN" if rc == 0 and "MAIN-GREEN" in combined else (
             "MAIN-RED" if "MAIN-RED" in combined else (
                 "MAIN-PENDING" if "MAIN-PENDING" in combined else (
-                    "MAIN-UNKNOWN" if rc == 0 else "VERIFY-ERROR"
+                    "MAIN-UNKNOWN" if "MAIN-UNKNOWN" in combined else "VERIFY-ERROR"
                 )
             )
         )
@@ -209,7 +218,7 @@ def run_batch(
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             for vres in pool.map(verify_one, to_verify):
                 results["verified"].append(vres)
-                if vres["main_state"] in ("MAIN-RED", "VERIFY-ERROR"):
+                if vres["main_state"] != "MAIN-GREEN":
                     results["exit_code"] = 1
 
     return results
@@ -254,7 +263,7 @@ def format_report(results, execute):
             lines.append(f"  MERGE-FAILED   {m['repo']}#{m['number']} -> {m.get('error', '')}")
     lines.append("\n[3] Parallel MAIN-GREEN Verification:")
     for v in results["verified"]:
-        lines.append(f"  {v['main_state']:14} {v['repo']}#{v['number']} main@{v['merge_sha'][:8]}")
+        lines.append(f"  {v['main_state']:18} {v['repo']}#{v['number']} main@{(v.get('merge_sha') or '?')[:8]}")
     if results["superseded_to_close"]:
         lines.append("\n[4] Superseded PRs to Close:")
         for s in results["superseded_to_close"]:
