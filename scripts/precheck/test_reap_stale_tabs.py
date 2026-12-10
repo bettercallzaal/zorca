@@ -168,6 +168,19 @@ class ReapStaleTabsTests(unittest.TestCase):
         self.assertEqual(closed_handles, ["term_old", "term_mid"])
         self.assertIn("kept 1", out)
 
+    def test_keep_newest_refuses_when_created_at_incomplete(self):
+        panes = [
+            claude_pane("term_a", "Zorca coordinator hourly tick", created_at=200),
+            claude_pane("term_b", "Zorca coordinator hourly tick"),
+            claude_pane("term_c", "Zorca coordinator hourly tick", created_at=100),
+        ]
+        orca = FakeOrca(panes)
+        code, out = run_cli(orca, ["--title-prefix", "Zorca coordinator", "--keep-newest", "1"])
+        self.assertEqual(code, 0)
+        self.assertEqual(orca.closes, [])
+        self.assertIn("requires createdAt", out)
+        self.assertIn("closed 0", out)
+
     def test_dry_run_closes_nothing(self):
         panes = [claude_pane("term_1", "Zorca coordinator hourly tick")]
         orca = FakeOrca(panes)

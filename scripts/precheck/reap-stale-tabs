@@ -205,10 +205,18 @@ def main(argv, run=run_orca):
             else:
                 skipped += 1
 
-        if closeable and all("createdAt" in t for t, _ in closeable):
+        keep = opts["keep_newest"]
+        if keep > 0 and closeable:
+            missing = sum(1 for t, _ in closeable if t.get("createdAt") is None)
+            if missing:
+                print(
+                    "REAP STALE TABS: --keep-newest %d requires createdAt on all %d closeable panes "
+                    "(%d missing), closed 0"
+                    % (keep, len(closeable), missing)
+                )
+                return 0
             closeable.sort(key=lambda item: item[0]["createdAt"])
 
-        keep = opts["keep_newest"]
         to_close = closeable[:-keep] if keep > 0 else closeable
         kept = len(closeable) - len(to_close)
 
