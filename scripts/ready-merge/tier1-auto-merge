@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""tier1-auto-merge - strict Class-3 (docs/tests only) runner delegating to `zao-merge --tier1`.
+
+Strictly fail-closed and strictly additive on top of `zao-merge --tier1`:
+  1. Scans ONLY `TIER1_REPOS` (the 4 internal repos `zao-merge --tier1` allows).
+  2. Requires OPEN, non-draft, base=main, mergeable=MERGEABLE, no HOLD: title,
+     no `hold` / `hold:*` label.
+  3. Requires `zao-pr-class OWNER/REPO N --quiet` == `3` (docs & tests ONLY;
+     Class 0, 1, 2, or UNKNOWN are ALWAYS refused).
+  4. Requires a pinned 40-char `CLEAN` verdict at the current head.
+  5. Safe by default (dry-run report only). Only merges when BOTH `--execute`
+     is passed AND `ZAO_MERGE_TIER1=1` is set in the environment, and ALWAYS
+     merges through `zao-merge OWNER/REPO N --head <40-hex> --tier1` (which
+     enforces kill-switch `zao-auto-switch`, 3 distinct graders, unedited body,
+     green CI, undo log, content verify, and MAIN-GREEN).
+
+Usage:
+  tier1-auto-merge                 # read-only candidate audit (default)
+  ZAO_MERGE_TIER1=1 tier1-auto-merge --execute
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import verdict_parser as vp  # noqa: E402
+
+TIER1_REPOS = (
+    "bettercallzaal/zaal-dotfiles",
+    "bettercallzaal/zao-vault",
+    "zaodevz/zaoresearch",
+    "zaodevz/zaoresearch-private",
+)
+_HOLD_TITLE_RE = re.compile(r"^\s*(?:\[?\s*HOLD\s*\]?\s*[:\-]|WIP\b)", re.IGNORECASE)
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def run_cmd(cmd, env=None, timeout=360):
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def is_held(pr):
+    title = (pr.get("title") or "").strip()
+    if _HOLD_TITLE_RE.match(title):
+        return True, f"title starts with HOLD/WIP ({title[:40]})"
+    for lb in pr.get("labels") or []:
+        name = (lb.get("name") if isinstance(lb, dict) else str(lb)).strip().lower()
+        if name == "hold" or name.startswith("hold:"):
+            return True, f"hold label ({name})"
+    return False, ""
+
+
+def list_open_prs(repo, runner=run_cmd):
+    rc, out, err = runner(
+        [
+            "gh", "pr", "list", "-R", repo, "--state", "open", "--limit", "30",
+            "--json", "number,title,isDraft,baseRefName,headRefOid,mergeable,labels,comments,url",
+        ],
+        timeout=30,
+    )
+    if rc != 0:
+        raise RuntimeError(f"gh pr list failed for {repo}: {(err or out).strip()[:160]}")
+    return json.loads(out or "[]")
+
+
+def classify_pr_risk(repo, number, pr_class_bin="zao-pr-class", runner=run_cmd):
+    rc, out, err = runner([pr_class_bin, repo, str(number), "--quiet"], timeout=30)
+    val = (out or "").strip()
+    if rc != 0 or val not in ("0", "1", "2", "3"):
+        return None, f"class UNKNOWN (rc={rc}, out={val or (err or '').strip()[:60]})"
+    return int(val), f"class {val}"
+
+
+def evaluate_candidate(repo, pr, pr_class_bin="zao-pr-class", runner=run_cmd):
+    """Return (eligible: bool, reason: str, details: dict) for one PR."""
+    num = int(pr["number"])
+    head = (pr.get("headRefOid") or "").strip().lower()
+    details = {"repo": repo, "number": num, "head": head, "title": pr.get("title") or "", "url": pr.get("url") or ""}
+
+    if repo.lower() not in TIER1_REPOS:
+        return False, f"repo {repo} is not in TIER1_REPOS", details
+    if pr.get("isDraft"):
+        return False, "draft PR", details
+    if (pr.get("baseRefName") or "") != "main":
+        return False, f"base is {pr.get('baseRefName')!r}, not main", details
+    if (pr.get("mergeable") or "").upper() != "MERGEABLE":
+        return False, f"mergeable is {pr.get('mergeable')!r}", details
+    if not _FULL_SHA_RE.match(head):
+        return False, f"invalid head SHA {head!r}", details
+
+    held, hold_why = is_held(pr)
+    if held:
+        return False, f"held: {hold_why}", details
+
+    v_status, pinned, _ = vp.classify_pr_verdict(pr.get("comments") or [], head)
+    details["verdict"] = v_status
+    if not (v_status == "CLEAN" and pinned):
+        return False, f"verdict not pinned 40-char CLEAN ({v_status})", details
+
+    risk_class, risk_note = classify_pr_risk(repo, num, pr_class_bin=pr_class_bin, runner=runner)
+    details["risk_class"] = risk_class
+    if risk_class != 3:
+        return False, f"not Class 3 docs/tests ({risk_note})", details
+
+    return True, "eligible Class 3 docs/tests with pinned 40-char CLEAN", details
+
+
+def run_tier1_sweep(
+    repos=TIER1_REPOS,
+    execute=False,
+    env=None,
+    zao_merge_bin="zao-merge",
+    pr_class_bin="zao-pr-class",
+    list_fn=list_open_prs,
+    runner=run_cmd,
+):
+    env_map = dict(os.environ if env is None else env)
+    armed = env_map.get("ZAO_MERGE_TIER1") == "1"
+    report = {
+        "armed": armed,
+        "execute_requested": execute,
+        "scanned": 0,
+        "eligible": [],
+        "skipped": [],
+        "merged": [],
+        "refused_by_tier1": [],
+        "errors": [],
+    }
+
+    for repo in repos:
+        if repo.lower() not in TIER1_REPOS:
+            report["errors"].append(f"refused non-Tier1 repo {repo}")
+            continue
+        try:
+            prs = list_fn(repo, runner=runner)
+        except Exception as err:
+            report["errors"].append(str(err))
+            continue
+
+        for pr in prs:
+            report["scanned"] += 1
+            ok, reason, details = evaluate_candidate(repo, pr, pr_class_bin=pr_class_bin, runner=runner)
+            if not ok:
+                report["skipped"].append({**details, "reason": reason})
+                continue
+            report["eligible"].append({**details, "reason": reason})
+            if not execute or not armed:
+                continue
+
+            cmd = [zao_merge_bin, repo, str(details["number"]), "--head", details["head"], "--tier1"]
+            rc, out, err = runner(cmd, env=env_map, timeout=360)
+            combined = (out + "\n" + err).strip()
+            if rc == 0:
+                report["merged"].append({**details, "output": combined[:300]})
+            else:
+                report["refused_by_tier1"].append({**details, "rc": rc, "output": combined[:300]})
+
+    return report
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Strict Class-3 docs/tests Tier-1 auto-merge runner")
+    ap.add_argument("--execute", action="store_true", help="Invoke zao-merge --tier1 on eligible Class-3 PRs (requires ZAO_MERGE_TIER1=1)")
+    ap.add_argument("--json", dest="as_json", action="store_true")
+    args = ap.parse_args(argv)
+
+    rep = run_tier1_sweep(execute=args.execute)
+    if args.as_json:
+        print(json.dumps(rep, indent=2))
+    else:
+        mode = "EXECUTE (ARMED)" if (args.execute and rep["armed"]) else "DRY-RUN"
+        print(f"=== tier1-auto-merge ({mode}) | scanned={rep['scanned']} eligible={len(rep['eligible'])} merged={len(rep['merged'])} ===")
+        for item in rep["eligible"]:
+            print(f"  ELIGIBLE  {item['repo']}#{item['number']} [{item['head'][:8]}] {item['title'][:60]}")
+        for item in rep["merged"]:
+            print(f"  MERGED    {item['repo']}#{item['number']} [{item['head'][:8]}]")
+        for item in rep["refused_by_tier1"]:
+            print(f"  REFUSED   {item['repo']}#{item['number']} rc={item['rc']} {item['output'].splitlines()[0] if item['output'] else ''}")
+        for item in rep["skipped"]:
+            print(f"  SKIP      {item['repo']}#{item['number']} {item['reason']}")
+        for e in rep["errors"]:
+            print(f"  ERROR     {e}")
+    return 1 if rep["errors"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""zao-merge-go - preflight, fast-merge, and parallel MAIN-GREEN verify for a batch of PRs.
+
+Solves the 5-minute serial wait per PR when Zaal pastes multiple zao-merge lines:
+  1. Preflight every PR with `zao-merge ... --dry-run` (fail-closed by default;
+     pass `--skip-failed` to proceed with only the PRs that passed preflight).
+  2. Fast-merge each passing PR with `zao-merge ... --no-wait-main` (merges 5 PRs
+     in ~15 seconds while keeping every zao-merge gate and post-merge content diff).
+  3. Verify `MAIN-GREEN` across every merged PR's merge commit IN PARALLEL using
+     `zao-merge --verify-main-only OWNER/REPO MERGE_SHA`.
+  4. Report post-merge housekeeping: any `Supersedes #N` / `Replaces #N` PRs to close.
+
+Usage:
+  zao-merge-go FILE [--execute] [--skip-failed] [--max-workers 5]
+  zao-merge-go - [--execute] < batch.txt
+  zao-merge-go --from-dashboard [--url http://100.81.77.87:8787/api/state] [--execute]
+
+Input line formats supported:
+  OWNER/REPO NUMBER HEAD [extra zao-merge flags...]
+  zao-merge OWNER/REPO NUMBER --head HEAD [extra zao-merge flags...]
+  READY | OWNER/REPO | URL | HEAD | zao-merge OWNER/REPO NUMBER --head HEAD ...
+
+Safe by default: without `--execute`, runs Phase 1 preflight ONLY and prints the
+exact plan without merging anything.
+"""
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import verdict_parser as vp  # noqa: E402
+
+DEFAULT_DASHBOARD_URL = "http://100.81.77.87:8787/api/state"
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_MERGE_SHA_RE = re.compile(r"\bMAIN-(?:GREEN|RED|PENDING|UNKNOWN):\s+main\s+at\s+([0-9a-fA-F]{7,40})\b")
+
+
+def parse_batch_line(raw_line):
+    """Parse one input line into a dict {repo, number, head, extra_args} or None for blank/comment."""
+    s = (raw_line or "").strip()
+    if not s or s.startswith("#"):
+        return None
+    if s.startswith("READY |") or s.startswith("READY|"):
+        parts = [p.strip() for p in s.split("|")]
+        if len(parts) >= 5:
+            s = parts[4]
+        else:
+            raise ValueError(f"malformed READY line: {raw_line!r}")
+
+    tokens = shlex.split(s)
+    if not tokens:
+        return None
+    if tokens[0] == "zao-merge":
+        tokens = tokens[1:]
+    if len(tokens) < 3:
+        raise ValueError(f"expected OWNER/REPO NUMBER HEAD: {raw_line!r}")
+
+    repo = tokens[0]
+    if not _REPO_RE.match(repo):
+        raise ValueError(f"invalid repo {repo!r}")
+    try:
+        number = int(tokens[1])
+    except ValueError as err:
+        raise ValueError(f"invalid PR number {tokens[1]!r}") from err
+
+    rest = tokens[2:]
+    head = None
+    extra = []
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--head" and i + 1 < len(rest):
+            head = rest[i + 1]
+            i += 2
+        elif head is None and i == 0 and not tok.startswith("-"):
+            head = tok
+            i += 1
+        else:
+            extra.append(tok)
+            i += 1
+
+    if not head or not _FULL_SHA_RE.match(head):
+        raise ValueError(f"head must be a full 40-char hex SHA (got {head!r})")
+    return {"repo": repo, "number": number, "head": head.lower(), "extra_args": extra}
+
+
+def run_cmd(cmd, timeout=360):
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def fetch_pr_meta(repo, number, runner=run_cmd):
+    """Fetch PR mergeCommit SHA and body from gh (best-effort)."""
+    rc, out, _ = runner(
+        ["gh", "pr", "view", str(number), "-R", repo, "--json", "mergeCommit,body"],
+        timeout=30,
+    )
+    if rc != 0:
+        return None, ""
+    try:
+        data = json.loads(out)
+        mc = (data.get("mergeCommit") or {}).get("oid")
+        return mc, data.get("body") or ""
+    except json.JSONDecodeError:
+        return None, ""
+
+
+def extract_merge_sha(stdout):
+    m = _MERGE_SHA_RE.search(stdout or "")
+    return m.group(1) if m else None
+
+
+def run_batch(
+    entries,
+    execute=False,
+    skip_failed=False,
+    max_workers=5,
+    zao_merge_bin="zao-merge",
+    runner=run_cmd,
+    meta_fn=fetch_pr_meta,
+):
+    """Run preflight, optional fast-merge, parallel MAIN-GREEN verify, and housekeeping."""
+    results = {
+        "preflight": [],
+        "merged": [],
+        "verified": [],
+        "superseded_to_close": [],
+        "aborted": False,
+        "exit_code": 0,
+    }
+    if not entries:
+        return results
+
+    passing = []
+    failed = []
+    for e in entries:
+        cmd = [zao_merge_bin, e["repo"], str(e["number"]), "--head", e["head"], *e["extra_args"], "--dry-run"]
+        rc, out, err = runner(cmd, timeout=180)
+        parsed = vp.parse_dry_run_output(rc, out, err)
+        rec = {**e, **parsed}
+        results["preflight"].append(rec)
+        if parsed["status"] == "PASS":
+            passing.append(e)
+        elif parsed["status"] == "ALREADY_MERGED":
+            continue
+        else:
+            failed.append(rec)
+
+    if failed and not skip_failed:
+        results["aborted"] = True
+        results["exit_code"] = 1
+        return results
+
+    if not execute:
+        results["exit_code"] = 0 if not failed else 1
+        return results
+
+    # Phase 2: Fast-merge with --no-wait-main
+    to_verify = []
+    for e in passing:
+        extra = [a for a in e["extra_args"] if a != "--no-wait-main"]
+        cmd = [zao_merge_bin, e["repo"], str(e["number"]), "--head", e["head"], *extra, "--no-wait-main"]
+        rc, out, err = runner(cmd, timeout=240)
+        if rc != 0:
+            results["merged"].append({**e, "merged": False, "error": (out + "\n" + err).strip()[:300]})
+            results["exit_code"] = 1
+            continue
+        merge_sha = extract_merge_sha(out)
+        gh_sha, body = meta_fn(e["repo"], e["number"], runner=runner)
+        final_sha = gh_sha or merge_sha
+        results["merged"].append({**e, "merged": True, "merge_sha": final_sha})
+        if final_sha:
+            to_verify.append({**e, "merge_sha": final_sha})
+        else:
+            results["verified"].append({
+                **e,
+                "merge_sha": None,
+                "main_state": "VERIFY-MISSING-SHA",
+                "rc": 1,
+                "output": "could not determine merge_commit_sha to verify main",
+            })
+            results["exit_code"] = 1
+        for old_num in vp.extract_superseded_prs(body):
+            if old_num != e["number"]:
+                results["superseded_to_close"].append({
+                    "repo": e["repo"],
+                    "number": old_num,
+                    "superseded_by": e["number"],
+                    "close_cmd": f"gh pr close {old_num} -R {e['repo']} --comment 'Superseded by #{e['number']} (merged).'",
+                })
+
+    # Phase 3: Parallel MAIN-GREEN verification
+    def verify_one(item):
+        cmd = [zao_merge_bin, "--verify-main-only", item["repo"], item["merge_sha"]]
+        rc, out, err = runner(cmd, timeout=360)
+        combined = (out + "\n" + err).strip()
+        state = "MAIN-GREEN" if rc == 0 and "MAIN-GREEN" in combined else (
+            "MAIN-RED" if "MAIN-RED" in combined else (
+                "MAIN-PENDING" if "MAIN-PENDING" in combined else (
+                    "MAIN-UNKNOWN" if "MAIN-UNKNOWN" in combined else "VERIFY-ERROR"
+                )
+            )
+        )
+        return {**item, "main_state": state, "rc": rc, "output": combined[:300]}
+
+    if to_verify:
+        workers = max(1, min(max_workers, len(to_verify)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for vres in pool.map(verify_one, to_verify):
+                results["verified"].append(vres)
+                if vres["main_state"] != "MAIN-GREEN":
+                    results["exit_code"] = 1
+
+    return results
+
+
+def load_entries_from_dashboard(url=DEFAULT_DASHBOARD_URL):
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    entries = []
+    for p in (data.get("prs") or {}).get("ready") or []:
+        head = p.get("head") or ""
+        if _FULL_SHA_RE.match(head):
+            entries.append({
+                "repo": p["repo"],
+                "number": int(p["number"]),
+                "head": head.lower(),
+                "extra_args": [],
+            })
+    return entries
+
+
+def format_report(results, execute):
+    lines = []
+    mode = "EXECUTE" if execute else "DRY-RUN PLAN"
+    lines.append(f"=== zao-merge-go ({mode}) ===")
+    lines.append("\n[1] Preflight:")
+    for r in results["preflight"]:
+        extra = f"  flags={' '.join(r['flags'])}" if r.get("flags") else ""
+        lines.append(f"  {r['status']:14} {r['repo']}#{r['number']} [{r['head'][:8]}] {r['reason']}{extra}")
+    if results["aborted"]:
+        lines.append("\nABORTED: one or more PRs failed preflight. Fix flags or re-run with --skip-failed.")
+        return "\n".join(lines)
+    if not execute:
+        lines.append("\nPreflight complete. Re-run with --execute to merge passing PRs and verify main in parallel.")
+        return "\n".join(lines)
+    lines.append("\n[2] Fast Merge (--no-wait-main):")
+    for m in results["merged"]:
+        if m["merged"]:
+            lines.append(f"  MERGED         {m['repo']}#{m['number']} -> main@{(m.get('merge_sha') or '?')[:8]}")
+        else:
+            lines.append(f"  MERGE-FAILED   {m['repo']}#{m['number']} -> {m.get('error', '')}")
+    lines.append("\n[3] Parallel MAIN-GREEN Verification:")
+    for v in results["verified"]:
+        lines.append(f"  {v['main_state']:18} {v['repo']}#{v['number']} main@{(v.get('merge_sha') or '?')[:8]}")
+    if results["superseded_to_close"]:
+        lines.append("\n[4] Superseded PRs to Close:")
+        for s in results["superseded_to_close"]:
+            lines.append(f"  {s['close_cmd']}")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Preflight, fast-merge, and parallel MAIN-GREEN verify batch PRs")
+    ap.add_argument("file", nargs="?", help="Batch file path, or '-' for stdin")
+    ap.add_argument("--from-dashboard", action="store_true", help="Pull Ready PRs from local Tailscale dashboard API")
+    ap.add_argument("--url", default=DEFAULT_DASHBOARD_URL)
+    ap.add_argument("--execute", action="store_true", help="Actually merge passing PRs (default: preflight dry-run only)")
+    ap.add_argument("--skip-failed", action="store_true", help="Proceed with passing PRs even if another line failed preflight")
+    ap.add_argument("--max-workers", type=int, default=5)
+    ap.add_argument("--json", dest="as_json", action="store_true")
+    args = ap.parse_args(argv)
+
+    if args.from_dashboard:
+        entries = load_entries_from_dashboard(args.url)
+    elif args.file:
+        raw = sys.stdin.read() if args.file == "-" else open(args.file, encoding="utf-8").read()
+        entries = []
+        for ln in raw.splitlines():
+            parsed = parse_batch_line(ln)
+            if parsed:
+                entries.append(parsed)
+    else:
+        ap.error("provide a batch FILE, '-', or --from-dashboard")
+
+    res = run_batch(
+        entries,
+        execute=args.execute,
+        skip_failed=args.skip_failed,
+        max_workers=args.max_workers,
+    )
+    if args.as_json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(format_report(res, args.execute))
+    return res["exit_code"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
