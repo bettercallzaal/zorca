@@ -92,8 +92,9 @@ OWNERS = {WAITING_ON_GRADE: "grader", NEEDS_REGRADE: "grader",
 _V = r"(CLEAN|NEEDS_WORK)"
 _SHA = r"([0-9a-fA-F]{7,40})"
 VERDICT_PATTERNS = [
-    # Seat evaluator verdict (read-only code review), head <sha>: **CLEAN**
-    re.compile(r"^\s*Seat evaluator verdict\b[^\n]*?\bhead\s+" + _SHA + r"\s*:\s*\**\s*" + _V + r"\b"),
+    # Seat evaluator verdict / re-verdict (read-only code review), head <sha>: **CLEAN**
+    re.compile(r"^\s*Seat evaluator (?:re-)?verdict\b[^\n]*?\bhead\s+" + _SHA + r"\s*:\s*\**\s*" + _V + r"\b",
+               re.IGNORECASE),
     # VERDICT: CLEAN at <sha> ...   /   Verdict: NEEDS_WORK at <sha>   /   VERDICT: CLEAN
     re.compile(r"^\s*\**verdict\**\s*:\s*\**\s*" + _V + r"\**(?:\s+at\s+" + _SHA + r"\b)?(?=\s|$|[.,;(])",
                re.IGNORECASE),
@@ -235,7 +236,15 @@ def repo_of(obj):
 
 
 def real_run(cmd, timeout):
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    p = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+    )
     return p.returncode, p.stdout
 
 
@@ -289,6 +298,12 @@ def gather(owners, run, which):
 def main(argv=None, run=None, which=None, now=None, out=None, err=None):
     out = out or sys.stdout
     err = err or sys.stderr
+    for stream in (out, err):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     run = run or real_run
     which = which or shutil.which
     ap = argparse.ArgumentParser(prog="pr-stall", description="flag open PRs stuck in a non-allowed state (read only)")
