@@ -31,6 +31,8 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
+import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -43,6 +45,7 @@ DEFAULT_DASHBOARD_URL = "http://100.81.77.87:8787/api/state"
 _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _MERGE_SHA_RE = re.compile(r"\bMAIN-(?:GREEN|RED|PENDING|UNKNOWN):\s+main\s+at\s+([0-9a-fA-F]{7,40})\b")
+_TRANSIENT_PREFLIGHT_RE = re.compile(r"orca worktree list timed out", re.IGNORECASE)
 
 
 def parse_batch_line(raw_line):
@@ -126,10 +129,16 @@ def run_batch(
     skip_failed=False,
     max_workers=5,
     zao_merge_bin="zao-merge",
-    runner=run_cmd,
-    meta_fn=fetch_pr_meta,
+    runner=None,
+    meta_fn=None,
+    on_progress=None,
+    retry_delay=1.0,
 ):
-    """Run preflight, optional fast-merge, parallel MAIN-GREEN verify, and housekeeping."""
+    """Run parallel preflight, optional fast-merge, parallel MAIN-GREEN verify, and housekeeping."""
+    if runner is None:
+        runner = run_cmd
+    if meta_fn is None:
+        meta_fn = fetch_pr_meta
     results = {
         "preflight": [],
         "merged": [],
@@ -141,17 +150,57 @@ def run_batch(
     if not entries:
         return results
 
-    passing = []
-    failed = []
-    for e in entries:
+    emit_lock = threading.Lock()
+
+    def emit(msg):
+        if on_progress is not None:
+            with emit_lock:
+                on_progress(msg)
+
+    mode = "EXECUTE" if execute else "DRY-RUN PLAN"
+    total = len(entries)
+    workers = max(1, min(max_workers, total))
+    emit(f"=== zao-merge-go ({mode}) - starting {total} PR(s) ===")
+    emit(f"\n[1] Preflight (parallel, {workers} worker(s)):")
+
+    def preflight_one(idx, e):
         cmd = [zao_merge_bin, e["repo"], str(e["number"]), "--head", e["head"], *e["extra_args"], "--dry-run"]
         rc, out, err = runner(cmd, timeout=180)
         parsed = vp.parse_dry_run_output(rc, out, err)
-        rec = {**e, **parsed}
+        if parsed["status"] not in ("PASS", "ALREADY_MERGED") and _TRANSIENT_PREFLIGHT_RE.search(out + "\n" + err):
+            emit(f"  RETRY          {e['repo']}#{e['number']} [{e['head'][:8]}] transient orca worktree list timeout; retrying once...")
+            if retry_delay > 0:
+                time.sleep(retry_delay)
+            rc, out, err = runner(cmd, timeout=180)
+            parsed = vp.parse_dry_run_output(rc, out, err)
+        return idx, e, {**e, **parsed}
+
+    preflight_by_idx = [None] * total
+    done_pre = 0
+    if workers == 1:
+        for idx, e in enumerate(entries):
+            _, _, rec = preflight_one(idx, e)
+            preflight_by_idx[idx] = rec
+            done_pre += 1
+            extra = f"  flags={' '.join(rec['flags'])}" if rec.get("flags") else ""
+            emit(f"  [{done_pre}/{total}] {rec['status']:14} {rec['repo']}#{rec['number']} [{rec['head'][:8]}] {rec['reason']}{extra}")
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(preflight_one, idx, e) for idx, e in enumerate(entries)]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, _, rec = fut.result()
+                preflight_by_idx[idx] = rec
+                done_pre += 1
+                extra = f"  flags={' '.join(rec['flags'])}" if rec.get("flags") else ""
+                emit(f"  [{done_pre}/{total}] {rec['status']:14} {rec['repo']}#{rec['number']} [{rec['head'][:8]}] {rec['reason']}{extra}")
+
+    passing = []
+    failed = []
+    for idx, rec in enumerate(preflight_by_idx):
         results["preflight"].append(rec)
-        if parsed["status"] == "PASS":
-            passing.append(e)
-        elif parsed["status"] == "ALREADY_MERGED":
+        if rec["status"] == "PASS":
+            passing.append(entries[idx])
+        elif rec["status"] == "ALREADY_MERGED":
             continue
         else:
             failed.append(rec)
@@ -159,37 +208,46 @@ def run_batch(
     if failed and not skip_failed:
         results["aborted"] = True
         results["exit_code"] = 1
+        emit("\nABORTED: one or more PRs failed preflight. Fix flags or re-run with --skip-failed.")
         return results
 
     if not execute:
         results["exit_code"] = 0 if not failed else 1
+        emit("\nPreflight complete. Re-run with --execute to merge passing PRs and verify main in parallel.")
         return results
 
     # Phase 2: Fast-merge with --no-wait-main
+    emit(f"\n[2] Fast Merge (--no-wait-main) - {len(passing)} PR(s):")
     to_verify = []
-    for e in passing:
+    for idx, e in enumerate(passing, 1):
+        emit(f"  [{idx}/{len(passing)}] MERGING        {e['repo']}#{e['number']} [{e['head'][:8]}]...")
         extra = [a for a in e["extra_args"] if a != "--no-wait-main"]
         cmd = [zao_merge_bin, e["repo"], str(e["number"]), "--head", e["head"], *extra, "--no-wait-main"]
         rc, out, err = runner(cmd, timeout=240)
         if rc != 0:
-            results["merged"].append({**e, "merged": False, "error": (out + "\n" + err).strip()[:300]})
+            err_msg = (out + "\n" + err).strip()[:300]
+            results["merged"].append({**e, "merged": False, "error": err_msg})
             results["exit_code"] = 1
+            emit(f"  [{idx}/{len(passing)}] MERGE-FAILED   {e['repo']}#{e['number']} -> {err_msg}")
             continue
         merge_sha = extract_merge_sha(out)
         gh_sha, body = meta_fn(e["repo"], e["number"], runner=runner)
         final_sha = gh_sha or merge_sha
         results["merged"].append({**e, "merged": True, "merge_sha": final_sha})
+        emit(f"  [{idx}/{len(passing)}] MERGED         {e['repo']}#{e['number']} -> main@{(final_sha or '?')[:8]}")
         if final_sha:
             to_verify.append({**e, "merge_sha": final_sha})
         else:
-            results["verified"].append({
+            missing_rec = {
                 **e,
                 "merge_sha": None,
                 "main_state": "VERIFY-MISSING-SHA",
                 "rc": 1,
                 "output": "could not determine merge_commit_sha to verify main",
-            })
+            }
+            results["verified"].append(missing_rec)
             results["exit_code"] = 1
+            emit(f"  VERIFY-MISSING-SHA {e['repo']}#{e['number']} could not determine merge_commit_sha")
         for old_num in vp.extract_superseded_prs(body):
             if old_num != e["number"]:
                 results["superseded_to_close"].append({
@@ -200,7 +258,7 @@ def run_batch(
                 })
 
     # Phase 3: Parallel MAIN-GREEN verification
-    def verify_one(item):
+    def verify_one(idx, item):
         cmd = [zao_merge_bin, "--verify-main-only", item["repo"], item["merge_sha"]]
         rc, out, err = runner(cmd, timeout=360)
         combined = (out + "\n" + err).strip()
@@ -211,15 +269,33 @@ def run_batch(
                 )
             )
         )
-        return {**item, "main_state": state, "rc": rc, "output": combined[:300]}
+        return idx, {**item, "main_state": state, "rc": rc, "output": combined[:300]}
 
     if to_verify:
-        workers = max(1, min(max_workers, len(to_verify)))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            for vres in pool.map(verify_one, to_verify):
-                results["verified"].append(vres)
-                if vres["main_state"] != "MAIN-GREEN":
-                    results["exit_code"] = 1
+        v_workers = max(1, min(max_workers, len(to_verify)))
+        emit(f"\n[3] Parallel MAIN-GREEN Verification - {len(to_verify)} PR(s):")
+        verified_by_idx = [None] * len(to_verify)
+        done_v = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=v_workers) as pool:
+            futs = [pool.submit(verify_one, idx, item) for idx, item in enumerate(to_verify)]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, vres = fut.result()
+                verified_by_idx[idx] = vres
+                done_v += 1
+                emit(f"  [{done_v}/{len(to_verify)}] {vres['main_state']:18} {vres['repo']}#{vres['number']} main@{(vres.get('merge_sha') or '?')[:8]}")
+        for vres in verified_by_idx:
+            results["verified"].append(vres)
+            if vres["main_state"] != "MAIN-GREEN":
+                results["exit_code"] = 1
+
+    if results["superseded_to_close"]:
+        emit("\n[4] Superseded PRs to Close:")
+        for s in results["superseded_to_close"]:
+            emit(f"  {s['close_cmd']}")
+
+    merged_ok = sum(1 for m in results["merged"] if m.get("merged"))
+    green_ok = sum(1 for v in results["verified"] if v.get("main_state") == "MAIN-GREEN")
+    emit(f"\n=== Done: {merged_ok}/{len(passing)} merged, {green_ok}/{len(results['verified'])} MAIN-GREEN ===")
 
     return results
 
@@ -285,7 +361,11 @@ def main(argv=None):
     if args.from_dashboard:
         entries = load_entries_from_dashboard(args.url)
     elif args.file:
-        raw = sys.stdin.read() if args.file == "-" else open(args.file, encoding="utf-8").read()
+        if args.file == "-":
+            raw = sys.stdin.read()
+        else:
+            with open(args.file, encoding="utf-8") as fh:
+                raw = fh.read()
         entries = []
         for ln in raw.splitlines():
             parsed = parse_batch_line(ln)
@@ -294,16 +374,30 @@ def main(argv=None):
     else:
         ap.error("provide a batch FILE, '-', or --from-dashboard")
 
+    if not entries:
+        if args.as_json:
+            print(json.dumps({
+                "preflight": [],
+                "merged": [],
+                "verified": [],
+                "superseded_to_close": [],
+                "aborted": False,
+                "exit_code": 0,
+            }, indent=2))
+        else:
+            print("zao-merge-go: 0 PRs in batch; nothing to do.", flush=True)
+        return 0
+
+    progress_cb = None if args.as_json else (lambda msg: print(msg, flush=True))
     res = run_batch(
         entries,
         execute=args.execute,
         skip_failed=args.skip_failed,
         max_workers=args.max_workers,
+        on_progress=progress_cb,
     )
     if args.as_json:
         print(json.dumps(res, indent=2))
-    else:
-        print(format_report(res, args.execute))
     return res["exit_code"]
 
 
