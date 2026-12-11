@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""vps-fleet-watchdog - 24/7 zero-LLM fleet monitor running on the VPS beside ZOE.
+
+Reads the scrubbed snapshot pushed every 2 minutes by `zoe-bridge-sync` to
+`~/.zao/zoe/fleet-state.json`, tracks persistent state atomically, and sends
+deduplicated Telegram alerts (plus recovery notices) via `~/.zao/private/tg.env`
+when:
+  1. Mac bridge snapshot goes stale (>15 min) or recovers.
+  2. Windows Desktop is unreachable for >=2 consecutive checks (or >30 min).
+  3. Mac SSD drops below 20 GB free.
+  4. Weekly Claude quota crosses 80% or 90%.
+  5. Any CLEAN Ready PR waits unmerged for >2 hours.
+
+Zero LLM calls. Zero secrets printed. Designed for cron every 5 minutes on VPS.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+DEFAULT_STATE_FILE = os.path.expanduser("~/.zao/zoe/fleet-state.json")
+DEFAULT_WATCHDOG_STATE = os.path.expanduser("~/.zao/zoe/watchdog-state.json")
+DEFAULT_TG_ENV = os.path.expanduser("~/.zao/private/tg.env")
+DEFAULT_DASHBOARD_URL = "http://100.81.77.87:8787"
+
+_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)(?:i?B)?\s*$", re.IGNORECASE)
+_UNIT_TO_GB = {
+    "K": 1.0 / (1024.0 * 1024.0),
+    "M": 1.0 / 1024.0,
+    "G": 1.0,
+    "T": 1024.0,
+    "P": 1024.0 * 1024.0,
+    "": 1.0,
+}
+
+
+def parse_size_gb(raw):
+    """Parse sizes like '43G', '18.5Gi', '900M', or numeric GB into float GB, or None."""
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    m = _SIZE_RE.match(str(raw))
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    return val * _UNIT_TO_GB.get(unit, 1.0)
+
+
+def load_json_safe(path, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def save_json_atomic(path, data):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def load_tg_creds(env_path=DEFAULT_TG_ENV):
+    """Read ZOE_BOT_TOKEN and ZAAL_TELEGRAM_ID from tg.env without printing values."""
+    token = None
+    chat_id = None
+    try:
+        with open(env_path, encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k == "ZOE_BOT_TOKEN" and v:
+                    token = v
+                elif k == "ZAAL_TELEGRAM_ID" and v:
+                    chat_id = v
+    except OSError:
+        return None, None
+    return token, chat_id
+
+
+def send_telegram(text, env_path=DEFAULT_TG_ENV, opener=urllib.request.urlopen):
+    token, chat_id = load_tg_creds(env_path)
+    if not token or not chat_id:
+        return False, "missing tg credentials"
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, method="POST")
+    try:
+        with opener(req, timeout=15) as resp:
+            ok = 200 <= getattr(resp, "status", 200) < 300
+            return ok, "sent" if ok else f"http {getattr(resp, 'status', '?')}"
+    except Exception as err:
+        # Never include URL/token in error output
+        return False, f"send_error: {type(err).__name__}"
+
+
+def evaluate_snapshot(
+    snapshot,
+    snapshot_mtime,
+    state,
+    now,
+    *,
+    stale_seconds=900,
+    desktop_miss_threshold=2,
+    min_ssd_gb=20.0,
+    quota_warn_pct=80,
+    quota_crit_pct=90,
+    pr_stall_seconds=7200,
+    cooldown_seconds=14400,
+    dashboard_url=DEFAULT_DASHBOARD_URL,
+):
+    """Evaluate one snapshot against prior watchdog state.
+
+    Returns (alerts_to_send, new_state), where each alert is a dict
+    {key, severity, message}.
+    """
+    prev_sent = dict(state.get("last_sent") or {})
+    prev_active = dict(state.get("active") or {})
+    prev_pr_first = dict(state.get("ready_first_seen") or {})
+    desk_misses = int(state.get("desktop_offline_streak") or 0)
+
+    alerts = []
+    new_active = dict(prev_active)
+    new_sent = dict(prev_sent)
+
+    def should_send(key, severity="warn"):
+        last = float(prev_sent.get(key) or 0)
+        return (now - last) >= cooldown_seconds
+
+    def record_alert(key, severity, message):
+        new_active[key] = True
+        if should_send(key, severity):
+            alerts.append({"key": key, "severity": severity, "message": message})
+            new_sent[key] = now
+
+    def clear_alert(key, recovery_message=None):
+        was_active = bool(prev_active.get(key))
+        new_active[key] = False
+        if was_active and recovery_message:
+            alerts.append({"key": f"{key}_recovered", "severity": "info", "message": recovery_message})
+            new_sent.pop(key, None)
+
+    # 1. Mac bridge freshness
+    age = None if snapshot_mtime is None else max(0.0, now - snapshot_mtime)
+    if snapshot is None or age is None or age > stale_seconds:
+        mins = int(age // 60) if age is not None else None
+        detail = f"{mins}m old" if mins is not None else "missing"
+        record_alert(
+            "bridge_stale",
+            "crit",
+            f"[FLEET WATCHDOG] Mac bridge snapshot is {detail} (threshold {stale_seconds // 60}m). Mac may be asleep, offline, or zoe-bridge-sync stopped.",
+        )
+        return alerts, {
+            "last_sent": new_sent,
+            "active": new_active,
+            "ready_first_seen": prev_pr_first,
+            "desktop_offline_streak": desk_misses,
+            "checked_at": now,
+        }
+    else:
+        clear_alert("bridge_stale", "[FLEET WATCHDOG] Mac bridge recovered and is pushing live snapshots again.")
+
+    # 2. Windows Desktop reachability (require consecutive misses to avoid transient blips)
+    desk = snapshot.get("desktop") or {}
+    if desk.get("reachable") is False:
+        desk_misses += 1
+        if desk_misses >= desktop_miss_threshold:
+            record_alert(
+                "desktop_offline",
+                "warn",
+                f"[FLEET WATCHDOG] Windows Desktop unreachable ({desk_misses} consecutive checks). Check Tailscale/Orca on Desktop.",
+            )
+    else:
+        desk_misses = 0
+        clear_alert("desktop_offline", "[FLEET WATCHDOG] Windows Desktop is reachable again.")
+
+    # 3. Mac SSD free space
+    ssd = (snapshot.get("system") or {}).get("ssd") or {}
+    avail_gb = parse_size_gb(ssd.get("avail_gb") if ssd.get("avail_gb") is not None else ssd.get("avail"))
+    if avail_gb is not None and avail_gb < min_ssd_gb:
+        record_alert(
+            "mac_ssd_low",
+            "crit",
+            f"[FLEET WATCHDOG] Mac SSD low: {avail_gb:.1f} GB free (threshold {min_ssd_gb:.0f} GB). Prune merged worktrees.",
+        )
+    elif avail_gb is not None:
+        clear_alert("mac_ssd_low", f"[FLEET WATCHDOG] Mac SSD healthy again: {avail_gb:.1f} GB free.")
+
+    # 4. Weekly Claude quota
+    wk = snapshot.get("week_pct")
+    if isinstance(wk, (int, float)):
+        if wk >= quota_crit_pct:
+            record_alert(
+                "quota_crit",
+                "crit",
+                f"[FLEET WATCHDOG] Claude weekly quota at {int(wk)}% (>= {quota_crit_pct}%). Pause non-urgent lanes.",
+            )
+        elif wk >= quota_warn_pct:
+            clear_alert("quota_crit")
+            record_alert(
+                "quota_warn",
+                "warn",
+                f"[FLEET WATCHDOG] Claude weekly quota at {int(wk)}% (>= {quota_warn_pct}%).",
+            )
+        else:
+            clear_alert("quota_crit")
+            clear_alert("quota_warn")
+
+    # 5. Stalled CLEAN Ready PRs
+    ready_list = (snapshot.get("prs") or {}).get("ready") or []
+    current_pr_keys = set()
+    stalled_labels = []
+    new_pr_first = {}
+    for p in ready_list:
+        repo = p.get("repo") or "?"
+        num = p.get("number")
+        head = (p.get("head") or "")[:8]
+        pkey = f"{repo}#{num}@{head}"
+        current_pr_keys.add(pkey)
+        first_seen = float(prev_pr_first.get(pkey) or now)
+        new_pr_first[pkey] = first_seen
+        if (now - first_seen) >= pr_stall_seconds:
+            hrs = (now - first_seen) / 3600.0
+            stalled_labels.append(f"{repo}#{num} ({hrs:.1f}h)")
+
+    if stalled_labels:
+        joined = ", ".join(stalled_labels[:5])
+        extra = f" (+{len(stalled_labels) - 5} more)" if len(stalled_labels) > 5 else ""
+        record_alert(
+            "ready_pr_stalled",
+            "warn",
+            f"[FLEET WATCHDOG] CLEAN PR(s) waiting to merge: {joined}{extra}. Dashboard: {dashboard_url}",
+        )
+    else:
+        clear_alert("ready_pr_stalled")
+
+    return alerts, {
+        "last_sent": new_sent,
+        "active": new_active,
+        "ready_first_seen": new_pr_first,
+        "desktop_offline_streak": desk_misses,
+        "checked_at": now,
+    }
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Zero-LLM 24/7 VPS fleet watchdog")
+    ap.add_argument("--snapshot", default=DEFAULT_STATE_FILE)
+    ap.add_argument("--state", default=DEFAULT_WATCHDOG_STATE)
+    ap.add_argument("--tg-env", default=DEFAULT_TG_ENV)
+    ap.add_argument("--stale-seconds", type=int, default=900)
+    ap.add_argument("--min-ssd-gb", type=float, default=20.0)
+    ap.add_argument("--pr-stall-seconds", type=int, default=7200)
+    ap.add_argument("--cooldown-seconds", type=int, default=14400)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--json", dest="as_json", action="store_true")
+    args = ap.parse_args(argv)
+
+    now = time.time()
+    snapshot = None
+    mtime = None
+    if os.path.isfile(args.snapshot):
+        try:
+            mtime = os.path.getmtime(args.snapshot)
+            with open(args.snapshot, encoding="utf-8") as fh:
+                snapshot = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            snapshot = None
+
+    prior = load_json_safe(args.state, {})
+    alerts, new_state = evaluate_snapshot(
+        snapshot,
+        mtime,
+        prior,
+        now,
+        stale_seconds=args.stale_seconds,
+        min_ssd_gb=args.min_ssd_gb,
+        pr_stall_seconds=args.pr_stall_seconds,
+        cooldown_seconds=args.cooldown_seconds,
+    )
+
+    delivery = []
+    prior_sent = dict(prior.get("last_sent") or {})
+    for a in alerts:
+        if args.dry_run:
+            delivery.append({**a, "sent": False, "note": "dry-run"})
+        else:
+            ok, note = send_telegram(a["message"], env_path=args.tg_env)
+            delivery.append({**a, "sent": ok, "note": note})
+            if not ok:
+                # Preserve prior cooldown so failed Telegram sends retry on next tick
+                key = a["key"]
+                if key in prior_sent:
+                    new_state["last_sent"][key] = prior_sent[key]
+                else:
+                    new_state["last_sent"].pop(key, None)
+
+    if not args.dry_run:
+        save_json_atomic(args.state, new_state)
+
+    if args.as_json:
+        print(json.dumps({"alerts": delivery, "checked_at": now}, indent=2))
+    else:
+        if not delivery:
+            print("vps-fleet-watchdog: OK (0 alerts)")
+        else:
+            for d in delivery:
+                print(f"{d['severity'].upper():4} {d['key']}: {d['note']} | {d['message']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
