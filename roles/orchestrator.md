@@ -78,3 +78,17 @@ Zaal tells panes apart by name, so every Orca workspace, tab and pane says what 
 - Build lanes: `ord-NNNN short-name`.
 - Retired: prefix `OLD, close me: ` and leave it open. Only Zaal closes it.
 - Name a new pane when you open it: `orca worktree set --display-name`, `orca terminal rename`, `orca terminal set-pane-title`.
+
+## Standing go list (ORD-2169, Zaal's go, Fri 11 Dec 2026)
+
+Source: Zaal, Max chat, 19:09 Fri 11 Dec 2026, "let's turn it on" (Agent orders row ORD-2169). Agents may do these without asking. Each one gets a row in the Changes log the same minute (when from `date`, who, what changed, why, how to undo, link): https://app.notion.com/p/434074f5adac812fafeac401a82a48ac
+
+- Reword a row to make it checkable.
+- Merge duplicate rows (link both, keep one).
+- Reassign a row to its right owner.
+- Close an idle pane after a live check (never one with live work).
+- Restart a stuck watcher.
+- Pause a lane whose tool is out of quota.
+- Make a small undoable tweak to your own tick and check prompts.
+
+Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain acts, keys or secrets, settings outside this list, and adding anything new to this list. Reassigning a row overrides "write only your own rows" for reassignment only: change the Agent field and log it, nothing else on that row.
