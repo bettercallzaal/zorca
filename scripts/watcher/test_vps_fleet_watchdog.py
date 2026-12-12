@@ -112,6 +112,25 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         self.assertEqual(a3, [])
         self.assertEqual(s3["ready_first_seen"], {})
 
+    def test_failed_recovery_send_keeps_recovery_pending(self):
+        stale = None
+        now = 1_000_000.0
+        _, st = wd.evaluate_snapshot(stale, None, {}, now)
+        self.assertTrue(st["active"]["bridge_stale"])
+        # healthy snapshot: recovery notice is produced
+        alerts, st2 = wd.evaluate_snapshot(healthy_snapshot(), now + 100, st, now + 100)
+        rec = [a for a in alerts if a["key"] == "bridge_stale_recovered"]
+        self.assertEqual(len(rec), 1)
+        self.assertFalse(st2["active"]["bridge_stale"])
+        # send failed: restore, so the next healthy check emits it again
+        wd.restore_failed_delivery("bridge_stale_recovered", st2, st)
+        self.assertTrue(st2["active"]["bridge_stale"])
+        alerts2, st3 = wd.evaluate_snapshot(healthy_snapshot(), now + 200, st2, now + 200)
+        self.assertEqual(len([a for a in alerts2 if a["key"] == "bridge_stale_recovered"]), 1)
+        # delivered this time: no third notice
+        alerts3, _ = wd.evaluate_snapshot(healthy_snapshot(), now + 300, st3, now + 300)
+        self.assertEqual([a for a in alerts3 if a["key"] == "bridge_stale_recovered"], [])
+
     def test_send_telegram_error_never_leaks_bot_token(self):
         with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tf:
             tf.write('ZOE_BOT_TOKEN="123456:FAKE_SECRET_TOKEN_XYZ"\nZAAL_TELEGRAM_ID="99999"\n')

@@ -258,6 +258,28 @@ def evaluate_snapshot(
     }
 
 
+def restore_failed_delivery(key, new_state, prior):
+    """Undo the state change for an alert whose Telegram send failed.
+
+    Normal alert: restore the prior cooldown so the next tick retries.
+    Recovery notice (key ends in _recovered): the condition was already
+    marked inactive, so mark it active again (and restore its prior
+    last_sent) so the next healthy check emits the recovery again.
+    """
+    prior_sent = dict(prior.get("last_sent") or {})
+    suffix = "_recovered"
+    if key.endswith(suffix):
+        base = key[: -len(suffix)]
+        new_state.setdefault("active", {})[base] = True
+        if base in prior_sent:
+            new_state.setdefault("last_sent", {})[base] = prior_sent[base]
+        return
+    if key in prior_sent:
+        new_state.setdefault("last_sent", {})[key] = prior_sent[key]
+    else:
+        new_state.setdefault("last_sent", {}).pop(key, None)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Zero-LLM 24/7 VPS fleet watchdog")
     ap.add_argument("--snapshot", default=DEFAULT_STATE_FILE)
@@ -303,12 +325,7 @@ def main(argv=None):
             ok, note = send_telegram(a["message"], env_path=args.tg_env)
             delivery.append({**a, "sent": ok, "note": note})
             if not ok:
-                # Preserve prior cooldown so failed Telegram sends retry on next tick
-                key = a["key"]
-                if key in prior_sent:
-                    new_state["last_sent"][key] = prior_sent[key]
-                else:
-                    new_state["last_sent"].pop(key, None)
+                restore_failed_delivery(a["key"], new_state, prior)
 
     if not args.dry_run:
         save_json_atomic(args.state, new_state)
