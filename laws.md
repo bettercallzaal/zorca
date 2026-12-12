@@ -29,3 +29,8 @@ No orphan states (Zaal, 8 Dec 2026, ORD-1951), not yet on the laws page. Full ta
 - Every status has exactly one agent queue that picks it up. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings.
 - Rows and PRs that sit in one state too long raise a stall alarm. It wakes the owner, or adds one line to Waiting on Zaal when the owner is Zaal.
 - A scheduled run never starts a step that needs a click at the Mac. That step goes straight to Waiting on Zaal as one line with a link.
+
+Candy's two rules (proposed by Candy, approved by Zaal, 9 Dec 2026, ORD-1965 and ORD-2008):
+
+- Fingerprint results around every live data write.
+- Any public number that moves gets a changelog line the same day.
