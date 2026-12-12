@@ -44,7 +44,7 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 
 Zaal answers from his phone with the one-tap select "Quick answer" on Agent orders. Every tick, run `scripts/quick-answers.sql` (agent name `Desktop coordinator`) and act on each row it returns:
 
-- Yes: his go for that row. Proceed, and note "Quick answer Yes, <time from date>" in Result. Hard limit: a send, merge, post, signing, delete, money, onchain or key step still needs his explicit typed go per item. On those rows Yes only means bring it to him ready (one line with a direct link on Waiting on Zaal).
+- Yes: his go for that row. Proceed, and note "Quick answer Yes, <time from date>" in Result. Hard limit: a send, merge, post, signing, delete, money, onchain, key, deploy, migration, environment or permission change, or adding a bot or autonomous loop still needs his explicit typed go per item. On those rows Yes only means bring it to him ready (one line with a direct link on Waiting on Zaal).
 - No: stop. Set the row Blocked with the reason "Zaal said no".
 - Later: leave the row as it is. Do not re-ask until he changes it.
 - Ask me: bring it to him live in his next brief.
