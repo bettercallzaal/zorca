@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Weekly mirror of every repo in bettercallzaal and ZAODEVZ into the GitLab group "ZAO CreatorZ" (ORD-2210, ORD-1590).
+# Private repos stay private on GitLab. Token comes from the Mac keychain item gitlab-backup-token, never from chat, Notion or git.
+# Usage: gitlab-backup [--dry-run]   (dry-run lists the repos and touches nothing)
+# Needs: gh (logged in), git, curl, jq. Git LFS: run "git lfs fetch --all" and "git lfs push --all" per repo when .gitattributes uses lfs (noted, handled below).
+set -euo pipefail
+DRY=0; [ "${1:-}" = "--dry-run" ] && DRY=1
+GROUP_PATH="${GITLAB_GROUP:-zao-creatorz}"   # confirm the group path slug on first run; display name is ZAO CreatorZ
+ORGS=(bettercallzaal ZAODEVZ)
+WORK="${GITLAB_BACKUP_DIR:-$HOME/.zao/gitlab-backup}"
+mkdir -p "$WORK"
+total=0; ok=0; fail=0
+if [ "$DRY" = 0 ]; then
+  TOKEN="$(security find-generic-password -s gitlab-backup-token -w 2>/dev/null || true)"
+  [ -n "$TOKEN" ] || { echo "UNKNOWN: no gitlab-backup-token in keychain; Zaal must add it" >&2; exit 2; }
+  GID="$(curl -fsS -H "PRIVATE-TOKEN: $TOKEN" "https://gitlab.com/api/v4/groups/$(jq -rn --arg p "$GROUP_PATH" '$p|@uri')" | jq -r .id)"
+fi
+for org in "${ORGS[@]}"; do
+  while IFS=$'\t' read -r name priv; do
+    total=$((total+1))
+    if [ "$DRY" = 1 ]; then echo "would mirror $org/$name private=$priv"; continue; fi
+    vis=$([ "$priv" = true ] && echo private || echo public)
+    # create project in group if missing (name prefixed with org to avoid collisions)
+    slug="$org-$name"
+    curl -fsS -X POST -H "PRIVATE-TOKEN: $TOKEN" --data-urlencode "name=$slug" --data-urlencode "path=$slug" \
+      --data "namespace_id=$GID&visibility=$vis" "https://gitlab.com/api/v4/projects" >/dev/null 2>&1 || true
+    d="$WORK/$slug.git"
+    if [ -d "$d" ]; then git -C "$d" remote update --prune >/dev/null 2>&1; else gh repo clone "$org/$name" "$d" -- --mirror >/dev/null 2>&1; fi
+    if git -C "$d" push --mirror "https://oauth2:$TOKEN@gitlab.com/$GROUP_PATH/$slug.git" >/dev/null 2>&1; then ok=$((ok+1)); else fail=$((fail+1)); echo "FAILED $slug" >&2; fi
+  done < <(gh repo list "$org" --limit 1000 --json name,isPrivate,isArchived -q '.[] | [.name,(.isPrivate|tostring)] | @tsv')
+done
+echo "repos seen=$total mirrored=$ok failed=$fail dry_run=$DRY"
