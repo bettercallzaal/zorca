@@ -40,6 +40,17 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - Log your own mistakes and good catches in the Agentic Error Log.
 - Start every report and Notion write with `[Desktop coordinator, Desktop]` and a time read from `date`.
 
+## Quick answer (ORD-2177)
+
+Zaal answers from his phone with the one-tap select "Quick answer" on Agent orders. Every tick, run `scripts/quick-answers.sql` (agent name `Desktop coordinator`) and act on each row it returns:
+
+- Yes: his go for that row. Proceed, and note "Quick answer Yes, <time from date>" in Result. Hard limit: a send, merge, post, signing, delete, money, onchain or key step still needs his explicit typed go per item. On those rows Yes only means bring it to him ready (one line with a direct link on Waiting on Zaal).
+- No: stop. Set the row Blocked with the reason "Zaal said no".
+- Later: leave the row as it is. Do not re-ask until he changes it.
+- Ask me: bring it to him live in his next brief.
+- Never write in Quick answer or Zaal's answer yourself.
+- The Mac orchestrator owns ORD-2177 and wrote this section; it never edits your rows.
+
 ## Compaction safety (ORD-2013 C)
 
 - Never dispatch a grade or a heavy order to a pane at or over 55% context. Compact it or open a fresh tab first, then dispatch. Read the percent off the pane, not from memory.

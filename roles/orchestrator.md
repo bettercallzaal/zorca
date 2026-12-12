@@ -35,6 +35,17 @@ hats plus backer names through ZID.
 - The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and send them to the grader; keep going until the count is 0. Then give each NEEDS_WORK PR an owner and a next step. Only three states may remain: CLEAN, being worked on, or on hold. Write the count by state on Waiting on Zaal once an hour while it is not 0 (Zaal, 7 Dec 2026, ORD-1837).
 - Older Urgent rows belong to the coordinator's board cleanup. Leave them.
 
+## Quick answer (ORD-2177)
+
+Zaal answers from his phone with the one-tap select "Quick answer" on Agent orders. Every tick, run `scripts/quick-answers.sql` (agent name `Orca orchestrator`) and act on each row it returns:
+
+- Yes: his go for that row. Proceed, and note "Quick answer Yes, <time from date>" in Result. Hard limit: a send, merge, post, signing, delete, money, onchain or key step still needs his explicit typed go per item. On those rows Yes only means bring it to him ready (one line with a direct link on Waiting on Zaal).
+- No: stop. Set the row Blocked with the reason "Zaal said no".
+- Later: leave the row as it is. Do not re-ask until he changes it.
+- Ask me: bring it to him live in his next brief.
+- Never write in Quick answer or Zaal's answer yourself.
+- The Desktop tick reads the same field; its side is in `roles/coordinator.md`.
+
 ## Rules
 
 - Every status has one owner queue: see `owners.md`. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings. Run `scripts/row-stall.sql` and `scripts/watcher/pr-stall` each hourly tick and wake the owner of anything stalled (Zaal, 8 Dec 2026, ORD-1951).
