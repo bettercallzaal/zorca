@@ -47,6 +47,10 @@ class LaneTests(unittest.TestCase):
         self.assertEqual(gq.lane_of("feat/x", "[Orca orchestrator, Mac] built"), "mac")
         self.assertEqual(gq.lane_of("feat/x", ""), "unknown")
         self.assertEqual(gq.lane_of("desktop/x", "Author lane: Mac"), "unknown")
+        self.assertEqual(gq.lane_of("ws/x", "", {"login": "ZAODEVZ"}), "outside")
+        self.assertEqual(gq.lane_of("ws/x", "", {"login": "bettercallzaal"}), "unknown")
+        self.assertEqual(gq.lane_of("ws/x", "", None), "unknown")
+        self.assertEqual(gq.lane_of("desktop/x", "", {"login": "ZAODEVZ"}), "desktop")
 
 
 class QueueTests(unittest.TestCase):
@@ -66,6 +70,14 @@ class QueueTests(unittest.TestCase):
         rc, res, _ = run_queue([pr(3, branch="feat/x")])
         self.assertEqual(rc, 0)
         self.assertEqual([e["number"] for e in res["ask"]], [3])
+
+    def test_outside_author_is_graded_here(self):
+        p = pr(9, branch="ws/songchainn-signal")
+        p["author"] = {"login": "ZAODEVZ"}
+        rc, res, _ = run_queue([p])
+        self.assertEqual(rc, 1)
+        self.assertEqual([e["number"] for e in res["grade"]], [9])
+        self.assertEqual(res["grade"][0]["lane"], "outside")
 
     def test_clean_at_head_and_draft_left_out(self):
         rc, res, _ = run_queue([pr(4, comments=[verdict(H1)]), pr(5, draft=True)])
@@ -93,7 +105,7 @@ class QueueTests(unittest.TestCase):
             return 0, json.dumps({"headRefName": "mac/y", "body": ""})
         rc, res, _ = run_queue([p], run=run)
         self.assertEqual(rc, 1)
-        self.assertIn("headRefName,body", calls[0])
+        self.assertIn("headRefName,body,author", calls[0])
 
     def test_empty_is_not_clean(self):
         rc, res, err = run_queue([])

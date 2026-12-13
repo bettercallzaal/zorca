@@ -17,6 +17,10 @@ What it does:
   3. Splits them by author lane. The author never grades its own change:
        mac    -> the Desktop grades it ("grade")
        desktop-> sent to the Mac ("to_mac"), never graded here
+       outside-> the Desktop grades it ("grade"): no agent lane is named and
+                 the PR author is not the agents' account (AGENT_LOGIN), so a
+                 person wrote it (for example IMan as ZAODEVZ) and neither
+                 machine is its author
        unknown-> "ask": no lane could be read, so a human or the Mac decides
      Desktop lane: branch starts with "desktop/", or the body has
      "Author lane: Desktop", or "[Desktop coordinator". Mac lane: branch starts
@@ -49,6 +53,8 @@ LANE_TIMEOUT = 45
 CAP = 3
 WINDOW = datetime.timedelta(hours=24)
 
+AGENT_LOGIN = "bettercallzaal"  # both machines' agents push as this account
+
 DESKTOP_BODY = re.compile(r"Author lane:\s*Desktop|\[Desktop coordinator", re.IGNORECASE)
 MAC_BODY = re.compile(r"Author lane:\s*Mac|Orca orchestrator|\[Mac\b", re.IGNORECASE)
 
@@ -61,7 +67,7 @@ def load_pr_stall():
     return mod
 
 
-def lane_of(branch, body):
+def lane_of(branch, body, author=None):
     branch = (branch or "").lower()
     body = body or ""
     desk = branch.startswith("desktop/") or bool(DESKTOP_BODY.search(body))
@@ -70,6 +76,9 @@ def lane_of(branch, body):
         return "desktop"
     if mac and not desk:
         return "mac"
+    login = author.get("login") if isinstance(author, dict) else None
+    if not desk and not mac and isinstance(login, str) and login             and login.lower() != AGENT_LOGIN:
+        return "outside"
     return "unknown"
 
 
@@ -85,7 +94,7 @@ def verdicts_24h(ps, comments, now):
 
 
 def lane_fields(run, repo, num):
-    cmd = ["gh", "pr", "view", str(num), "--repo", repo, "--json", "headRefName,body"]
+    cmd = ["gh", "pr", "view", str(num), "--repo", repo, "--json", "headRefName,body,author"]
     try:
         rc, out = run(cmd, LANE_TIMEOUT)
         if rc != 0:
@@ -119,11 +128,11 @@ def build(ps, prs, now, run):
             continue
         entry = {"repo": repo, "number": num, "title": flag["title"], "state": flag["state"],
                  "head": (pr.get("headRefOid") or "").lower(),
-                 "lane": lane_of(extra.get("headRefName"), extra.get("body")),
+                 "lane": lane_of(extra.get("headRefName"), extra.get("body"), extra.get("author")),
                  "verdicts_24h": verdicts_24h(ps, pr.get("comments"), now)}
         if entry["verdicts_24h"] >= CAP:
             res["capped"].append(entry)
-        elif entry["lane"] == "mac":
+        elif entry["lane"] in ("mac", "outside"):
             res["grade"].append(entry)
         elif entry["lane"] == "desktop":
             res["to_mac"].append(entry)
