@@ -6,8 +6,8 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 D="$HOME/.zao/pane-guard"; LA="$HOME/Library/LaunchAgents"
 mkdir -p "$D" "$HOME/.zao/mem-watch" "$LA"
-cp "$HERE/pane-guard" "$D/pane-guard"; chmod 755 "$D/pane-guard"
-shasum -a 256 "$D/pane-guard" > "$D/installed.sha256"
+cp "$HERE/pane-guard" "$D/pane-guard"; cp "$HERE/fleet-count" "$D/fleet-count"; chmod 755 "$D/pane-guard" "$D/fleet-count"
+shasum -a 256 "$D/pane-guard" "$D/fleet-count" > "$D/installed.sha256"
 for j in reap mem; do
   cp "$HERE/com.zao.pane-guard-$j.plist" "$LA/"
   launchctl bootout "gui/$(id -u)/com.zao.pane-guard-$j" 2>/dev/null || true

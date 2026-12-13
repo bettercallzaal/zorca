@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""fleet-count: one read-only count of agent sessions on this machine (ORD-2276, Zaal 13 Dec 2026).
+
+  fleet-count            table: each Claude and Codex session, its Orca lane, age, memory; totals
+  fleet-count --short    'claude <n> / cap <cap>' (used by the status line and pane-guard)
+  fleet-count --json     the same data as JSON
+
+A session is a process named claude or codex (helpers such as --chrome-native-host and codex-code-mod
+are not sessions). Its lane comes from the ORCA_TERMINAL_HANDLE in the process environment, looked up in
+`orca terminal list`; no handle or a handle Orca no longer lists means orphan. Shells are terminals Orca
+lists with no agent in them. Memory is the session's resident size (ps rss); the machine figure is
+100 minus the free percentage from memory_pressure, against hw.memsize. Writes nothing."""
+import json, os, re, subprocess, sys
+
+CAP = int(os.environ.get("ZAO_PANE_CAP", "12"))
+
+
+def sh(args, timeout=30):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout).stdout
+
+
+def etime_s(e):
+    d = 0
+    if "-" in e:
+        d, e = e.split("-", 1)
+    p = [int(x) for x in e.split(":")]
+    while len(p) < 3:
+        p.insert(0, 0)
+    return int(d) * 86400 + p[0] * 3600 + p[1] * 60 + p[2]
+
+
+def fmt_age(s):
+    return "%dd%02dh" % (s // 86400, s % 86400 // 3600) if s >= 86400 else "%dh%02dm" % (s // 3600, s % 3600 // 60)
+
+
+def terminals():
+    try:
+        return json.loads(sh(["orca", "terminal", "list", "--json"]))["result"]["terminals"]
+    except Exception:
+        return None
+
+
+def sessions():
+    out = []
+    for line in sh(["ps", "-axo", "pid=,etime=,rss=,comm=,args="]).splitlines():
+        m = re.match(r"\s*(\d+)\s+(\S+)\s+(\d+)\s+(\S+)\s*(.*)", line)
+        if not m:
+            continue
+        pid, et, rss, comm, args = m.groups()
+        name = os.path.basename(comm)
+        if name not in ("claude", "codex") or "--chrome-native-host" in args or "codex-code-mod" in comm:
+            continue
+        env = sh(["ps", "eww", "-p", pid, "-o", "command="])
+        h = re.search(r"ORCA_TERMINAL_HANDLE=(term_[0-9a-f-]+)", env)
+        out.append({"pid": int(pid), "agent": name, "age_s": etime_s(et), "rss_mb": int(rss) // 1024,
+                    "handle": h.group(1) if h else None})
+    return out
+
+
+def machine():
+    total = int(sh(["sysctl", "-n", "hw.memsize"]).strip() or 0) / 2**30
+    m = re.search(r"free percentage:\s*(\d+)%", sh(["/usr/bin/memory_pressure"]))
+    used_pct = 100 - int(m.group(1)) if m else None
+    return total, used_pct
+
+
+def collect():
+    terms = terminals()
+    by = {t["handle"]: t for t in terms} if terms is not None else {}
+    ss = sessions()
+    for s in ss:
+        t = by.get(s["handle"])
+        s["lane"] = ("%s (%s)" % (t["title"][:40], t["worktreePath"].split("/")[-1])) if t else None
+        s["orphan"] = t is None
+    shells = [t for t in (terms or []) if not t.get("agentIdentity")]
+    total, used_pct = machine()
+    return {"sessions": ss, "shells": len(shells), "terminals_readable": terms is not None,
+            "claude": sum(1 for s in ss if s["agent"] == "claude"), "codex": sum(1 for s in ss if s["agent"] == "codex"),
+            "cap": CAP, "mem_total_gb": round(total, 1), "mem_used_pct": used_pct}
+
+
+def main(a):
+    d = collect()
+    if "--short" in a:
+        print("claude %d / cap %d" % (d["claude"], d["cap"]))
+    elif "--json" in a:
+        print(json.dumps(d, indent=1))
+    else:
+        print("%-7s %-6s %-8s %7s  %s" % ("AGENT", "PID", "AGE", "MEM MB", "LANE"))
+        for s in sorted(d["sessions"], key=lambda s: -s["age_s"]):
+            print("%-7s %-6d %-8s %7d  %s" % (s["agent"], s["pid"], fmt_age(s["age_s"]), s["rss_mb"], s["lane"] or "none, orphan"))
+        orph = sum(1 for s in d["sessions"] if s["orphan"])
+        print("claude %d | codex %d | bare shells %d | orphans %d | cap %d" % (d["claude"], d["codex"], d["shells"], orph, d["cap"]))
+        used = d["mem_used_pct"]
+        print("session memory %d MB | machine %s of %s GB used (%s)" % (
+            sum(s["rss_mb"] for s in d["sessions"]),
+            ("%.1f" % (used / 100 * d["mem_total_gb"])) if used is not None else "UNKNOWN", d["mem_total_gb"],
+            ("%d%%" % used) if used is not None else "UNKNOWN"))
+        if not d["terminals_readable"]:
+            print("UNKNOWN: orca terminal list could not be read, lanes and shells are not known")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

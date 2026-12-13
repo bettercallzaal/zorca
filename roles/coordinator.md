@@ -88,3 +88,7 @@ Source: Zaal, Max chat, 19:09 Fri 11 Dec 2026, "let's turn it on" (Agent orders 
 - Make a small undoable tweak to your own tick and check prompts.
 
 Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain acts, keys or secrets, settings outside this list, and adding anything new to this list. Reassigning a row overrides "write only your own rows" for reassignment only: change the Agent field and log it, nothing else on that row.
+
+## Agent session count (Zaal, 13 Dec 2026)
+
+Every hour, write one line to the Fleet status page (https://app.notion.com/p/434074f5adac8160a2a9cf76adf6d0e7), replacing your previous one: `[Desktop coordinator, Desktop] <time from date> Agent sessions, Desktop: claude <n> / cap <cap>, codex <n>, orphans <n>, memory <used> of <total> GB`. Count real Claude and Codex processes (not helpers such as native hosts), each matched to its Orca tab, from the process list, never from memory or from tab titles. The Mac's counter is `scripts/pane-guard/fleet-count` (macOS only); a Windows counter is an open row for the Desktop (ORD-2276 follow-up). Until it exists, write `claude UNKNOWN` rather than a guess.

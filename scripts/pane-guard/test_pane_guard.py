@@ -72,6 +72,7 @@ class Flow(unittest.TestCase):
         self.closed = []
         self.panes = [pane(agent=None, orphaned=True, handle="dummy"), pane(handle="live", title="ORD-1 work")]
         PG.list_panes = lambda: self.panes
+        PG.fleet = lambda: None
         PG.read_screen = lambda h: EXITED if h == "dummy" else WORK
         PG.orca = lambda a, timeout=30: (self.closed.append(a[-1]) or (0, ""))
 
@@ -109,6 +110,37 @@ class Flow(unittest.TestCase):
     def test_mem_between_80_and_85_changes_nothing(self):
         PG.mem_guard(True, used=83)
         self.assertFalse(os.path.exists(PG.stop_flag()))
+
+    def test_cap_uses_the_shared_claude_count(self):
+        PG.CAP = 2
+        PG.fleet = lambda: {"claude": 2, "codex": 5, "shells": 0, "cap": 2, "sessions": []}
+        self.assertEqual(PG.can_open()[0], 4)
+        PG.fleet = lambda: {"claude": 1, "codex": 5, "shells": 0, "cap": 2, "sessions": []}
+        self.assertEqual(PG.can_open()[0], 0)
+
+    def test_orphans_close_only_under_orca_workspaces_and_after_a_handoff_line(self):
+        killed = []
+        real = PG.os.kill
+        PG.os.kill = lambda pid, sig: killed.append((pid, sig))
+        PG.orphans = lambda d: [
+            {"pid": 11, "agent": "claude", "cwd": PG.HOME + "/orca/workspaces/x", "age_s": 9, "safe_to_close": True},
+            {"pid": 22, "agent": "claude", "cwd": "/Users/z/Documents/mine", "age_s": 99, "safe_to_close": False}]
+        try:
+            out = PG.close_orphans({}, True, 5)
+        finally:
+            PG.os.kill = real
+        self.assertEqual(killed, [(11, 15)])
+        self.assertTrue(any(l.startswith("KEPT orphan pid 22") for l in out))
+        self.assertIn("pid 11", open(os.path.join(self.d, "handoffs.log")).read())
+
+    def test_dry_run_kills_nothing(self):
+        PG.orphans = lambda d: [{"pid": 11, "agent": "claude", "cwd": "/w", "age_s": 9, "safe_to_close": True}]
+        real = PG.os.kill
+        PG.os.kill = lambda *a: self.fail("killed in a dry run")
+        try:
+            self.assertTrue(PG.close_orphans({}, False, 5)[0].startswith("WOULD CLOSE"))
+        finally:
+            PG.os.kill = real
 
     def test_unreadable_pane_list_waits(self):
         def boom():
