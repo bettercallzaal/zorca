@@ -72,6 +72,9 @@ def collect():
         t = by.get(s["handle"])
         s["lane"] = ("%s (%s)" % (t["title"][:40], t["worktreePath"].split("/")[-1])) if t else None
         s["orphan"] = t is None
+        # abandoned = it carried an Orca handle that Orca no longer lists, and Orca's list was readable.
+        # A process with no handle (a human terminal) or an unreadable list is never "abandoned".
+        s["abandoned"] = bool(t is None and s["handle"] and terms is not None)
     shells = [t for t in (terms or []) if not t.get("agentIdentity")]
     total, used_pct = machine()
     return {"sessions": ss, "shells": len(shells), "terminals_readable": terms is not None,

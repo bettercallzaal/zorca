@@ -97,9 +97,11 @@ def mem_used_percent():
 def fleet():
     """The shared count (fleet-count): process-based, lane-aware. None when it cannot be read."""
     try:
-        from importlib.machinery import SourceFileLoader
+        import importlib.machinery, importlib.util
         here = os.path.dirname(os.path.realpath(__file__))
-        mod = SourceFileLoader("fleet_count", os.path.join(here, "fleet-count")).load_module()
+        ld = importlib.machinery.SourceFileLoader("fleet_count", os.path.join(here, "fleet-count"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("fleet_count", ld))
+        ld.exec_module(mod)
         return mod.collect()
     except Exception:
         return None
@@ -121,13 +123,17 @@ def orphans(d):
     ~/orca/workspaces and not in the orchestrator registry are ever closed (zao-reap lesson, 29 Aug 2026)."""
     out = []
     reg = os.path.join(HOME, ".zao", "orchestrators.json")
+    if not d.get("terminals_readable", False):
+        return out                      # fail closed: without Orca's list every session looks orphaned
     try:
-        reg_text = open(reg).read()
-    except OSError:
-        reg_text = ""
+        with open(reg) as f:
+            reg_text = f.read()
+            json.loads(reg_text)
+    except (OSError, ValueError):
+        return out                      # fail closed: an unreadable registry cannot clear anything
     for s in sorted(d["sessions"], key=lambda s: -s["age_s"]):
-        if not s["orphan"]:
-            continue
+        if not s.get("abandoned"):
+            continue                    # no Orca handle (a human terminal) or still listed: never touched
         cwd = subprocess.run(["lsof", "-a", "-p", str(s["pid"]), "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
         m = re.search(r"\nn(.+)", cwd)
         s["cwd"] = m.group(1) if m else ""

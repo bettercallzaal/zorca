@@ -14,6 +14,7 @@ spec = importlib.util.spec_from_loader("pane_guard", loader)
 PG = importlib.util.module_from_spec(spec)
 loader.exec_module(PG)
 
+ORIG = {k: getattr(PG, k) for k in ("orphans", "HOME", "fleet", "list_panes", "read_screen", "orca", "CAP", "NOTIFY")}
 NOW = int(time.time() * 1000)
 EXITED = "Resume this session with:\nclaude --resume abc-123\nzaal@Mac lane % "
 IDLE = "[WAITING FOR YOU] x ctx 20% . done 10:00"
@@ -67,6 +68,8 @@ class Classify(unittest.TestCase):
 
 class Flow(unittest.TestCase):
     def setUp(self):
+        for k, v in ORIG.items():
+            setattr(PG, k, v)
         self.d = tempfile.mkdtemp()
         PG.STATE = self.d
         self.closed = []
@@ -132,6 +135,50 @@ class Flow(unittest.TestCase):
         self.assertEqual(killed, [(11, 15)])
         self.assertTrue(any(l.startswith("KEPT orphan pid 22") for l in out))
         self.assertIn("pid 11", open(os.path.join(self.d, "handoffs.log")).read())
+
+    def _fleet_state(self, readable, registry, sessions):
+        """Run the real orphans() on a fake machine: no lsof, a temp HOME for the registry."""
+        PG.HOME = self.d
+        os.makedirs(os.path.join(self.d, ".zao"), exist_ok=True)
+        if registry is not None:
+            open(os.path.join(self.d, ".zao", "orchestrators.json"), "w").write(registry)
+        real = PG.subprocess.run
+        PG.subprocess.run = lambda *a, **k: type("R", (), {"stdout": "p1\nn" + os.path.join(self.d, "orca", "workspaces", "x")})()
+        try:
+            return PG.orphans({"terminals_readable": readable, "sessions": sessions})
+        finally:
+            PG.subprocess.run = real
+
+    def test_unreadable_orca_list_closes_nothing(self):
+        s = [{"pid": 5, "agent": "claude", "age_s": 9, "orphan": True, "abandoned": False, "handle": "term_x"}]
+        self.assertEqual(self._fleet_state(False, "{}", s), [])
+
+    def test_human_terminal_session_with_no_handle_is_never_closed(self):
+        s = [{"pid": 6, "agent": "claude", "age_s": 9, "orphan": True, "abandoned": False, "handle": None}]
+        self.assertEqual(self._fleet_state(True, "{}", s), [])
+
+    def test_unreadable_registry_closes_nothing(self):
+        s = [{"pid": 7, "agent": "claude", "age_s": 9, "orphan": True, "abandoned": True, "handle": "term_gone"}]
+        self.assertEqual(self._fleet_state(True, None, s), [])
+        self.assertEqual(self._fleet_state(True, "not json", s), [])
+
+    def test_abandoned_lane_in_a_readable_world_is_a_candidate(self):
+        s = [{"pid": 8, "agent": "claude", "age_s": 9, "orphan": True, "abandoned": True, "handle": "term_gone"}]
+        out = self._fleet_state(True, "{}", s)
+        self.assertEqual([o["pid"] for o in out], [8])
+        self.assertTrue(out[0]["safe_to_close"])
+
+    def test_fleet_count_skips_native_host_and_codex_helpers(self):
+        ld = importlib.machinery.SourceFileLoader("fc", os.path.join(HERE, "fleet-count"))
+        fc = importlib.util.module_from_spec(importlib.util.spec_from_loader("fc", ld))
+        ld.exec_module(fc)
+        ps = ("  1 01:00 100 /Users/z/.local/bin/claude --chrome-native-host\n"
+              "  2 01:00 100 claude --plugin-dir x\n"
+              "  3 01:00 100 /x/bin/codex-code-mod serve\n"
+              "  4 01:00 100 codex --no-daemon\n")
+        fc.sh = lambda a, timeout=30: ps if a[0] == "ps" and "-axo" in a else "ORCA_TERMINAL_HANDLE=term_aa-11"
+        got = sorted((s["pid"], s["agent"]) for s in fc.sessions())
+        self.assertEqual(got, [(2, "claude"), (4, "codex")])
 
     def test_dry_run_kills_nothing(self):
         PG.orphans = lambda d: [{"pid": 11, "agent": "claude", "cwd": "/w", "age_s": 9, "safe_to_close": True}]
