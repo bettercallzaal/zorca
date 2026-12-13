@@ -110,3 +110,7 @@ Source: Zaal, Max chat, 19:09 Fri 11 Dec 2026, "let's turn it on" (Agent orders 
 - Make a small undoable tweak to your own tick and check prompts.
 
 Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain acts, keys or secrets, settings outside this list, and adding anything new to this list. Reassigning a row overrides "write only your own rows" for reassignment only: change the Agent field and log it, nothing else on that row.
+
+## Order maker and one watchdog (ORD-2237)
+
+New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull work from the TODAY view first, then BACKLOG oldest first. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.

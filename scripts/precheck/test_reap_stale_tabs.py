@@ -68,6 +68,27 @@ def run_cli(orca, argv_tail):
 
 
 class ReapStaleTabsTests(unittest.TestCase):
+    def test_run_orca_decodes_utf8_on_every_host(self):
+        # ORD-2084: on Windows the default decode is cp1252 and crashed on UTF-8 titles.
+        seen = {}
+
+        class Proc:
+            returncode = 0
+            stdout = "{}"
+
+        def fake_run(argv, **kwargs):
+            seen.update(kwargs)
+            return Proc()
+
+        real = rst.subprocess.run
+        rst.subprocess.run = fake_run
+        try:
+            self.assertEqual(rst.run_orca(["terminal", "list", "--json"]), (0, "{}"))
+        finally:
+            rst.subprocess.run = real
+        self.assertEqual(seen.get("encoding"), "utf-8")
+        self.assertEqual(seen.get("errors"), "replace")
+
     def test_requires_explicit_title_filter(self):
         orca = FakeOrca([])
         code, out = run_cli(orca, [])
