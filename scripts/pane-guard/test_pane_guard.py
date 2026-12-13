@@ -149,6 +149,13 @@ class Flow(unittest.TestCase):
         finally:
             PG.subprocess.run = real
 
+    def test_under_is_a_path_boundary_not_a_string_prefix(self):
+        root = os.path.join(self.d, "orca", "workspaces")
+        for sub in ("x", "x/y", ""):
+            self.assertTrue(PG.under(os.path.join(root, sub), root), sub)
+        for sib in (root + "-archive", root + "-old/x", os.path.join(self.d, "orca"), "", "/"):
+            self.assertFalse(PG.under(sib, root), sib)
+
     def test_unreadable_orca_list_closes_nothing(self):
         s = [{"pid": 5, "agent": "claude", "age_s": 9, "orphan": True, "abandoned": False, "handle": "term_x"}]
         self.assertEqual(self._fleet_state(False, "{}", s), [])

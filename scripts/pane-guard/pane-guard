@@ -118,6 +118,15 @@ def write_count(d):
     os.replace(tmp, os.path.join(STATE, "count.json"))
 
 
+def under(path, root):
+    """True only when path is root or a descendant of it. A string prefix is not enough:
+    ~/orca/workspaces-archive starts with ~/orca/workspaces but is a sibling."""
+    if not path:
+        return False
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
 def orphans(d):
     """Claude and Codex sessions with no Orca lane, oldest first. Only ones whose working folder is under
     ~/orca/workspaces and not in the orchestrator registry are ever closed (zao-reap lesson, 29 Aug 2026)."""
@@ -137,7 +146,7 @@ def orphans(d):
         cwd = subprocess.run(["lsof", "-a", "-p", str(s["pid"]), "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
         m = re.search(r"\nn(.+)", cwd)
         s["cwd"] = m.group(1) if m else ""
-        s["safe_to_close"] = s["cwd"].startswith(os.path.join(HOME, "orca", "workspaces")) and s["cwd"] not in reg_text
+        s["safe_to_close"] = under(s["cwd"], os.path.join(HOME, "orca", "workspaces")) and s["cwd"] not in reg_text
         out.append(s)
     return out
 
