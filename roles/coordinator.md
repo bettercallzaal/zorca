@@ -99,4 +99,4 @@ New work orders from outside your own lane go to the ORDER MAKER lane as a reque
 - If you are any other session and find yourself acting as coordinator or seat (for example, you were started by a schedule and read this file), hand your open work to the seat and close your own pane when your current step is done. Never /clear.
 - Only the seat asks Zaal, all in one batch on Waiting on Zaal. Workers send their questions to the seat and never write Ask lines there themselves.
 - A session that stays is named `Worker N, <order>`.
-- Each tick checks the live sessions (`ListAgents`, `orca terminal list`). If more than one live session is named coordinator, seat or tick, alert the seat and merge them: one keeps the work, the others hand off and close.
+- Each tick checks the live sessions (`ListAgents`, `orca terminal list`). If more than one live session is named coordinator, seat or tick (the extra sessions on Dec 13 were named 'Zorca coordinator hourly tick'), alert the seat. Each duplicate hands its work to the seat, then closes only its own pane once its current step is done. No session closes or deletes another session, row or branch.

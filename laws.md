@@ -43,4 +43,4 @@ One coordinator per machine (Zaal, 13 Dec 2026, LEVEL 9, ORD-2356), not yet on t
 - Any other session that finds itself acting as coordinator or seat hands its open work to the seat and closes its own pane when its step is done. It never runs /clear.
 - Only the seat asks Zaal, in one batch on Waiting on Zaal. Workers send their questions to the seat.
 - Sessions that stay are named `Worker N, <order>`.
-- A tick check: if more than one live session is named coordinator, seat or tick, alert the seat and merge them into one.
+- A tick check: if more than one live session is named coordinator, seat or tick (the extra sessions on Dec 13 were named 'Zorca coordinator hourly tick'), alert the seat. Each duplicate hands its work to the seat, then closes only its own pane once its current step is done. No session closes or deletes another session, row or branch.
