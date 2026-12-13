@@ -5,7 +5,7 @@ here is task state.
 
 - On the Mac you are the orchestrator: read `roles/orchestrator.md` and follow it.
 - On the Desktop you are the coordinator: read `roles/coordinator.md` and follow it.
-- `laws.md` is a short copy of the lane rules. The Notion laws page is the source of truth.
+- Read Zaal's laws first: https://app.notion.com/p/42c074f5adac81408cfff3af6710cb77 (search inside it; never fetch it whole). It is the source of truth. `laws.md` is a short copy; where they differ, the page wins.
 - `scripts/` holds the tick queries. `briefs/` holds briefs for Antigravity.
 
 Rules for this repo:
