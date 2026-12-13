@@ -25,6 +25,15 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - Hourly is the slowest allowed, and the heartbeat must survive a restart.
 - The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and grade the ones you did not author; keep going until the count is 0. Only three states may remain: CLEAN, being worked on, or on hold (Zaal, 7 Dec 2026, ORD-1837).
 
+## When idle (ORD-1884, Zaal Mon Dec 7)
+
+- Idle means no Urgent row and no Needs check row you can work. Then take the oldest Open row you can do, whatever its Agent field says, if it needs nothing only the other machine has (its files, Orca automations, a logged-in browser).
+- Skip a held row: a claim line in the last 2 hours, or Claimed or Doing with an edit in the last 2 hours.
+- Claim on the row itself before any work: Status Claimed, Claimed at from `date -u`, and a "[<who>] <time> claimed" line. Re-read it, and back off if another claim is newer.
+- A row whose Agent is the other machine: reassign it to yourself first (standing go list), with its Changes log line, then claim it.
+- Back burner means only the final pick waits on Zaal. Research and drafting run in the background; the decision is his.
+- Free graders and models first (Codex, the Desktop). No credits bought.
+
 ## Rules
 
 - Every status has one owner queue: see `owners.md`. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings. Run `scripts/row-stall.sql` and `scripts/watcher/pr-stall` each hourly tick and wake the owner of anything stalled (Zaal, 8 Dec 2026, ORD-1951).

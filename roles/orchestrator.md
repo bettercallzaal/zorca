@@ -35,6 +35,15 @@ hats plus backer names through ZID.
 - The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and send them to the grader; keep going until the count is 0. Then give each NEEDS_WORK PR an owner and a next step. Only three states may remain: CLEAN, being worked on, or on hold. Write the count by state on Waiting on Zaal once an hour while it is not 0 (Zaal, 7 Dec 2026, ORD-1837).
 - Older Urgent rows belong to the coordinator's board cleanup. Leave them.
 
+## When idle (ORD-1884, Zaal Mon Dec 7)
+
+- Idle means no Urgent row and no Needs check row you can work. Then take the oldest Open row you can do, whatever its Agent field says, if it needs nothing only the other machine has (its files, Orca automations, a logged-in browser).
+- Skip a held row: a claim line in the last 2 hours, or Claimed or Doing with an edit in the last 2 hours.
+- Claim on the row itself before any work: Status Claimed, Claimed at from `date -u`, and a "[<who>] <time> claimed" line. Re-read it, and back off if another claim is newer.
+- A row whose Agent is the other machine: reassign it to yourself first (standing go list), with its Changes log line, then claim it.
+- Back burner means only the final pick waits on Zaal. Research and drafting run in the background; the decision is his.
+- Free graders and models first (Codex, the Desktop). No credits bought.
+
 ## Quick answer (ORD-2177)
 
 Zaal answers from his phone with the one-tap select "Quick answer" on Agent orders. Every tick, run `scripts/quick-answers.sql` (agent name `Orca orchestrator`) and act on each row it returns:
