@@ -40,6 +40,6 @@ Order maker, one watchdog, today and backlog (Zaal, 12 Dec 2026, ORD-2237 Q1, Q2
 No cap, 60-minute stall release (Zaal, 23:29 12 Dec 2026, ORD-2232), not yet on the laws page:
 
 - There is no limit on orders in progress per machine. Workers take as many as they can actually work in parallel. The earlier cap of 3 is removed.
-- Any order in Doing or Claimed with no edit for 60 minutes goes back to Open with one line saying why. The watchdog does this around the clock, so nothing sits claimed and abandoned. This is a release to Open, never a close for age.
+- Any order in Doing or Claimed with no edit for 60 minutes goes back to Open with one line saying why. Until the watchdog is running, the current watchers and each lane's own tick do this; from the day the watchdog runs, it does this around the clock. This is a release to Open, never a close for age.
 - Machine load still matters: if a machine is overloaded (Mac load high), add workers only while it stays responsive.
-- Every worker lane on the Mac and the Desktop follows this now.
+- Every worker lane on the Mac and the Desktop follows this rule.
