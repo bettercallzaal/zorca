@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""zorca grader: the Desktop's grade queue, by gh only (ORD-2229).
+
+Zaal, 18:18 Sat 12 Dec 2026: "can't the Desktop just use gh commands?" So no SSH
+key goes into a GitHub secret (replaces the ORD-1651 and ORD-1761 plan). Each
+Desktop heartbeat runs this first, then grades every "grade" entry it lists.
+
+READ ONLY. It reads GitHub through the signed-in gh CLI and nothing else. It
+grades nothing, posts nothing, writes no file and never prints a comment body.
+
+What it does:
+  1. Lists open PRs with scripts/watcher/pr-stall's own gather and classify, at
+     age 0, so a PR counts the moment it opens. Drafts and HOLD titles are left
+     out by pr-stall.
+  2. Keeps WAITING_ON_GRADE (no verdict) and NEEDS_REGRADE (the latest verdict
+     names another head).
+  3. Splits them by author lane. The author never grades its own change:
+       mac    -> the Desktop grades it ("grade")
+       desktop-> sent to the Mac ("to_mac"), never graded here
+       unknown-> "ask": no lane could be read, so a human or the Mac decides
+     Desktop lane: branch starts with "desktop/", or the body has
+     "Author lane: Desktop", or "[Desktop coordinator". Mac lane: branch starts
+     with "mac/", or the body has "Author lane: Mac", "Orca orchestrator" or
+     "[Mac". Both found -> "ask".
+  4. Counts verdict comments in the last 24 hours. 3 or more -> "capped" (a
+     fourth needs a human, zao-evaluate Step 0.5).
+
+Output, JSON on stdout:
+  {"checked": N, "grade": [...], "to_mac": [...], "ask": [...], "capped": [...],
+   "unreadable": [...]}
+  each entry: {repo, number, title, state, head (full 40), lane, verdicts_24h}
+
+Exit codes: 0 = nothing for the Desktop to grade. 1 = at least one "grade"
+entry. 2 = could not run (pr-stall could not gather, or every PR unreadable).
+"""
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PR_STALL = os.path.join(HERE, "..", "watcher", "pr-stall")
+LANE_TIMEOUT = 45
+CAP = 3
+WINDOW = datetime.timedelta(hours=24)
+
+DESKTOP_BODY = re.compile(r"Author lane:\s*Desktop|\[Desktop coordinator", re.IGNORECASE)
+MAC_BODY = re.compile(r"Author lane:\s*Mac|Orca orchestrator|\[Mac\b", re.IGNORECASE)
+
+
+def load_pr_stall():
+    loader = importlib.machinery.SourceFileLoader("pr_stall", PR_STALL)
+    spec = importlib.util.spec_from_loader("pr_stall", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def lane_of(branch, body):
+    branch = (branch or "").lower()
+    body = body or ""
+    desk = branch.startswith("desktop/") or bool(DESKTOP_BODY.search(body))
+    mac = branch.startswith("mac/") or bool(MAC_BODY.search(body))
+    if desk and not mac:
+        return "desktop"
+    if mac and not desk:
+        return "mac"
+    return "unknown"
+
+
+def verdicts_24h(ps, comments, now):
+    n = 0
+    for c in comments or []:
+        if not isinstance(c, dict) or ps.parse_verdict(c.get("body")) is None:
+            continue
+        t = ps.parse_time(c.get("createdAt") or "")
+        if t is not None and now - t <= WINDOW:
+            n += 1
+    return n
+
+
+def lane_fields(run, repo, num):
+    cmd = ["gh", "pr", "view", str(num), "--repo", repo, "--json", "headRefName,body"]
+    try:
+        rc, out = run(cmd, LANE_TIMEOUT)
+        if rc != 0:
+            return None
+        data = json.loads(out)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def build(ps, prs, now, run):
+    res = {"checked": len(prs), "grade": [], "to_mac": [], "ask": [], "capped": [], "unreadable": []}
+    for pr in prs:
+        repo, num = ps.repo_of(pr), pr.get("number")
+        if pr.get("_error") or not repo or not isinstance(num, int):
+            res["unreadable"].append({"repo": repo, "number": num, "reason": pr.get("_error") or "no repo or number"})
+            continue
+        try:
+            flag = ps.classify(pr, now, -1.0)
+        except ValueError as e:
+            res["unreadable"].append({"repo": repo, "number": num, "reason": str(e)})
+            continue
+        if not flag or flag["state"] not in (ps.WAITING_ON_GRADE, ps.NEEDS_REGRADE):
+            continue
+        if "headRefName" in pr or "body" in pr:
+            extra = pr
+        else:
+            extra = lane_fields(run, repo, num)
+        if extra is None:
+            res["unreadable"].append({"repo": repo, "number": num, "reason": "lane fields unreadable"})
+            continue
+        entry = {"repo": repo, "number": num, "title": flag["title"], "state": flag["state"],
+                 "head": (pr.get("headRefOid") or "").lower(),
+                 "lane": lane_of(extra.get("headRefName"), extra.get("body")),
+                 "verdicts_24h": verdicts_24h(ps, pr.get("comments"), now)}
+        if entry["verdicts_24h"] >= CAP:
+            res["capped"].append(entry)
+        elif entry["lane"] == "mac":
+            res["grade"].append(entry)
+        elif entry["lane"] == "desktop":
+            res["to_mac"].append(entry)
+        else:
+            res["ask"].append(entry)
+    return res
+
+
+def main(argv=None, run=None, which=None, now=None, out=None, err=None):
+    out = out or sys.stdout
+    err = err or sys.stderr
+    for stream in (out, err):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    ps = load_pr_stall()
+    run = run or ps.real_run
+    which = which or shutil.which
+    ap = argparse.ArgumentParser(prog="grade-queue", description="list open PRs the Desktop must grade (read only)")
+    ap.add_argument("--owner", action="append", default=None)
+    ap.add_argument("--from-json", default=None, help="read PR objects from this file instead of gh")
+    ap.add_argument("--now", default=None, help="ISO time to use as the clock (for tests)")
+    args = ap.parse_args(argv)
+    try:
+        clock = ps.parse_time(args.now) if args.now else (now or datetime.datetime.now(datetime.timezone.utc))
+        if clock is None:
+            raise ps.CannotRun("--now is not an ISO time")
+        if args.from_json:
+            try:
+                with open(args.from_json, encoding="utf-8") as f:
+                    prs = json.load(f)
+            except (OSError, ValueError) as e:
+                raise ps.CannotRun("cannot read --from-json: %s" % type(e).__name__)
+            if not isinstance(prs, list) or not all(isinstance(p, dict) for p in prs):
+                raise ps.CannotRun("--from-json must hold a list of PR objects")
+        else:
+            prs = ps.gather(args.owner or ps.DEFAULT_OWNERS, run, which)
+        if not prs:
+            raise ps.CannotRun("no open pull requests found; an empty result is not a clean bill")
+        res = build(ps, prs, clock, run)
+        if len(res["unreadable"]) == len(prs):
+            raise ps.CannotRun("every pull request was unreadable")
+    except ps.CannotRun as e:
+        err.write("grade-queue: %s\n" % e)
+        return 2
+    json.dump(res, out)
+    out.write("\n")
+    return 1 if res["grade"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
