@@ -12,7 +12,11 @@ Endpoints:
   GET /health       {"ok": true, "ts_ip": "..."}
 
 Usage:
-  gui/tailscale-dashboard.py [--host IP] [--port 8787] [--no-gh] [--render-once OUT]
+  gui/tailscale-dashboard.py [--host IP] [--port 8787] [--no-gh] [--render-once OUT] [--local mac|desktop]
+
+Run on the Mac (default), it lists local panes as the Mac and reaches the Desktop
+through ORCA_ENVIRONMENT=desktop. Run on the Desktop with --local desktop, it lists
+local panes as the Desktop and reaches the Mac through ORCA_ENVIRONMENT=mac.
 """
 import argparse
 import datetime
@@ -96,7 +100,8 @@ def which_bin(name, fallback=None):
 def run_cmd(args, env=None, timeout=12):
     try:
         proc = subprocess.run(
-            list(args), capture_output=True, text=True, timeout=timeout, env=env
+            list(args), capture_output=True, text=True, timeout=timeout, env=env,
+            encoding="utf-8", errors="replace",
         )
         return proc.returncode, proc.stdout, proc.stderr
     except Exception as err:
@@ -396,7 +401,10 @@ def compute_alerts(mac, desktop, sys_info, prs):
 
 
 class StateCache:
-    def __init__(self, enable_gh=True, run=run_cmd):
+    def __init__(self, enable_gh=True, run=run_cmd, local="mac"):
+        if local not in ("mac", "desktop"):
+            raise ValueError("local must be mac or desktop")
+        self.local = local
         self.enable_gh = enable_gh
         self.run = run
         self._lock = threading.Lock()
@@ -448,8 +456,12 @@ class StateCache:
 
     def snapshot(self, sync_gh=False, force_gh=False, now=None):
         now = now or datetime.datetime.now()
-        mac = collect_orca_host(None, self.run)
-        desktop = collect_orca_host("desktop", self.run)
+        if self.local == "desktop":
+            mac = collect_orca_host("mac", self.run)
+            desktop = collect_orca_host(None, self.run)
+        else:
+            mac = collect_orca_host(None, self.run)
+            desktop = collect_orca_host("desktop", self.run)
         sys_info = collect_disk_and_status(run=self.run)
         gh_info = self.get_gh(sync=sync_gh, force=force_gh)
 
@@ -1002,10 +1014,12 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-gh", action="store_true", help="Skip GitHub PR polling")
     parser.add_argument("--render-once", default=None, help="Render HTML to file and exit")
+    parser.add_argument("--local", choices=("mac", "desktop"), default="mac",
+                        help="Which machine this host is (default: mac)")
     args = parser.parse_args(argv)
 
     ts_ip = args.host or detect_tailscale_ip()
-    cache = StateCache(enable_gh=not args.no_gh)
+    cache = StateCache(enable_gh=not args.no_gh, local=args.local)
 
     if args.render_once:
         snap = cache.snapshot(sync_gh=not args.no_gh)

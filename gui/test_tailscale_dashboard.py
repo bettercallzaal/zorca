@@ -96,6 +96,39 @@ class TailscaleDashboardTests(unittest.TestCase):
         self.assertNotIn("<script>alert(1)</script>", page)
         self.assertIn("Offline / unreachable", page)
 
+    def test_desktop_host_lists_local_as_desktop_and_reaches_mac_by_env(self):
+        seen = []
+
+        def runner(args, env=None, timeout=12):
+            target = (env or {}).get("ORCA_ENVIRONMENT")
+            if "terminal" in args and "list" in args:
+                seen.append(target)
+                if target == "mac":
+                    return 1, "", "mac offline"
+                terms = [{"handle": "term_9", "title": "Desktop seat", "preview": "[WORKING] seat ctx 12% week 30%"}]
+                return 0, json.dumps({"result": {"terminals": terms}}), ""
+            if "automations" in args:
+                return 0, json.dumps({"result": {"automations": []}}), ""
+            if args[0] == "df":
+                return 0, "Filesystem 1024-blocks Used Available Capacity\nC: 100 50 50 50%\n", ""
+            return 1, "", "unhandled"
+
+        cache = td.StateCache(enable_gh=False, run=runner, local="desktop")
+        snap = cache.snapshot(sync_gh=False, now=datetime.datetime(2026, 12, 13, 16, 0, 0))
+        self.assertIn("mac", seen)
+        self.assertNotIn("desktop", seen)
+        self.assertFalse(snap["mac"]["reachable"])
+        self.assertTrue(snap["desktop"]["reachable"])
+        self.assertEqual(snap["desktop"]["panes"][0]["title"], "Desktop seat")
+        with self.assertRaises(ValueError):
+            td.StateCache(enable_gh=False, run=runner, local="laptop")
+
+    def test_run_cmd_decodes_child_output_as_utf8(self):
+        code, out, _ = td.run_cmd([sys.executable, "-c",
+                                   "import sys; sys.stdout.buffer.write('\\u2588 ok'.encode('utf-8'))"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "\u2588 ok")
+
     def test_strict_ready_gate_rejects_stale_sha_noci_and_unknown_mergeable(self):
         head = "4c05a37e4d638b334e0e6598a0e9968019141620"
         old_head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
