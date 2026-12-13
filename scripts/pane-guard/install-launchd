@@ -1,0 +1,20 @@
+#!/bin/sh
+# Copy the graded pane-guard to ~/.zao/pane-guard and load its two launchd jobs.
+# Safe to rerun. Reboot: LaunchAgents load again at login (RunAtLoad), nothing else to do.
+# Also loads zao-mem-watch (disk, swap, rss alerts; notify only) from the dotfiles plist.
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+D="$HOME/.zao/pane-guard"; LA="$HOME/Library/LaunchAgents"
+mkdir -p "$D" "$HOME/.zao/mem-watch" "$LA"
+cp "$HERE/pane-guard" "$D/pane-guard"; chmod 755 "$D/pane-guard"
+shasum -a 256 "$D/pane-guard" > "$D/installed.sha256"
+for j in reap mem; do
+  cp "$HERE/com.zao.pane-guard-$j.plist" "$LA/"
+  launchctl bootout "gui/$(id -u)/com.zao.pane-guard-$j" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$LA/com.zao.pane-guard-$j.plist"
+done
+if [ -f "$HOME/zaal-dotfiles/launchd/com.zao.mem-watch.plist" ] && [ ! -f "$LA/com.zao.mem-watch.plist" ]; then
+  cp "$HOME/zaal-dotfiles/launchd/com.zao.mem-watch.plist" "$LA/"
+  launchctl bootstrap "gui/$(id -u)" "$LA/com.zao.mem-watch.plist"
+fi
+launchctl list | grep -E 'com.zao.(pane-guard|mem-watch)'
