@@ -58,8 +58,20 @@ def orca_bin():
 
 
 def run_orca(args):
-    """Run orca with args. Returns (exit_code, stdout)."""
-    proc = subprocess.run([orca_bin()] + list(args), capture_output=True, text=True, timeout=30)
+    """Run orca with args. Returns (exit_code, stdout).
+
+    orca prints UTF-8 (pane titles can hold any character). Decode it as UTF-8 on every
+    host: on Windows the default is cp1252, which crashed on a title with a non-cp1252
+    character unless PYTHONUTF8=1 was set (ORD-2084).
+    """
+    proc = subprocess.run(
+        [orca_bin()] + list(args),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
     return proc.returncode, proc.stdout
 
 
