@@ -1,0 +1,21 @@
+#!/bin/bash
+# rename-lanes: name every Orca tab and workspace for what it does and how often (Zaal, 13 Dec 2026, ORD-2276).
+# Display names only. Closes nothing, sends nothing to any pane. Safe to rerun.
+t() { orca terminal rename --terminal "$1" --title "$2" >/dev/null && echo "tab: $2"; }
+w() { orca worktree set --worktree "$1" --display-name "$2" >/dev/null && echo "workspace: $2"; }
+t term_c29b7e48-c2d7-4403-9096-c1162ccae209 "Urgent check, 5 min"
+t term_7cbcc66b-8bad-4129-811a-6740b933215e "Board watcher, 15 min, read-only"
+t term_a4bd3b8d-6677-4d7a-9c64-a4cf5d8a0d73 "Fix lane: pane guard + layout"
+t term_bd3d0000-962d-4064-8b22-23ce74fc9837 "Grader (Codex)"
+t term_f350d2cf-ce6a-4b08-a18a-0575ec182077 "Stall watchdog, 10 min"
+t term_a18bdbc8-51f1-49c4-af60-a1fb1440cd8b "Tick, 20 min: claims Open rows"
+t term_67a84790-3f04-4722-96b6-f7ac08e5010c "Cleanup bot, hourly"
+t term_a229418e-b667-478f-99f1-93843b350d74 "Finance deep dive, one-off"
+t term_e7178a35-90cd-46c4-94cf-700dafebcde6 "Paragraph drafts lane"
+w "id:c5f3e87f-7b91-4d71-9eda-be992dce16be::/Users/zaalpanthaki/orca/workspaces/zorca/zorca" "Mac orchestrator"
+w "id:c5f3e87f-7b91-4d71-9eda-be992dce16be::/Users/zaalpanthaki/orca/zorca" "Cleanup bot, hourly"
+w "path:/Users/zaalpanthaki/orca/workspaces/zorca/ZM-Max-Claude-Watch" "Board watcher, 15 min, read-only"
+w "path:/Users/zaalpanthaki/orca/workspaces/finance-hq/finance-3" "Finance lane"
+w "path:/Users/zaalpanthaki/Documents/repos/zaoonparagraph" "Paragraph drafts lane"
+w "path:/Users/zaalpanthaki/orca/workspaces/zao-hats/builder-hats" "Claim gas check, idle since Dec 2"
+w "id:ceb50769-02a8-49e9-ac7b-74bddadbc40a::/Users/zaalpanthaki/Documents/ZAO OS V1" "Quidli research, PR 3693 merged"

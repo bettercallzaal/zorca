@@ -92,6 +92,8 @@ Zaal's words: "move all to be children of the main orchestrator when we make new
 - Each tick, write the ORD numbers of your rows that are Done or Needs check to `~/.zao/pane-guard/done-ords.txt` (one per line, replace the file). That is how the reaper knows a lane is finished.
 - `com.zao.pane-guard-mem` (every minute) stops new panes at 85 percent memory used, closes the oldest idle panes and pings Zaal; it lifts the stop at 80 percent.
 - Never close a pane yourself with live work in it. Orchestrator, watcher, grader and coordinator panes are never closed for idleness.
+- Naming (Zaal, 13 Dec 2026): every new lane, tab and workspace is named `<what it does>, <how often>` in about 30 characters or fewer, for example `Urgent check, 5 min` or `Board watcher, 15 min, read-only`. Read what it actually runs before naming it. Name it when you open it (`orca worktree set --display-name`, `orca terminal rename`). Never close or delete a workspace to tidy up: an idle one with no live order behind it goes on the Result for Zaal.
+- Loops and multi-line shell never go inline: put them in a script under `scripts/` and run it by path, also under Monitor (`scripts/watch-prs`, `scripts/rename-lanes`).
 - Code and tests: `scripts/pane-guard/`. Load or reload with `scripts/pane-guard/install-launchd`.
 
 ## Naming panes
