@@ -29,3 +29,10 @@ No orphan states (Zaal, 8 Dec 2026, ORD-1951), not yet on the laws page. Full ta
 - Every status has exactly one agent queue that picks it up. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings.
 - Rows and PRs that sit in one state too long raise a stall alarm. It wakes the owner, or adds one line to Waiting on Zaal when the owner is Zaal.
 - A scheduled run never starts a step that needs a click at the Mac. That step goes straight to Waiting on Zaal as one line with a link.
+
+Order maker, one watchdog, today and backlog (Zaal, 12 Dec 2026, ORD-2237 Q1, Q2, Q4, Q5), not yet on the laws page:
+
+- New orders are made in one place: the ORDER MAKER lane. Max chat, Mac and Desktop lanes, watchers, Muse, Hermes and the CRM router send it a request and stop filing orders directly. It checks for an existing order first (fold in, never duplicate), merges duplicates, writes the order complete (who, what, done-when), sizes it, picks one owner machine and respects the cap of 3 in progress. It runs on the VPS if Claude Code is signed in there, else on the Mac, and reports requests in, orders made, merged and refused in the morning brief.
+- One WATCHDOG on the live board, every 10 minutes around the clock, replaces Claude Watch, Codex Watch and the Antigravity watcher. It flags stalls on the day page and pages Telegram at most once an hour, only for a blocked basic or security.
+- Agent orders gets two views: TODAY (created in the last 24 hours, or Urgent, or touched by a worker today) and BACKLOG (everything else). Workers pull from TODAY first, then BACKLOG oldest first. Nothing is closed for age.
+- Max chat only talks with Zaal and sends requests to the order maker. It runs no board queries or checks, except reading what it needs to answer him.
