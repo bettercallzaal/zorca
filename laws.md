@@ -28,4 +28,7 @@ No orphan states (Zaal, 8 Dec 2026, ORD-1951), not yet on the laws page. Full ta
 
 - Every status has exactly one agent queue that picks it up. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings.
 - Rows and PRs that sit in one state too long raise a stall alarm. It wakes the owner, or adds one line to Waiting on Zaal when the owner is Zaal.
+- Cap per machine (Zaal 21:22 Sat 12 Dec 2026, ORD-2232): at most 3 rows in Doing or Claimed per machine (Mac, Desktop). Finish, or hand a row back to Open with a one-line reason, before claiming another. Standing worker lanes hold one row each.
+- Stall flag (ORD-2232): a Doing row with no edit for 60 minutes gets one line on the day page (row, machine, last step); the watchdog re-wakes it.
+- Qwen panes (ORD-2232, Zaal's go, once the Desktop runs Ollama plus Qwen): cheap simple work (sorting rows, checking links, live checks, first drafts) may run in Orca panes on local Qwen. Hard coding and grading stay on Claude or Codex. Private data stays local. Hermes is only the Telegram voice.
 - A scheduled run never starts a step that needs a click at the Mac. That step goes straight to Waiting on Zaal as one line with a link.
