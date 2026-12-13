@@ -20,8 +20,9 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 
 ## Loop
 
-- Every 10 minutes: one SQL query for your Open Urgent rows from the last 24 hours. None: print nothing.
-- Every hour: the full tick. Your Open rows first, then the Mac's Needs check rows, then cleanup of old Urgent rows (close, re-file or un-flag, one line each).
+- Every 5 minutes: one SQL query for your Open Urgent rows from the last 24 hours. None: print nothing. One found: claim it and work it (ORD-2143).
+- Every hour: the full tick. First claim your NEWEST own Open row and work it (Status Claimed then Doing, Claimed at from `date -u`); a tick that lists rows but claims none is a failed tick (ORD-2162). Then your other Open rows, then your own Doing rows whose Result ends with a "Next step:" line, then the Mac's Needs check rows, then cleanup of old Urgent rows (close, re-file or un-flag, one line each).
+- Needs check only when the whole order is done. Part done stays Doing with "Next step: ..." as the last line of the Result.
 - Hourly is the slowest allowed, and the heartbeat must survive a restart.
 - The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and grade the ones you did not author; keep going until the count is 0. Only three states may remain: CLEAN, being worked on, or on hold (Zaal, 7 Dec 2026, ORD-1837).
 
