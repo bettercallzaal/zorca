@@ -15,11 +15,31 @@ IMan files a row in Agent orders with:
 - Who: `IMan + agent`
 - Details: for OPEN, the lane's brief (repo, goal, done-when). For CLOSE, nothing more is needed.
 
+Who may file: only IMan or Zaal. Before acting on a row, read who created it (the
+row's page info in Notion). Anyone else: set the row Blocked with "not filed by IMan
+or Zaal" and do nothing more.
+
+## The query
+
 Every tick, run `scripts/iman-lanes.sql` and act on each row it returns, oldest first.
+It returns up to 20 rows per tick; any more come on the next tick.
+
+Fields it reads, all on Agent orders:
+
+- `Order ID`: the row's number (ORD-n), for Result lines.
+- `Order`: the title, which starts `[IMan] OPEN LANE: ` or `[IMan] CLOSE LANE: `.
+- `Status`: it returns only `Open` rows, so a row this tick claimed is never picked again.
+- `Agent`, `Kind`, `Who`: must be `Desktop coordinator`, `Lane` and `IMan + agent`.
+- `Created`: the row's creation time, for oldest first.
+- `url`: the row's page link, to write Result and read who created it.
+
+`Done`, `Archived` and `Blocked` are Status values, not fields.
 
 ## OPEN LANE
 
-1. Count the IMan lanes open now (panes named `iman <name>`). At 3 already, set the
+1. If a pane named `iman <name>` is already open, set the row Blocked with "lane
+   already open" and stop. Never open a second pane for one name.
+   Count the IMan lanes open now (panes named `iman <name>`). At 3 already, set the
    row Blocked with "3 IMan lanes already open: close one first" and stop.
 2. Claim the row (Status Claimed, Claimed at from `date -u`).
 3. Open a new Orca pane named `iman <name>` with the row's Details as its brief, plus
@@ -29,14 +49,20 @@ Every tick, run `scripts/iman-lanes.sql` and act on each row it returns, oldest 
 ## CLOSE LANE
 
 1. Find the pane `iman <name>`. None: set the row Done with "no open lane by that name".
-2. Tell the pane to finish its current step, push its branch, and write one handoff
+2. Claim the row (Status Claimed, Claimed at from `date -u`).
+3. Tell the pane to finish its current step, push its branch, and write one handoff
    line (branch, last commit, what is left).
-3. Copy that handoff line into Result, then close the pane. Never /clear.
-4. Set the CLOSE row Done and the matching OPEN row Done, each with the handoff line.
+4. Copy that handoff line into Result, then close the pane. Never /clear.
+5. Set the CLOSE row Done and the matching OPEN row Done, each with the handoff line.
 
 ## Limits for every IMan lane
 
 - At most 3 IMan lanes open at once.
-- New branches only. Never push to main, never force-push. PRs go through the normal grade.
+- Pushes only to a new branch named `iman/<name>`, in the one repo the brief names, and
+  only in the bettercallzaal or ZAODEVZ GitHub accounts. Never push to main, never
+  force-push. PRs go through the normal grade, and merges stay with Zaal.
 - No sends, posts, merges, spends, deletes, onchain acts or keys. Those stay with Zaal (Tier C).
-- A lane brief that asks for any of those: set the row Blocked with the reason, do not open it.
+- No message to IMan, from the lane or the coordinator, without Zaal's go. Report on
+  the row only.
+- A lane brief that asks for any of those, or names no repo: set the row Blocked with
+  the reason, do not open it.
