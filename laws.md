@@ -36,3 +36,11 @@ Order maker, one watchdog, today and backlog (Zaal, 12 Dec 2026, ORD-2237 Q1, Q2
 - One WATCHDOG on the live board, every 10 minutes around the clock, replaces Claude Watch, Codex Watch and the Antigravity watcher from the day it is running (date set by Zaal); until then the current watchers and scripts stay in force. It flags stalls on the day page and pages Telegram at most once an hour, only for a blocked basic or security.
 - Agent orders gets two views: TODAY (created in the last 24 hours, or Urgent and not closed, or Status changed in the last 24 hours; UTC) and BACKLOG (everything else). Workers pull from TODAY first, then BACKLOG oldest first. TODAY is the pull view; the 10-minute Urgent alarm query in orchestrator.md stays as it is. Nothing is closed for age.
 - Max chat only talks with Zaal and sends requests to the order maker. It runs no board queries or checks, except reading what it needs to answer him.
+
+One coordinator per machine (Zaal, 13 Dec 2026, LEVEL 9, ORD-2356), not yet on the laws page:
+
+- Each machine has one coordinator: the seat. A scheduled tick runs inside the seat's own session, never as a new session started by an automation.
+- Any other session that finds itself acting as coordinator or seat hands its open work to the seat and closes its own pane when its step is done. It never runs /clear.
+- Only the seat asks Zaal, in one batch on Waiting on Zaal. Workers send their questions to the seat.
+- Sessions that stay are named `Worker N, <order>`.
+- A tick check: if more than one live session is named coordinator, seat or tick, alert the seat and merge them into one.
