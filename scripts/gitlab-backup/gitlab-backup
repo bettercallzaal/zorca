@@ -39,7 +39,11 @@ for org in "${ORGS[@]}"; do
     d="$WORK/$slug.git"
     if [ -d "$d" ]; then
       git -C "$d" remote update --prune >/dev/null 2>&1 || { fail=$((fail+1)); echo "FAILED $slug (fetch)" >&2; continue; }
+    elif [ -e "$d" ] || [ -L "$d" ]; then
+      # exists but is not a directory: never clone over it, never delete it
+      fail=$((fail+1)); echo "FAILED $slug (path exists and is not a directory: $d)" >&2; continue
     else
+      # $d did not exist before this clone, so a leftover partial dir is ours to remove
       gh repo clone "$org/$name" "$d" -- --mirror >/dev/null 2>&1 || { rm -rf "$d"; fail=$((fail+1)); echo "FAILED $slug (clone)" >&2; continue; }
     fi
     # token via environment config, not argv, so ps cannot show it
