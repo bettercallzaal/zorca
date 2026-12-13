@@ -10,13 +10,13 @@ DRY=0; [ "${1:-}" = "--dry-run" ] && DRY=1
 GROUP_PATH="${GITLAB_GROUP:-zao-creatorz}"   # confirm the group path slug on first run; display name is ZAO CreatorZ
 ORGS=(bettercallzaal ZAODEVZ)
 WORK="${GITLAB_BACKUP_DIR:-$HOME/.zao/gitlab-backup}"
-mkdir -p "$WORK"
 total=0; ok=0; fail=0
 api() { # api METHOD PATH [curl args]; token goes in via a stdin config, never argv
   local m="$1" p="$2"; shift 2
   printf 'header = "PRIVATE-TOKEN: %s"\n' "$TOKEN" | curl -fsS -K - -X "$m" "$@" "https://gitlab.com/api/v4/$p"
 }
 if [ "$DRY" = 0 ]; then
+  mkdir -p "$WORK"   # only a real run touches disk; --dry-run creates nothing
   TOKEN="$(security find-generic-password -s gitlab-backup-token -w 2>/dev/null || true)"
   [ -n "$TOKEN" ] || { echo "UNKNOWN: no gitlab-backup-token in keychain; Zaal must add it" >&2; exit 2; }
   GID="$(api GET "groups/$(jq -rn --arg p "$GROUP_PATH" '$p|@uri')" | jq -r .id)" || GID=""
