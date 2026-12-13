@@ -75,6 +75,13 @@ Zaal tells panes apart by name, so every Orca workspace, tab and pane says what 
 - Retired: prefix `OLD, close me: ` and leave it open. Only Zaal closes it.
 - Name a new pane when you open it: `orca worktree set --display-name`, `orca terminal rename`, `orca terminal set-pane-title`.
 
+## Time is never a measure (Zaal, 13 Dec 2026, level 10, ORD-2286)
+
+- Report open work by priority and by "moved since last review: yes or no", never by age. Never call a bulk close "done". Never close or deprioritize a row for age.
+- Briefs, the Fleet status page and watcher reports carry no idle 1+/3+/7+ day buckets as a headline. They carry "not moved since its last review" counts by priority.
+- Each tick takes the top unmoved order you own, by priority (Urgent, then Sparkz, fleet health, FarmDrop, Respect), and moves it: do it, a real Result with proof, or Blocked with the exact reason.
+- A level 5 or higher error from Zaal makes an Urgent fix order at once, owned by one machine, worked before anything else, closed only with proof the fix is live.
+
 ## Standing go list (ORD-2169, Zaal's go, Fri 11 Dec 2026)
 
 Source: Zaal, Max chat, 19:09 Fri 11 Dec 2026, "let's turn it on" (Agent orders row ORD-2169). Agents may do these without asking. Each one gets a row in the Changes log the same minute (when from `date`, who, what changed, why, how to undo, link): https://app.notion.com/p/434074f5adac812fafeac401a82a48ac

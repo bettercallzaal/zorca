@@ -34,7 +34,7 @@ Run by an Orca automation, hourly at the slowest. One run does a bounded batch
 (20 rows at most), then stops. Read rows by SQL with a cut of the long columns;
 never fetch a whole page to decide.
 
-1. **Needs check rows, oldest first.** For each, run the live check its Result
+1. **Needs check rows, by priority (Urgent first), never by age.** For each, run the live check its Result
    names: `gh pr view` for a PR, a fetch of the page, a read of the file. Write
    the dated check line saying what you read. Set Done only when every claim in
    the Result checked out live AND the row then has its 2 dated check lines
