@@ -88,3 +88,11 @@ Source: Zaal, Max chat, 19:09 Fri 11 Dec 2026, "let's turn it on" (Agent orders 
 - Make a small undoable tweak to your own tick and check prompts.
 
 Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain acts, keys or secrets, settings outside this list, and adding anything new to this list. Reassigning a row overrides "write only your own rows" for reassignment only: change the Agent field and log it, nothing else on that row.
+
+## Desktop layout (Zaal's go, Sun 13 Dec 2026, ORD-2270)
+
+- One parent workspace, "Desktop coordinator", holding the coordinator pane. Every lane is its own CHILD workspace under it (`orca worktree create --parent-worktree`), one tab each, named "<what it does>, <how often>". No loose tabs at the top.
+- One tick only: the child "Coordinator tick, 5 min". An extra tick finishes its current order, writes its handoff line, then closes. Never stop a loop before its replacement is running.
+- Workers are children too, for example "Worker 1, nonstop orders", "Error-log fixer (ORD-2289)", "Grader (Codex)" when one runs here. Up to 5 parallel workers, more only if memory allows; the pane cap and memory guard still hold.
+- A lane that is finished or told to stop writes its handoff line into its order's Result, then closes its own pane (`orca terminal close --terminal "$ORCA_TERMINAL_HANDLE" --tab`). Never /clear.
+- Old workspaces are renamed to say what they are. Never close or delete a workspace; one with no live order goes on the list for the Sunday revive review.
