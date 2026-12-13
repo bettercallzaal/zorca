@@ -4,7 +4,7 @@
 # Usage: gitlab-backup [--dry-run]   (dry-run lists the repos and touches nothing)
 # Needs: gh (logged in), git, curl, jq.
 # Git LFS: NOT mirrored. A mirror push carries git history only; LFS objects need a separate "git lfs push --all". Known gap.
-# Exit: 0 all mirrored, 1 some repo failed (summary still printed), 2 cannot run (no token or repo list failed).
+# Exit: 0 all mirrored, 1 some repo or repo list failed (summary still printed), 2 cannot run (no token, or the GitLab group is unreadable).
 set -uo pipefail
 DRY=0; [ "${1:-}" = "--dry-run" ] && DRY=1
 GROUP_PATH="${GITLAB_GROUP:-zao-creatorz}"   # confirm the group path slug on first run; display name is ZAO CreatorZ
@@ -43,7 +43,9 @@ for org in "${ORGS[@]}"; do
       gh repo clone "$org/$name" "$d" -- --mirror >/dev/null 2>&1 || { rm -rf "$d"; fail=$((fail+1)); echo "FAILED $slug (clone)" >&2; continue; }
     fi
     # token via environment config, not argv, so ps cannot show it
-    if GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="PRIVATE-TOKEN: $TOKEN" \
+    # git over HTTPS uses HTTP Basic (username oauth2, token as password), built in-process
+    basic="$(printf 'oauth2:%s' "$TOKEN" | base64 | tr -d '\n')"
+    if GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $basic" \
         git -C "$d" push --mirror "https://gitlab.com/$GROUP_PATH/$slug.git" >/dev/null 2>&1; then ok=$((ok+1)); else fail=$((fail+1)); echo "FAILED $slug (push)" >&2; fi
   done <<< "$list"
 done
