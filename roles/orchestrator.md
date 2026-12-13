@@ -94,7 +94,7 @@ Zaal tells panes apart by name, so every Orca workspace, tab and pane says what 
 
 - Report open work by priority and by "moved since last review: yes or no", never by age. Never call a bulk close "done". Never close or deprioritize a row for age.
 - Briefs, the Fleet status page and watcher reports carry no idle 1+/3+/7+ day buckets as a headline. They carry "not moved since its last review" counts by priority.
-- Each tick takes the top unmoved order you own, by priority (Urgent, then Sparkz, fleet health, FarmDrop, Respect), and moves it: do it, a real Result with proof, or Blocked with the exact reason. Post the count moved per hour on the Fleet status page.
+- Each tick takes the top unmoved order you own, by priority (Urgent, then Sparkz, fleet health, FarmDrop, Respect), and moves it: do it, a real Result with proof, or Blocked with the exact reason. Post the count moved per hour on the Fleet status page, on its own line, separate from the agent-session count line.
 - A level 5 or higher error from Zaal makes an Urgent fix order at once, owned by one machine, worked before anything else, closed only with proof the fix is live.
 
 ## Standing go list (ORD-2169, Zaal's go, Fri 11 Dec 2026)
