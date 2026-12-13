@@ -36,10 +36,28 @@ class OpenRows(unittest.TestCase):
             (1, "Open", False, 500, 500, AGENT),   # backlog, oldest
             (2, "Open", False, 100, 100, AGENT),   # backlog, newer
             (3, "Open", False, 2, 2, AGENT),       # today, new
-            (4, "Open", True, 900, 900, AGENT),    # today, urgent
+            (4, "Open", True, 900, 72, AGENT),     # today, urgent, edited 3 days ago
             (5, "Open", False, 300, 3, AGENT),     # today, edited recently
         ])
         self.assertEqual(got, [(4, "TODAY"), (3, "TODAY"), (5, "TODAY"), (1, "BACKLOG"), (2, "BACKLOG")])
+
+    def test_urgent_edited_3_days_ago_is_today(self):
+        self.assertEqual(run_query([(1, "Open", True, 900, 72, AGENT)]), [(1, "TODAY")])
+
+    def test_urgent_edited_10_days_ago_is_backlog(self):
+        # ORD-2347: a stale Urgent row falls to BACKLOG; the flag itself is untouched.
+        self.assertEqual(run_query([(1, "Open", True, 900, 240, AGENT)]), [(1, "BACKLOG")])
+
+    def test_not_urgent_created_2h_ago_is_today(self):
+        self.assertEqual(run_query([(1, "Open", False, 2, 2, AGENT)]), [(1, "TODAY")])
+
+    def test_stale_urgent_sorts_with_backlog_oldest_first(self):
+        got = run_query([
+            (1, "Open", True, 400, 240, AGENT),    # stale urgent, newer
+            (2, "Open", False, 500, 500, AGENT),   # backlog, oldest
+            (3, "Open", False, 2, 2, AGENT),       # today
+        ])
+        self.assertEqual(got, [(3, "TODAY"), (2, "BACKLOG"), (1, "BACKLOG")])
 
     def test_only_my_open_rows(self):
         got = run_query([
