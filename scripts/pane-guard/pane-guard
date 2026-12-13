@@ -121,6 +121,8 @@ def classify(p, screen, now_ms, done, own="", idle_min=IDLE_MIN):
         return None, "own pane"
     if screen is None:
         return None, "screen unreadable"
+    if protected(p, own):
+        return None, "protected role"
     last = tail(screen)
     text = "\n".join(last)
     exited = bool(EXITED_RE.search(text)) and not p.get("agentIdentity") and bool(last) \
@@ -135,8 +137,6 @@ def classify(p, screen, now_ms, done, own="", idle_min=IDLE_MIN):
         return None, "working"
     if not is_agent(p):
         return None, "not a live agent pane"
-    if protected(p, own):
-        return None, "protected role"
     ords = {int(x) for x in ORD_RE.findall(p.get("title") or "")}
     if ords & done:
         return "done", None

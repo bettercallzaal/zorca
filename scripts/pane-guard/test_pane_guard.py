@@ -54,6 +54,10 @@ class Classify(unittest.TestCase):
         for t in ("Mac orchestrator hourly tick ORD-9", "Idle watchdog ORD-9", "grader, Codex (Mac)"):
             self.assertIsNone(PG.classify(pane(title=t, last_min=99), IDLE, NOW, {9})[0], t)
 
+    def test_protected_roles_skip_the_exited_path_too(self):
+        for t in ("grader, Codex (Mac)", "Mac orchestrator hourly tick", "Idle watchdog", "Stall watchdog, 10 min"):
+            self.assertIsNone(PG.classify(pane(title=t, agent=None, orphaned=True), EXITED, NOW, set())[0], t)
+
     def test_own_pane_never(self):
         self.assertIsNone(PG.classify(pane(agent=None, handle="me"), EXITED, NOW, set(), own="me")[0])
 

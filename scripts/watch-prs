@@ -2,7 +2,8 @@
 # watch-prs: print one line whenever a PR's head, grade verdict or CI summary changes.
 # Usage: scripts/watch-prs owner/repo:N [owner/repo:N ...]   (polls every 45 s, runs until killed)
 # Meant for Monitor: run it by path, never as an inline loop (Zaal, 13 Dec 2026).
-# Ends with exit 0 once every PR has a CLEAN or NEEDS_WORK verdict comment.
+# Ends with exit 0 once every PR has a CLEAN or NEEDS_WORK verdict whose first line names the full current head
+# (a verdict for an older head does not count, so a moved head is waited on again).
 set -u
 STATE=$(mktemp -d)
 while true; do
@@ -10,7 +11,8 @@ while true; do
   for spec in "$@"; do
     repo=${spec%%:*}; n=${spec##*:}
     head=$(gh pr view "$n" --repo "$repo" --json headRefOid -q .headRefOid 2>/dev/null || echo "?")
-    verdict=$(gh pr view "$n" --repo "$repo" --json comments -q '[.comments[]|select(.body|test("CLEAN|NEEDS_WORK"))|.body[0:160]|split("\n")[0]]|last // ""' 2>/dev/null || echo "?")
+    # a verdict counts only when its first line names the full current head
+    verdict=$(gh pr view "$n" --repo "$repo" --json comments -q '[.comments[]|.body|split("\n")[0]|select(test("CLEAN|NEEDS_WORK"))]|map(select(contains("'"$head"'")))|last // ""' 2>/dev/null || echo "")
     ci=$(gh pr checks "$n" --repo "$repo" 2>/dev/null | awk -F'\t' '{print $2}' | sort | uniq -c | tr -s ' ' | tr '\n' ',')
     line="$repo#$n head=${head:0:8} verdict=[$verdict] ci=[$ci]"
     key=$(printf '%s' "$spec" | tr '/:' '__')
