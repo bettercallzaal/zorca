@@ -3,12 +3,17 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ld = importlib.machinery.SourceFileLoader("zao_merge_all", os.path.join(HERE, "zao-merge-all"))
+# ZAO_MERGE_ALL_PATH points the suite at another artifact (the red control uses this)
+TARGET = os.environ.get("ZAO_MERGE_ALL_PATH") or os.path.join(HERE, "zao-merge-all")
+ld = importlib.machinery.SourceFileLoader("zao_merge_all", TARGET)
 MA = importlib.util.module_from_spec(importlib.util.spec_from_loader("zao_merge_all", ld))
 ld.exec_module(MA)
 H1, H2, H3 = "a" * 40, "b" * 40, "c" * 40
@@ -96,6 +101,47 @@ class T(unittest.TestCase):
         self.assertTrue(MA.in_agent_session(env={}, ps=lambda pid: chain[pid]))
         chain2 = {os.getppid(): ["50", "zsh"], 50: ["1", "login"]}
         self.assertFalse(MA.in_agent_session(env={}, ps=lambda pid: chain2[pid]))
+
+    def test_unreadable_hold_file_refuses_and_merges_nothing(self):
+        with open(MA.HOLD_FILE, "w") as f:
+            f.write("o/r#1\n")
+        os.chmod(MA.HOLD_FILE, 0)
+        self.addCleanup(os.chmod, MA.HOLD_FILE, stat.S_IRUSR | stat.S_IWUSR)
+        if os.access(MA.HOLD_FILE, os.R_OK):
+            self.skipTest("running as a user that can read mode 0 files")
+        go = FakeGo([E(1, H1)])
+        rc, out, err = run([], go)
+        self.assertEqual((rc, go.calls), (2, []))
+        self.assertIn("REFUSED", err)
+
+    def test_malformed_hold_file_refuses(self):
+        with open(MA.HOLD_FILE, "wb") as f:
+            f.write(b"\xff\xfe\x00bad")
+        go = FakeGo([E(1, H1)])
+        rc, _, err = run([], go)
+        self.assertEqual((rc, go.calls), (2, []))
+
+    def test_unreadable_process_listing_is_treated_as_agent(self):
+        self.assertTrue(MA.in_agent_session(env={}, ps=lambda pid: []))          # empty ps output
+        self.assertTrue(MA.in_agent_session(env={}, ps=lambda pid: ["x"]))       # one field only
+        self.assertTrue(MA.in_agent_session(env={}, ps=lambda pid: ["notanint", "zsh"]))
+
+    def test_red_control_suite_fails_against_an_unsafe_artifact(self):
+        """The same suite, pointed at a copy with the fail-closed code removed, must FAIL."""
+        if os.environ.get("ZAO_MERGE_ALL_PATH"):
+            self.skipTest("already running against an alternate artifact")
+        src = open(TARGET, encoding="utf-8").read()
+        unsafe = src.replace("        return True  # cannot inspect the process tree: refuse rather than assume it is safe",
+                             "        return False")
+        unsafe = unsafe.replace("        raise HoldReadError(\"cannot read hold file %s: %s\" % (path, e))", "        pass")
+        self.assertNotEqual(unsafe, src)
+        self.assertEqual(src.count("return False"), unsafe.count("return False") - 1)
+        d = tempfile.mkdtemp()
+        alt = os.path.join(d, "zao-merge-all")
+        open(alt, "w", encoding="utf-8").write(unsafe)
+        env = dict(os.environ, ZAO_MERGE_ALL_PATH=alt)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "test_zao_merge_all.py")], env=env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0, "suite passed against an unsafe artifact: it cannot fail")
 
 
 if __name__ == "__main__":
