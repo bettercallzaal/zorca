@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""No-LLM Desktop pane cap, memory guard and sweep (ORD-2270).
+
+Fresh-session automations open a new Orca tab on every run. Piled up, they eat
+RAM and freeze the Desktop. This script has two jobs, both stdlib only:
+
+  pane-guard check [--cap N] [--mem-max PCT]
+      Exit 0 when open Orca terminals < cap AND memory used < mem-max percent.
+      Exit 3 with one line of why otherwise, so a lane launcher waits instead
+      of opening a pane. If memory cannot be read it prints UNKNOWN and counts
+      memory as not under the line (exit 3). Cap default 12 (env ZAO_PANE_CAP),
+      memory line default 85 (env ZAO_MEM_MAX).
+
+  pane-guard sweep [--keep-newest N] [--dry-run]
+      Runs reap-stale-tabs (same folder) with only the title prefixes in
+      pane-guard.json. Never --all, never --tab, never a title outside the
+      config, never a WORKING pane, never /clear. If memory is at or over the
+      line it prints the numbers and calls the notifier once per 60 minutes
+      (stamp file under ~/.zao/pane-guard/). Notifier command: ZAO_PANE_NOTIFY,
+      else zao-notify.sh if found, else print only. Always exits 0 (2 for bad
+      arguments) so a heartbeat never breaks.
+
+Memory is read with GlobalMemoryStatusEx through ctypes (Windows only).
+"""
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REAPER = os.path.join(HERE, "reap-stale-tabs")
+CONFIG = os.path.join(HERE, "pane-guard.json")
+STAMP_DIR = os.path.join(os.path.expanduser("~"), ".zao", "pane-guard")
+STAMP_FILE = os.path.join(STAMP_DIR, "last-notify")
+DEFAULT_CAP = 12
+DEFAULT_MEM_MAX = 85.0
+NOTIFY_EVERY_S = 3600
+USAGE = (
+    "usage: pane-guard check [--cap N] [--mem-max PCT]\n"
+    "       pane-guard sweep [--keep-newest N] [--mem-max PCT] [--dry-run]"
+)
+DEFAULT_PREFIXES = ["Desktop hourly tick run", "Cleanup bot hourly", "Nightly day prep"]
+
+
+def read_memory():
+    """(total_gb, used_pct) or (None, None) when it cannot be read."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        k = ctypes.windll.kernel32
+        m = MEMORYSTATUSEX()
+        m.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if not k.GlobalMemoryStatusEx(ctypes.byref(m)) or not m.ullTotalPhys:
+            return None, None
+        used = m.ullTotalPhys - m.ullAvailPhys
+        return round(m.ullTotalPhys / 1073741824.0, 1), round(100.0 * used / m.ullTotalPhys, 1)
+    except Exception:
+        return None, None
+
+
+def count_claude_procs():
+    """Number of claude.exe processes, or None if it cannot be counted."""
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq claude.exe", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+        ).stdout
+        return sum(1 for line in out.splitlines() if line.lower().startswith('"claude.exe"'))
+    except Exception:
+        return None
+
+
+def orca_bin():
+    found = shutil.which("orca")
+    return found or "orca"
+
+
+def count_terminals():
+    """Number of open Orca terminals, or None if orca cannot be read."""
+    try:
+        proc = subprocess.run(
+            [orca_bin(), "terminal", "list", "--json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        if proc.returncode != 0:
+            return None
+        terms = (json.loads(proc.stdout).get("result") or {}).get("terminals")
+        return len(terms) if isinstance(terms, list) else None
+    except Exception:
+        return None
+
+
+def load_config(path=CONFIG):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        prefixes = [p for p in cfg.get("title_prefixes", []) if isinstance(p, str) and p]
+        keep = int(cfg.get("keep_newest", 1))
+        if prefixes and keep >= 0:
+            return prefixes, keep
+    except Exception:
+        pass
+    return list(DEFAULT_PREFIXES), 1
+
+
+def env_number(name, default, cast):
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return cast(raw)
+    except ValueError:
+        return default
+
+
+def parse_opts(args, allowed):
+    """Parse --flag value pairs. Returns dict or None on bad args."""
+    opts = {}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--dry-run" and "dry_run" in allowed:
+            opts["dry_run"] = True
+            i += 1
+        elif a in ("--cap", "--mem-max", "--keep-newest") and a[2:].replace("-", "_") in allowed:
+            if i + 1 >= len(args):
+                return None
+            try:
+                opts[a[2:].replace("-", "_")] = float(args[i + 1]) if a == "--mem-max" else int(args[i + 1])
+            except ValueError:
+                return None
+            if opts[a[2:].replace("-", "_")] < 0:
+                return None
+            i += 2
+        else:
+            return None
+    return opts
+
+
+def cmd_check(args, mem=read_memory, terminals=count_terminals):
+    opts = parse_opts(args, ("cap", "mem_max"))
+    if opts is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    cap = opts.get("cap", env_number("ZAO_PANE_CAP", DEFAULT_CAP, int))
+    mem_max = opts.get("mem_max", env_number("ZAO_MEM_MAX", DEFAULT_MEM_MAX, float))
+    n = terminals()
+    total_gb, pct = mem()
+    problems = []
+    if n is None:
+        print("PANE GUARD: terminal count UNKNOWN (orca not readable), not blocking on count")
+    elif n >= cap:
+        problems.append("%d open terminals, cap is %d" % (n, cap))
+    if pct is None:
+        problems.append("memory UNKNOWN, counted as not under the %g%% line" % mem_max)
+    elif pct >= mem_max:
+        problems.append("memory %.1f%% used, line is %g%%" % (pct, mem_max))
+    if problems:
+        print("PANE GUARD: WAIT - " + "; ".join(problems))
+        return 3
+    print("PANE GUARD: ok - %s terminals (cap %d), memory %.1f%% (line %g%%)" % (n, cap, pct, mem_max))
+    return 0
+
+
+def default_notifier():
+    env = os.environ.get("ZAO_PANE_NOTIFY")
+    if env:
+        return env
+    for cand in (shutil.which("zao-notify.sh"),
+                 os.path.join(os.path.expanduser("~"), "Documents", "zaal-dotfiles", "bin", "zao-notify.sh")):
+        if cand and os.path.exists(cand):
+            return cand
+    return None
+
+
+def run_notifier(command, message):
+    parts = shlex.split(command, posix=True) if not os.path.exists(command) else [command]
+    if parts and parts[0].endswith(".sh"):
+        parts = ["bash"] + parts
+    subprocess.run(parts + [message], capture_output=True, timeout=60)
+
+
+def notify_due(stamp_file, now):
+    try:
+        with open(stamp_file, encoding="utf-8") as fh:
+            return now - float(fh.read().strip()) >= NOTIFY_EVERY_S
+    except Exception:
+        return True
+
+
+def write_stamp(stamp_file, now):
+    os.makedirs(os.path.dirname(stamp_file), exist_ok=True)
+    with open(stamp_file, "w", encoding="utf-8") as fh:
+        fh.write(str(now))
+
+
+def run_reaper(prefixes, keep, dry_run):
+    cmd = [sys.executable, REAPER]
+    for p in prefixes:
+        cmd += ["--title-prefix", p]
+    cmd += ["--keep-newest", str(keep)]
+    if dry_run:
+        cmd.append("--dry-run")
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    return proc.stdout
+
+
+def cmd_sweep(args, mem=read_memory, terminals=count_terminals, procs=count_claude_procs,
+              reaper=run_reaper, notifier=run_notifier, stamp_file=STAMP_FILE, now=time.time,
+              config=CONFIG):
+    opts = parse_opts(args, ("keep_newest", "mem_max", "dry_run"))
+    if opts is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    dry = opts.get("dry_run", False)
+    try:
+        prefixes, cfg_keep = load_config(config)
+        keep = opts.get("keep_newest", cfg_keep)
+        mem_max = opts.get("mem_max", env_number("ZAO_MEM_MAX", DEFAULT_MEM_MAX, float))
+        out = reaper(prefixes, keep, dry)
+        print((out or "").rstrip())
+        total_gb, pct = mem()
+        if pct is None:
+            print("PANE GUARD: memory UNKNOWN, sweep ran, no alert")
+            return 0
+        if pct < mem_max:
+            print("PANE GUARD: memory %.1f%% under the %g%% line" % (pct, mem_max))
+            return 0
+        n = terminals()
+        c = procs()
+        msg = ("Desktop memory high: %.1f GB total, %.1f%% used, %s terminals, %s claude processes"
+               % (total_gb, pct, "?" if n is None else n, "?" if c is None else c))
+        print("PANE GUARD: " + msg)
+        command = default_notifier()
+        if not command:
+            print("PANE GUARD: no notifier configured, print only")
+            return 0
+        t = now()
+        if not notify_due(stamp_file, t):
+            print("PANE GUARD: notify rate-limited (once per 60 minutes)")
+            return 0
+        if dry:
+            print("PANE GUARD [dry-run]: would send: " + msg)
+            return 0
+        notifier(command, msg)
+        write_stamp(stamp_file, t)
+        print("PANE GUARD: notified")
+        return 0
+    except Exception as err:  # never break a heartbeat
+        print("PANE GUARD: sweep could not finish: %s" % err)
+        return 0
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in ("check", "sweep"):
+        print(USAGE, file=sys.stderr)
+        return 2
+    return (cmd_check if argv[1] == "check" else cmd_sweep)(argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

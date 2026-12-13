@@ -46,3 +46,23 @@ the first attached run by eye before relying on it.
 script). Without it the check prints why and lets the run start.
 
 Attaching a precheck is a settings change: `orca automations edit <id> --precheck "<line>"`, on Zaal's go.
+
+## pane-guard (Desktop pane cap, memory guard and sweep)
+
+`pane-guard` (ORD-2270) keeps the Desktop from piling up Orca panes until it
+freezes. Python 3, stdlib only, no LLM. It builds on `reap-stale-tabs`.
+
+- `pane-guard check [--cap N] [--mem-max PCT]`: exit 0 when open terminals are
+  under the cap (default 12, env `ZAO_PANE_CAP`) and memory used is under the
+  line (default 85 percent, env `ZAO_MEM_MAX`). Otherwise exit 3 with one line
+  of why, so a lane launcher waits instead of opening a pane. Unreadable memory
+  prints UNKNOWN and counts as not under the line.
+- `pane-guard sweep [--keep-newest N] [--dry-run]`: runs `reap-stale-tabs` with
+  only the title prefixes in `pane-guard.json` (never `--all`, never `--tab`,
+  never a title outside the config). When memory is at or over the line it also
+  sends one notifier message with total GB, used percent, terminal count and
+  claude process count, at most once per 60 minutes (stamp under
+  `~/.zao/pane-guard/`). Notifier: `ZAO_PANE_NOTIFY`, else `zao-notify.sh` if
+  found, else print only. Always exits 0, or 2 for bad arguments.
+
+Tests: `python -m unittest scripts/precheck/test_pane_guard.py`.

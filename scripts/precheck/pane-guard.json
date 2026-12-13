@@ -1,0 +1,8 @@
+{
+  "title_prefixes": [
+    "Desktop hourly tick run",
+    "Cleanup bot hourly",
+    "Nightly day prep"
+  ],
+  "keep_newest": 1
+}
