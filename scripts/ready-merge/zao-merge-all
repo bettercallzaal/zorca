@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""zao-merge-all: one word to merge today's READY list (ORD-2290, Zaal 13 Dec 2026).
+
+    zao-merge-all                    preflight every READY PR, merge the ones that pass, one line each, then a total
+    zao-merge-all --dry-run          preflight only, merge nothing
+    zao-merge-all --hold REPO#N      skip this PR (repeatable); ~/.zao/ready-hold.txt lists more, one REPO#N per line
+    zao-merge-all --file FILE        READY lines from a file instead of the dashboard
+
+Source of the list: the tailnet dashboard's ready list (zao-merge-go --from-dashboard) unless --file is given;
+a file may hold 'READY | owner/repo | url | head | zao-merge ...' lines, and lines starting with HOLD are skipped.
+Every PR still goes through zao-merge-go's own gates: open, mergeable, CI green, a CLEAN verdict at the
+exact 40-character head, pinned merge, MAIN-GREEN check afterwards. A PR that fails a gate is REFUSED with
+its reason and the rest still merge (--skip-failed). Docs-only and tests-only auto merges are not touched.
+
+It refuses to run from an agent session (a process tree with claude or codex above it, or CLAUDECODE set):
+only Zaal's own terminal merges. Exit 0 all merged or nothing to do, 1 something refused or failed, 2 refused to run."""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOLD_FILE = os.path.expanduser("~/.zao/ready-hold.txt")
+
+
+def load_go():
+    ld = importlib.machinery.SourceFileLoader("zao_merge_go", os.path.join(HERE, "zao-merge-go"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("zao_merge_go", ld))
+    sys.path.insert(0, HERE)
+    ld.exec_module(mod)
+    return mod
+
+
+def in_agent_session(env=None, ps=None):
+    """True when an agent process is an ancestor of this one, or the agent env marker is set.
+    Fails closed: a process listing that cannot be read or parsed counts as an agent session."""
+    env = os.environ if env is None else env
+    if env.get("CLAUDECODE") or env.get("CLAUDE_CODE_ENTRYPOINT"):
+        return True
+    ps = ps or (lambda pid: subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True).stdout.split(None, 1))
+    pid = os.getppid()
+    try:
+        for _ in range(40):
+            ppid, comm = ps(pid)
+            name = os.path.basename(comm.strip())
+            if name in ("claude", "codex"):
+                return True
+            if int(ppid) <= 1:
+                return False
+            pid = int(ppid)
+    except (ValueError, KeyError, OSError):
+        return True  # cannot inspect the process tree: refuse rather than assume it is safe
+    return False
+
+
+class HoldReadError(Exception):
+    pass
+
+
+def read_holds(cli, path=None):
+    """Holds from --hold plus the optional hold file. A MISSING file is fine; any other read
+    problem raises HoldReadError so a hold is never silently dropped."""
+    path = path or HOLD_FILE
+    holds = {h.strip().lower() for h in cli}
+    try:
+        with open(path, encoding="utf-8") as f:
+            holds |= {ln.strip().lower() for ln in f if ln.strip() and not ln.startswith("#")}
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeDecodeError) as e:
+        raise HoldReadError("cannot read hold file %s: %s" % (path, e))
+    return holds
+
+
+def split_holds(entries, holds):
+    keep, skipped = [], []
+    for e in entries:
+        key = "%s#%d" % (e["repo"], e["number"])
+        (skipped if key.lower() in holds else keep).append(e)
+    return keep, skipped
+
+
+def main(argv=None, go=None, agent=None):
+    ap = argparse.ArgumentParser(description="Merge today's READY list")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--hold", action="append", default=[])
+    ap.add_argument("--file")
+    args = ap.parse_args(argv)
+    if (agent() if agent else in_agent_session()):
+        print("zao-merge-all: REFUSED, this is an agent session. Run it in your own terminal.", file=sys.stderr)
+        return 2
+    go = go or load_go()
+    if args.file:
+        entries = []
+        with open(args.file, encoding="utf-8") as f:
+            for ln in f:
+                if ln.strip().startswith("HOLD"):
+                    continue
+                p = go.parse_batch_line(ln)
+                if p:
+                    entries.append(p)
+    else:
+        entries = go.load_entries_from_dashboard()
+    try:
+        holds = read_holds(args.hold)
+    except HoldReadError as e:
+        print("zao-merge-all: REFUSED, %s. Fix or remove the file; nothing was merged." % e, file=sys.stderr)
+        return 2
+    entries, skipped = split_holds(entries, holds)
+    for e in skipped:
+        print("  HOLD           %s#%d [%s] skipped on hold" % (e["repo"], e["number"], e["head"][:8]))
+    if not entries:
+        print("zao-merge-all: 0 PRs to merge.")
+        return 0
+    res = go.run_batch(entries, execute=not args.dry_run, skip_failed=True, max_workers=5, on_progress=lambda m: print(m, flush=True))
+    print(go.format_report(res, not args.dry_run))
+    merged = sum(1 for m in res.get("merged", []) if m.get("merged"))
+    refused = [r for r in res["preflight"] if r["status"] not in ("PASS", "ALREADY_MERGED")]
+    print("TOTAL: %d merged, %d refused, %d on hold%s" % (merged, len(refused), len(skipped), " (dry run, nothing merged)" if args.dry_run else ""))
+    return 0 if res.get("exit_code", 0) == 0 and not refused else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
