@@ -24,7 +24,6 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - Every hour: the full tick. Your Open rows first, then the Mac's Needs check rows, then cleanup of old Urgent rows (close, re-file or un-flag, one line each).
 - Hourly is the slowest allowed, and the heartbeat must survive a restart.
 - The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and grade the ones you did not author; keep going until the count is 0. Only three states may remain: CLEAN, being worked on, or on hold (Zaal, 7 Dec 2026, ORD-1837).
-- The queue comes from `scripts/grader/grade-queue` (gh only, read only, no GitHub secret; ORD-2229). Grade each `grade` entry with the zao-evaluate skill and post the verdict with the full 40-character head on line 1. Never grade a `to_mac` entry: it is the Desktop's own, so put one line on the Mac's grade row. An `ask` entry has no readable author lane: grade it only when the PR's own history shows the Desktop did not write it, else send it to the Mac. A `capped` entry already has 3 verdicts in 24 hours and goes to Zaal as one line. A CLEAN with CI green and not a draft goes on Waiting on Zaal as a READY line after `zao-merge --dry-run` passes.
 
 ## Rules
 
