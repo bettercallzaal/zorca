@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""done-proof-check - does every Done row's Result carry a proof link that opens?
+
+    done-proof-check ROWS.json [--json] [--timeout 15] [--workers 8]
+    done-proof-check - < ROWS.json
+
+WHY (ORD-2394, round 1; idea 1 of the Idea chain). A row goes Done when its Result
+says the work is proven, and checkers open the proof link by hand to see it. This
+does that read for every row at once and says which rows have no proof that opens.
+
+INPUT. The JSON a Notion query of Agent orders returns: {"results": [row, ...]},
+each row with "Order ID" and "Result" (an optional "url" is printed if present).
+Use ROWS MODE (notion-query-data-sources with mode "rows"): SQL mode drops the
+targets of page mentions and some links, so a row proven by a mention would read
+as NO-LINK. The script never talks to Notion itself and needs no key.
+
+WHAT COUNTS AS A LINK. Markdown link targets, bare http(s) URLs and
+<mention-page url="..."> tags anywhere in the Result.
+
+HOW A LINK IS OPENED (read only; nothing is written anywhere):
+  - github.com links go through `gh api` so private repos work: a pull, issue,
+    issue comment, commit, Actions run, blob/tree path or the repo itself.
+  - Notion links (notion.so, app.notion.com, mention-page) are NOT opened: that
+    needs a login. They are counted, not trusted.
+  - Any other http(s) link gets a GET; a status below 400 opens, and so does
+    401, 403, 405 or 429 (the server is there, it refused a bot).
+  - A bare Notion page id (8-4-4-4-12 hex) counts as a Notion link.
+  - A file name Notion auto-linked (http://LOOP-BRIEF.md) is not a link.
+
+VERDICT PER ROW:
+  PROVEN       at least one non-Notion link opens
+  DEAD         it has non-Notion links and none of them opens
+  NOTION-ONLY  its only links are Notion pages, so nothing outside Notion was checked
+  NO-LINK      the Result has no link at all
+
+EXIT. 0 every row PROVEN. 1 at least one row is DEAD, NOTION-ONLY or NO-LINK.
+2 could not run (bad input, no rows). Report only: it changes no row.
+"""
+import argparse
+import concurrent.futures
+import json
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+MENTION = re.compile(r'<mention-[a-z]+\s+url="([^"]+)"')
+MD_LINK = re.compile(r"\]\((https?://[^)\s]+)\)")
+BARE = re.compile(r"https?://[^\s<>\"'\])]+")
+NOTION_HOSTS = ("notion.so", "www.notion.so", "app.notion.com", "notion.site")
+NOTION_ID = re.compile(r"(?<![0-9a-f/-])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![0-9a-f-])")
+TRAILING = ".,;:!?'\""
+# Notion turns a bare file name into a link: "LOOP-BRIEF.md" becomes http://LOOP-BRIEF.md.
+# Those are not proof and never open, so they are dropped.
+FILE_HOST = re.compile(r"\.(md|py|sh|json|txt|ts|tsx|js|yml|yaml|sql|toml|cmd|ps1)$", re.I)
+# A server that answers 401, 403, 405 or 429 is there; it refused an unsigned bot GET.
+REACHABLE = {401, 403, 405, 429}
+
+
+def clean(url):
+    url = url.replace("\\_", "_").lstrip("[").rstrip(TRAILING)
+    return url
+
+
+def is_file_autolink(url):
+    p = urllib.parse.urlparse(url)
+    return bool(FILE_HOST.search(p.hostname or "")) and p.path in ("", "/")
+
+
+def links_in(result):
+    """Every distinct link in a Result, in order of first appearance."""
+    text = result or ""
+    found = []
+    for rx in (MENTION, MD_LINK, BARE):
+        for m in rx.finditer(text):
+            u = clean(m.group(1) if rx.groups else m.group(0))
+            if u and u not in found and not is_file_autolink(u):
+                found.append(u)
+    # A bare Notion page id (8-4-4-4-12 hex) names a page as surely as a link does.
+    for m in NOTION_ID.finditer(text):
+        u = "https://app.notion.com/p/" + m.group(1).replace("-", "")
+        if u not in found:
+            found.append(u)
+    return found
+
+
+def is_notion(url):
+    if url.startswith("notion://") or url.startswith("view://"):
+        return True
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in NOTION_HOSTS or host.endswith(".notion.site")
+
+
+def github_api_path(url):
+    """The `gh api` path that proves a github.com URL exists, or None."""
+    p = urllib.parse.urlparse(url)
+    if (p.hostname or "").lower() != "github.com":
+        return None
+    parts = [x for x in p.path.split("/") if x]
+    if len(parts) < 2:
+        return None
+    repo = f"repos/{parts[0]}/{parts[1]}"
+    rest = parts[2:]
+    frag = p.fragment or ""
+    m = re.match(r"issuecomment-(\d+)$", frag)
+    if m:
+        return f"{repo}/issues/comments/{m.group(1)}"
+    if len(rest) >= 2 and rest[0] == "pull" and rest[1].isdigit():
+        return f"{repo}/pulls/{rest[1]}"
+    if len(rest) >= 2 and rest[0] == "issues" and rest[1].isdigit():
+        return f"{repo}/issues/{rest[1]}"
+    if len(rest) >= 2 and rest[0] == "commit":
+        return f"{repo}/commits/{rest[1]}"
+    if len(rest) >= 3 and rest[0] == "actions" and rest[1] == "runs" and rest[2].isdigit():
+        return f"{repo}/actions/runs/{rest[2]}"
+    if len(rest) >= 3 and rest[0] in ("blob", "tree"):
+        path = "/".join(rest[2:])
+        return f"{repo}/contents/{path}?ref={rest[1]}"
+    return repo
+
+
+def gh_opens(api_path, timeout):
+    try:
+        p = subprocess.run(["gh", "api", api_path, "--silent"], capture_output=True,
+                           text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"gh failed: {e.__class__.__name__}"
+    if p.returncode == 0:
+        return True, "gh 200"
+    err = (p.stderr or "").strip().splitlines()
+    return False, "gh: " + (err[-1][:120] if err else f"rc {p.returncode}")
+
+
+def http_opens(url, timeout):
+    req = urllib.request.Request(url, headers={"User-Agent": "done-proof-check/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status < 400, f"http {r.status}"
+    except urllib.error.HTTPError as e:
+        if e.code in REACHABLE:
+            return True, f"http {e.code} (reachable, refused a bot)"
+        return e.code < 400, f"http {e.code}"
+    except Exception as e:  # URLError, timeout, ssl: the link does not open
+        return False, f"http error: {e.__class__.__name__}"
+
+
+def open_link(url, timeout=15, gh=gh_opens, http=http_opens):
+    """(opens, how) for one non-Notion link."""
+    api = github_api_path(url)
+    if api is not None:
+        return gh(api, timeout)
+    return http(url, timeout)
+
+
+def judge(links, opened):
+    """Row verdict from its links and {url: (opens, how)} for the non-Notion ones."""
+    if not links:
+        return "NO-LINK"
+    outside = [u for u in links if not is_notion(u)]
+    if not outside:
+        return "NOTION-ONLY"
+    return "PROVEN" if any(opened[u][0] for u in outside) else "DEAD"
+
+
+def load_rows(data):
+    rows = data.get("results") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        raise ValueError("no 'results' list in the input")
+    return rows
+
+
+def check(rows, opener=None, workers=8, timeout=15):
+    opener = opener or open_link  # looked up at call time, so tests can swap it
+    per_row = []
+    todo = set()
+    for r in rows:
+        ls = links_in(r.get("Result"))
+        per_row.append((r, ls))
+        todo.update(u for u in ls if not is_notion(u))
+    opened = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = {ex.submit(opener, u, timeout): u for u in sorted(todo)}
+        for f in concurrent.futures.as_completed(futs):
+            opened[futs[f]] = f.result()
+    out = []
+    for r, ls in per_row:
+        out.append({
+            "order": str(r.get("Order ID") or r.get("url") or "?"),
+            "url": r.get("url", ""),
+            "verdict": judge(ls, opened),
+            "links": [{"url": u, "notion": is_notion(u),
+                       "opens": None if is_notion(u) else opened[u][0],
+                       "how": "not opened (Notion needs a login)" if is_notion(u) else opened[u][1]}
+                      for u in ls],
+        })
+    return out
+
+
+def report(results):
+    order = {"DEAD": 0, "NO-LINK": 1, "NOTION-ONLY": 2, "PROVEN": 3}
+    lines = []
+    counts = {k: 0 for k in order}
+    for x in sorted(results, key=lambda x: (order[x["verdict"]], x["order"])):
+        counts[x["verdict"]] += 1
+        line = f"{x['verdict']:<12} ORD-{x['order']}"
+        if x["verdict"] == "DEAD":
+            line += "  " + "; ".join(f"{l['url']} ({l['how']})" for l in x["links"] if not l["notion"])
+        elif x["verdict"] == "PROVEN":
+            ok = next(l for l in x["links"] if l["opens"])
+            line += f"  {ok['url']} ({ok['how']})"
+        lines.append(line)
+    lines.append("TOTAL: " + ", ".join(f"{counts[k]} {k}" for k in order) + f" of {len(results)} rows")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("rows", help="JSON file from a rows-mode Agent orders query, or - for stdin")
+    ap.add_argument("--json", action="store_true", help="print the per-row results as JSON")
+    ap.add_argument("--timeout", type=float, default=15)
+    ap.add_argument("--workers", type=int, default=8)
+    a = ap.parse_args(argv)
+    try:
+        raw = sys.stdin.read() if a.rows == "-" else open(a.rows, encoding="utf-8").read()
+        rows = load_rows(json.loads(raw))
+    except (OSError, ValueError) as e:
+        print(f"done-proof-check: could not read rows: {e}", file=sys.stderr)
+        return 2
+    if not rows:
+        print("done-proof-check: UNKNOWN: 0 rows in the input, nothing was checked", file=sys.stderr)
+        return 2
+    results = check(rows, workers=a.workers, timeout=a.timeout)
+    print(json.dumps(results, indent=1) if a.json else report(results))
+    return 0 if all(x["verdict"] == "PROVEN" for x in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
