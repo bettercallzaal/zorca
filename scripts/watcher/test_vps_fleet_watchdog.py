@@ -4,6 +4,9 @@
 Supports `--against FILE` for red-control verification.
 """
 import importlib.machinery
+import json
+import shutil
+import time
 import importlib.util
 import os
 import sys
@@ -200,9 +203,79 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         self.assertTrue(s3["active"]["desktop_offline"])
         self.assertEqual(s3["desktop_offline_streak"], 2)
 
+    def test_active_desktop_alert_stays_on_for_any_non_true_reachable(self):
+        now = 1_700_000_000.0
+        base = healthy_snapshot()
+        base["desktop"]["reachable"] = False
+        _, s1 = wd.evaluate_snapshot(base, now - 30, {}, now)
+        _, s2 = wd.evaluate_snapshot(base, now + 270, s1, now + 300)
+        self.assertTrue(s2["active"]["desktop_offline"])
+        for value in (None, "yes", "true", 0, False):
+            with self.subTest(reachable=value):
+                snap = healthy_snapshot()
+                snap["desktop"]["reachable"] = value
+                alerts, s3 = wd.evaluate_snapshot(snap, now + 570, s2, now + 600)
+                self.assertEqual([a for a in alerts if a["key"] == "desktop_offline_recovered"], [])
+                self.assertTrue(s3["active"]["desktop_offline"])
+
+    def test_failed_combined_send_through_main_restores_both_pr_cooldowns(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        snap_path = os.path.join(tmp, "fleet-state.json")
+        state_path = os.path.join(tmp, "watchdog-state.json")
+        env_path = os.path.join(tmp, "tg.env")
+        snap = healthy_snapshot()
+        snap["prs"]["ready"] = [
+            {"repo": "bettercallzaal/zorca", "number": 11, "head": "1111111111"},
+            {"repo": "bettercallzaal/zorca", "number": 12, "head": "2222222222"},
+        ]
+        now = time.time()
+        k11 = "ready_pr_stalled:bettercallzaal/zorca#11@11111111"
+        k12 = "ready_pr_stalled:bettercallzaal/zorca#12@22222222"
+        prior = {
+            "ready_first_seen": {
+                "bettercallzaal/zorca#11@11111111": now - 3 * 3600,
+                "bettercallzaal/zorca#12@22222222": now - 3 * 3600,
+            },
+            # PR 11 was alerted 5 hours ago (cooldown over); PR 12 never.
+            "last_sent": {k11: now - 5 * 3600},
+            "active": {},
+        }
+        with open(snap_path, "w", encoding="utf-8") as fh:
+            json.dump(snap, fh)
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump(prior, fh)
+        with open(env_path, "w", encoding="utf-8") as fh:
+            fh.write('ZOE_BOT_TOKEN="000000:FAKE_TEST_TOKEN_NOT_REAL"\nZAAL_TELEGRAM_ID="FAKE_TEST_CHAT_ID"\n')
+        calls = []
+
+        def broken_opener(req, timeout=15):
+            calls.append(1)
+            raise OSError("network down")
+
+        rc = wd.main(["--snapshot", snap_path, "--state", state_path, "--tg-env", env_path], opener=broken_opener)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 1)  # one combined message for both PRs
+        with open(state_path, encoding="utf-8") as fh:
+            after = json.load(fh)
+        sent = after.get("last_sent") or {}
+        self.assertEqual(sent.get(k11), prior["last_sent"][k11])
+        self.assertNotIn(k12, sent)
+
+    def test_stalled_alert_has_no_link_without_dashboard_url(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        snap["prs"]["ready"] = [{"repo": "bettercallzaal/zorca", "number": 5, "head": "5555555555"}]
+        _, s1 = wd.evaluate_snapshot(snap, now - 10, {}, now)
+        a2, _ = wd.evaluate_snapshot(snap, now + 7250, s1, now + 7260)
+        self.assertNotIn("Dashboard", a2[0]["message"])
+        self.assertNotIn("100.", a2[0]["message"])
+        a3, _ = wd.evaluate_snapshot(snap, now + 7250, s1, now + 7260, dashboard_url="http://dash.example")
+        self.assertIn("Dashboard: http://dash.example", a3[0]["message"])
+
     def test_send_telegram_error_never_leaks_bot_token(self):
         with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tf:
-            tf.write('ZOE_BOT_TOKEN="123456:FAKE_SECRET_TOKEN_XYZ"\nZAAL_TELEGRAM_ID="99999"\n')
+            tf.write('ZOE_BOT_TOKEN="000000:FAKE_TEST_TOKEN_NOT_REAL"\nZAAL_TELEGRAM_ID="FAKE_TEST_CHAT_ID"\n')
             env_path = tf.name
         try:
             def broken_opener(req, timeout=15):
@@ -210,7 +283,7 @@ class VpsFleetWatchdogTests(unittest.TestCase):
 
             ok, note = wd.send_telegram("hello", env_path=env_path, opener=broken_opener)
             self.assertFalse(ok)
-            self.assertNotIn("FAKE_SECRET_TOKEN_XYZ", note)
+            self.assertNotIn("FAKE_TEST_TOKEN_NOT_REAL", note)
         finally:
             os.unlink(env_path)
 

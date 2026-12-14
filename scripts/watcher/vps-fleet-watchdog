@@ -6,7 +6,7 @@ Reads the scrubbed snapshot pushed every 2 minutes by `zoe-bridge-sync` to
 deduplicated Telegram alerts (plus recovery notices) via `~/.zao/private/tg.env`
 when:
   1. Mac bridge snapshot goes stale (>15 min) or recovers.
-  2. Windows Desktop is unreachable for >=2 consecutive checks (or >30 min).
+  2. Windows Desktop is unreachable for >=2 consecutive checks.
   3. Mac SSD drops below 20 GB free.
   4. Weekly Claude quota crosses 80% or 90%.
   5. Any CLEAN Ready PR waits unmerged for >2 hours.
@@ -25,7 +25,8 @@ import urllib.request
 DEFAULT_STATE_FILE = os.path.expanduser("~/.zao/zoe/fleet-state.json")
 DEFAULT_WATCHDOG_STATE = os.path.expanduser("~/.zao/zoe/watchdog-state.json")
 DEFAULT_TG_ENV = os.path.expanduser("~/.zao/private/tg.env")
-DEFAULT_DASHBOARD_URL = "http://100.81.77.87:8787"
+# The dashboard link comes from the environment; there is no built-in address.
+DASHBOARD_URL_ENV = "ZAO_FLEET_DASHBOARD_URL"
 PR_STALL_PREFIX = "ready_pr_stalled:"
 
 _SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)(?:i?B)?\s*$", re.IGNORECASE)
@@ -94,7 +95,9 @@ def load_tg_creds(env_path=DEFAULT_TG_ENV):
     return token, chat_id
 
 
-def send_telegram(text, env_path=DEFAULT_TG_ENV, opener=urllib.request.urlopen):
+def send_telegram(text, env_path=DEFAULT_TG_ENV, opener=None):
+    if opener is None:
+        opener = urllib.request.urlopen
     token, chat_id = load_tg_creds(env_path)
     if not token or not chat_id:
         return False, "missing tg credentials"
@@ -123,7 +126,7 @@ def evaluate_snapshot(
     quota_crit_pct=90,
     pr_stall_seconds=7200,
     cooldown_seconds=14400,
-    dashboard_url=DEFAULT_DASHBOARD_URL,
+    dashboard_url=None,
 ):
     """Evaluate one snapshot against prior watchdog state.
 
@@ -261,11 +264,12 @@ def evaluate_snapshot(
         extra = f" (+{len(due_labels) - 5} more)" if len(due_labels) > 5 else ""
         for skey in due_keys:
             new_sent[skey] = now
+        link = f" Dashboard: {dashboard_url}" if dashboard_url else ""
         alerts.append({
             "key": "ready_pr_stalled",
             "keys": due_keys,
             "severity": "warn",
-            "message": f"[FLEET WATCHDOG] CLEAN PR(s) waiting to merge: {joined}{extra}. Dashboard: {dashboard_url}",
+            "message": f"[FLEET WATCHDOG] CLEAN PR(s) waiting to merge: {joined}{extra}.{link}",
         })
 
     return alerts, {
@@ -304,7 +308,7 @@ def restore_failed_delivery(key, new_state, prior, keys=None):
         new_state.setdefault("last_sent", {}).pop(key, None)
 
 
-def main(argv=None):
+def main(argv=None, opener=None):
     ap = argparse.ArgumentParser(description="Zero-LLM 24/7 VPS fleet watchdog")
     ap.add_argument("--snapshot", default=DEFAULT_STATE_FILE)
     ap.add_argument("--state", default=DEFAULT_WATCHDOG_STATE)
@@ -313,6 +317,11 @@ def main(argv=None):
     ap.add_argument("--min-ssd-gb", type=float, default=20.0)
     ap.add_argument("--pr-stall-seconds", type=int, default=7200)
     ap.add_argument("--cooldown-seconds", type=int, default=14400)
+    ap.add_argument(
+        "--dashboard-url",
+        default=os.environ.get(DASHBOARD_URL_ENV) or None,
+        help=f"link added to stalled-PR alerts (default: ${DASHBOARD_URL_ENV}; unset means no link)",
+    )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--json", dest="as_json", action="store_true")
     args = ap.parse_args(argv)
@@ -338,6 +347,7 @@ def main(argv=None):
         min_ssd_gb=args.min_ssd_gb,
         pr_stall_seconds=args.pr_stall_seconds,
         cooldown_seconds=args.cooldown_seconds,
+        dashboard_url=args.dashboard_url,
     )
 
     delivery = []
@@ -346,7 +356,7 @@ def main(argv=None):
         if args.dry_run:
             delivery.append({**a, "sent": False, "note": "dry-run"})
         else:
-            ok, note = send_telegram(a["message"], env_path=args.tg_env)
+            ok, note = send_telegram(a["message"], env_path=args.tg_env, opener=opener)
             delivery.append({**a, "sent": ok, "note": note})
             if not ok:
                 restore_failed_delivery(a["key"], new_state, prior, keys=a.get("keys"))
