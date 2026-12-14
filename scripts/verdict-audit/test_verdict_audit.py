@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Tests for scripts/verdict-audit/verdict-audit. No network: gh is faked.
+
+Run: python3 scripts/verdict-audit/test_verdict_audit.py
+VERDICT_AUDIT_PATH points the suite at another copy (the red control uses this).
+"""
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import sys
+import unittest
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+TARGET = os.environ.get("VERDICT_AUDIT_PATH") or os.path.join(HERE, "verdict-audit")
+_ld = importlib.machinery.SourceFileLoader("verdict_audit", TARGET)
+VA = importlib.util.module_from_spec(importlib.util.spec_from_loader("verdict_audit", _ld))
+_ld.exec_module(VA)
+
+R = "acme/widgets"
+H = "a" * 40
+H2 = "b" * 40
+G = "bettercallzaal"
+
+
+def verdict(word, head=H, re_=False, extra="", who=G, at="2026-12-10T10:00:00Z"):
+    kind = "re-verdict" if re_ else "verdict"
+    return {"user": {"login": who}, "created_at": at,
+            "body": "Seat evaluator %s (read-only), head %s: **%s**%s\n\nbody" % (kind, head, word, extra)}
+
+
+def run(name, done="2026-12-10T09:00:00Z", concl="success", status="completed"):
+    return {"name": name, "status": status, "conclusion": concl, "completed_at": done}
+
+
+class FakeGh:
+    """Answers gh calls from a dict keyed by API path (pull, comments, check-runs, status)."""
+
+    def __init__(self, pulls, fail=()):
+        self.pulls, self.fail, self.calls = pulls, set(fail), []
+
+    def __call__(self, args):
+        self.calls.append(args)
+        path = args[-1]
+        for f in self.fail:
+            if f in path:
+                return 1, ""
+        if args[0] == "pr":
+            return 0, json.dumps([{"number": n} for n in sorted(self.pulls)])
+        n = int(path.split("/")[4].split("?")[0]) if "/pulls/" in path or "/issues/" in path else None
+        if "/pulls/" in path:
+            p = self.pulls[n]
+            return 0, json.dumps({"head": {"sha": p["head"]}, "merged_at": p.get("merged_at")})
+        if "/issues/" in path:
+            return 0, json.dumps([self.pulls[n].get("comments", [])])
+        sha = path.split("/commits/")[1].split("/")[0]
+        p = next(v for v in self.pulls.values() if v["head"] == sha)
+        if "/check-runs" in path:
+            return 0, json.dumps([{"check_runs": p.get("runs", [])}])
+        return 0, json.dumps({"statuses": p.get("statuses", [])})
+
+
+def audit(pulls, argv=None, fail=()):
+    gh = VA.Gh(FakeGh(pulls, fail))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = VA.main(argv or [R] + [str(n) for n in sorted(pulls)], gh=gh)
+    return rc, out.getvalue()
+
+
+class MergedWithoutClean(unittest.TestCase):
+    def test_merged_with_no_verdict_is_flagged(self):
+        # sparkz 533 shape: merged, no grader verdict on the PR at all.
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z"}})
+        self.assertEqual(rc, 1)
+        self.assertIn("FLAG MERGED_WITHOUT_CLEAN_AT_HEAD", out)
+
+    def test_merged_with_clean_on_an_older_head_is_flagged(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z",
+                             "comments": [verdict("CLEAN", head=H2)]}})
+        self.assertEqual(rc, 1)
+        self.assertIn("MERGED_WITHOUT_CLEAN_AT_HEAD", out)
+
+    def test_a_clean_from_another_login_does_not_count(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z",
+                             "comments": [verdict("CLEAN", who="someone-else")], "runs": [run("ci")]}})
+        self.assertEqual(rc, 1)
+        self.assertIn("MERGED_WITHOUT_CLEAN_AT_HEAD", out)
+
+    def test_needs_work_re_verdict_after_clean_at_same_head_is_flagged(self):
+        # The shared parser skips "re-verdict" lines, so the older CLEAN would stand.
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z", "runs": [run("ci")],
+                             "comments": [verdict("CLEAN"), verdict("NEEDS_WORK", re_=True)]}})
+        self.assertEqual(rc, 1)
+        self.assertIn("MERGED_WITHOUT_CLEAN_AT_HEAD", out)
+        self.assertIn("newest verdict NEEDS_WORK", out)
+
+    def test_clean_re_verdict_at_head_counts(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z", "runs": [run("ci")],
+                             "comments": [verdict("NEEDS_WORK"), verdict("CLEAN", re_=True)]}})
+        self.assertEqual(rc, 0, out)
+        self.assertIn(" OK ", out)
+
+
+class ShortHead(unittest.TestCase):
+    def test_short_head_clean_is_flagged_even_while_open(self):
+        rc, out = audit({1: {"head": H, "comments": [verdict("CLEAN", head=H[:8])]}})
+        self.assertEqual(rc, 1)
+        self.assertIn("SHORT_HEAD_CLEAN", out)
+
+
+class CleanAgainstCi(unittest.TestCase):
+    def test_clean_after_green_ci_and_merge_after_is_ok(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z",
+                             "comments": [verdict("CLEAN")], "runs": [run("test"), run("build")]}})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2 check(s) green", out)
+
+    def test_clean_on_red_check_is_flagged(self):
+        rc, out = audit({1: {"head": H, "comments": [verdict("CLEAN")],
+                             "runs": [run("test", concl="failure")]}})
+        self.assertEqual(rc, 1)
+        self.assertIn("CLEAN_ON_NOT_GREEN:test=failure", out)
+
+    def test_clean_before_ci_finished_is_flagged(self):
+        rc, out = audit({1: {"head": H, "comments": [verdict("CLEAN")],
+                             "runs": [run("test", done="2026-12-10T10:30:00Z")]}})
+        self.assertEqual(rc, 1)
+        self.assertIn("CLEAN_BEFORE_CI:test", out)
+
+    def test_clean_while_ci_still_running_is_flagged(self):
+        rc, out = audit({1: {"head": H, "comments": [verdict("CLEAN")],
+                             "runs": [run("test", done=None, concl=None, status="in_progress")]}})
+        self.assertEqual(rc, 1)
+        self.assertIn("CLEAN_BEFORE_CI:test", out)
+
+    def test_clean_pending_ci_is_allowed_if_merge_waits(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z",
+                             "comments": [verdict("CLEAN", extra=" pending CI green")],
+                             "runs": [run("test", done="2026-12-10T10:30:00Z")]}})
+        self.assertEqual(rc, 0, out)
+
+    def test_merge_before_ci_finished_is_flagged(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T10:20:00Z",
+                             "comments": [verdict("CLEAN", extra=" pending CI green")],
+                             "runs": [run("test", done="2026-12-10T10:30:00Z")]}})
+        self.assertEqual(rc, 1)
+        self.assertIn("MERGED_BEFORE_CI:test", out)
+
+    def test_failed_commit_status_is_flagged(self):
+        rc, out = audit({1: {"head": H, "comments": [verdict("CLEAN")],
+                             "statuses": [{"context": "vercel", "state": "failure", "updated_at": "2026-12-10T09:00:00Z"}]}})
+        self.assertEqual(rc, 1)
+        self.assertIn("CLEAN_ON_NOT_GREEN:vercel=failure", out)
+
+    def test_no_ci_at_head_is_a_note_not_a_flag(self):
+        rc, out = audit({1: {"head": H, "comments": [verdict("CLEAN")]}})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("no CI at head", out)
+
+
+class OpenAndFailClosed(unittest.TestCase):
+    def test_open_ungraded_is_not_a_fault(self):
+        rc, out = audit({1: {"head": H}})
+        self.assertEqual(rc, 0)
+        self.assertIn("OPEN newest verdict UNGRADED", out)
+
+    def test_unreadable_comments_is_cannot_read_not_ok(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z"}}, fail=["/issues/"])
+        self.assertEqual(rc, 2)
+        self.assertIn("CANNOT_READ comments", out)
+
+    def test_unreadable_checks_is_cannot_read(self):
+        rc, out = audit({1: {"head": H, "comments": [verdict("CLEAN")]}}, fail=["/check-runs"])
+        self.assertEqual(rc, 2)
+        self.assertIn("CANNOT_READ check-runs", out)
+
+    def test_cannot_read_outranks_a_flag(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z"},
+                         2: {"head": H2, "comments": [verdict("CLEAN", head=H2)]}}, fail=["/issues/2/"])
+        self.assertEqual(rc, 2)
+        self.assertIn("1 flag, 1 cannot read", out)
+
+    def test_merged_since_reads_the_list(self):
+        rc, out = audit({7: {"head": H, "merged_at": "2026-12-10T11:00:00Z"}},
+                        argv=[R, "--merged-since", "2026-12-01"])
+        self.assertEqual(rc, 1)
+        self.assertIn("acme/widgets#7 FLAG", out)
+
+    def test_bad_args_refused(self):
+        self.assertEqual(audit({}, argv=["not-a-repo", "1"])[0], 2)
+        self.assertEqual(audit({}, argv=[R])[0], 2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
