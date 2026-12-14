@@ -46,6 +46,11 @@ PR_FULL = re.compile(r"(?<![\w./-])([\w.-]+)/([\w.-]+)#(\d+)\b")
 PR_SHORT = re.compile(r"(?<![\w./#-])([A-Za-z][\w.-]*)#(\d+)\b")
 ORDER = re.compile(r"\bORD-(\d+)\b")
 READY_TOOL = "zao-merge-ready"
+SHA40 = re.compile(r"\b[0-9a-f]{40}\b")
+STATES = {"OPEN", "MERGED", "CLOSED"}
+# gh pr view reads statusCheckRollup as one page of at most 100 contexts. A rollup that
+# long may be cut, and a red check past the cut would be missed, so it is UNKNOWN.
+ROLLUP_CAP = 100
 
 
 def tool_cmd(name):
@@ -120,37 +125,78 @@ def ci_state(rollup):
     return "red"
 
 
-def check_pr(owner, repo, num, runner=run):
-    ref = f"{owner}/{repo}#{num}"
+def read_pr(owner, repo, num, runner):
+    """(pr, None) when gh pr view answered with a well-formed PR, else (None, reason).
+    Every odd read is a reason, so the caller says UNKNOWN, never DROP or PASS."""
     rc, out = runner(["gh", "pr", "view", str(num), "--repo", f"{owner}/{repo}", "--json",
                       "state,isDraft,headRefOid,statusCheckRollup"])
+    if rc is None:
+        return None, "gh could not run (not on PATH, or timed out)"
     if rc != 0:
-        return "UNKNOWN", ref, "gh pr view failed"
+        return None, f"gh pr view failed (exit {rc})"
     try:
         pr = json.loads(out)
     except ValueError:
-        return "UNKNOWN", ref, "gh pr view gave no JSON"
-    head = pr.get("headRefOid") or ""
+        return None, "gh pr view gave no JSON"
+    if not isinstance(pr, dict):
+        return None, "gh pr view gave no PR object"
+    if pr.get("state") not in STATES:
+        return None, f"gh pr view gave an unknown state {pr.get('state')!r}"
+    if not isinstance(pr.get("isDraft"), bool):
+        return None, "gh pr view gave no draft flag"
+    if not SHA40.fullmatch(str(pr.get("headRefOid") or "")):
+        return None, "gh pr view gave no 40-character head"
+    roll = pr.get("statusCheckRollup")
+    if not isinstance(roll, list) or not all(isinstance(c, dict) for c in roll):
+        return None, "gh pr view gave no check list"
+    if len(roll) >= ROLLUP_CAP:
+        return None, f"{len(roll)} checks: the list may be cut at gh's {ROLLUP_CAP}, so a red check could be missed"
+    return pr, None
+
+
+def check_pr(owner, repo, num, runner=run):
+    ref = f"{owner}/{repo}#{num}"
+    pr, why = read_pr(owner, repo, num, runner)
+    if why:
+        return "UNKNOWN", ref, why
+    head = pr["headRefOid"]
     if pr.get("state") != "OPEN":
         return "DROP", ref, f"state {pr.get('state')}"
     if pr.get("isDraft"):
         return "DROP", ref, f"draft at {head}"
     rc, out = runner([READY_TOOL, f"{owner}/{repo}", str(num)])
-    if rc is None or rc == 2:
-        return "UNKNOWN", ref, "zao-merge-ready could not read it"
-    word = ""
-    for ln in out.splitlines():
+    if rc is None:
+        return "UNKNOWN", ref, "zao-merge-ready could not run (not on PATH, or timed out)"
+    word, line = "", ""
+    for ln in (out or "").splitlines():
         parts = ln.split()
         if len(parts) >= 2 and parts[1] == ref:
-            word = parts[0]
+            word, line = parts[0], ln
             break
     if not word:
-        return "UNKNOWN", ref, "zao-merge-ready printed no line for it"
+        return "UNKNOWN", ref, f"zao-merge-ready printed no line for it (exit {rc})"
+    # zao-merge-ready exits 0 only when every PR is READY, 1 when one is not, 2 on UNKNOWN.
+    # One PR per call, so READY must come with exit 0 and any other word with exit 1.
+    if (word == "READY") != (rc == 0) or rc not in (0, 1):
+        return "UNKNOWN", ref, f"zao-merge-ready said {word} but exited {rc}"
     if word != "READY":
         return "DROP", ref, f"{word} at {head}"
-    ci = ci_state(pr.get("statusCheckRollup") or [])
+    judged = SHA40.findall(line)
+    if not judged or any(h != head for h in judged):
+        return "UNKNOWN", ref, f"zao-merge-ready judged {', '.join(judged) or 'no full head'}, live head is {head}"
+    ci = ci_state(pr["statusCheckRollup"])
     if ci != "green":
         return "DROP", ref, f"READY but CI {ci} at {head}"
+    # Read the PR again: a push, a close or a draft flip after the first read means the
+    # verdict and the checks above are for a state that is gone.
+    again, why = read_pr(owner, repo, num, runner)
+    if why:
+        return "UNKNOWN", ref, f"second read: {why}"
+    if (again["headRefOid"], again["state"], again["isDraft"]) != (head, "OPEN", False):
+        return "UNKNOWN", ref, (f"the PR changed while it was checked (now {again['state']}, "
+                                f"draft {again['isDraft']}, head {again['headRefOid']})")
+    if ci_state(again["statusCheckRollup"]) != "green":
+        return "UNKNOWN", ref, f"CI at {head} changed while it was checked"
     return "PASS", ref, f"READY, not draft, CI green at {head}"
 
 
@@ -168,9 +214,8 @@ def main(argv=None, runner=run, stdin=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--file", help="the asks list, one ask per line (default: stdin)")
     args = ap.parse_args(argv)
-    if runner is run and (tool_cmd("gh") is None or tool_cmd(READY_TOOL) is None):
-        print("ask-live-check: gh or zao-merge-ready is not on PATH", file=sys.stderr)
-        return 2
+    # A missing gh or zao-merge-ready is UNKNOWN on each PR line (run returns rc None);
+    # order and manual lines need neither, so the list is never aborted for it.
     if args.file:
         with open(args.file, encoding="utf-8") as f:
             text = f.read()
