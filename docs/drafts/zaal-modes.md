@@ -1,13 +1,12 @@
 ---
 type: draft
-status: draft, not a rule until Zaal merges
-created: 2026-12-14
+status: draft, not a rule until Zaal merges this PR
 component: Zaal modes (ORD-1937)
 ---
 
 # Zaal modes (DRAFT, ORD-1937)
 
-Status: draft only. Nothing here is a rule until Zaal merges it and it is copied to his laws page.
+Status: draft only. Nothing here is a rule until Zaal merges this PR. His merge is the only gate.
 
 Source: Zaal's idea by voice, Max chat line at 05:32 Tue Dec 8 (Agent orders ORD-1937).
 The idea is a short list of states. Each state decides which asks reach Zaal, how they reach him, and which machine does the work.
@@ -20,31 +19,37 @@ Machine state:
 
 | # | Machine state | Who runs the work |
 |---|---|---|
-| M1 | At the computer, focused | Any machine. Merges and clicks can happen now. |
+| M1 | At the computer, focused | Any machine. Computer actions can happen now. |
 | M2 | At the computer, multitasking | Any machine. Batch the asks and serve them one at a time. |
-| M3 | Away, Mac open | Mac and Desktop. Nothing waits on a click. |
+| M3 | Away, Mac open | Mac and Desktop. Nothing waits on a computer action. |
 | M4 | Away, Mac closed (travelling) | Desktop only. Mac-only rows wait, marked so. |
 
 Zaal state:
 
 | # | Zaal state | Asks he can take | How Max chat and ZOE talk |
 |---|---|---|---|
-| Z1 | At the computer | All, including merges, clicks, signing, sends | Links and full lines |
-| Z2 | At the phone | Context, Quick pick, Deep-think pick, a yes on a named send or post | Short text, one ask at a time, default pre-picked |
-| Z3 | On voice | Context, Quick pick, Deep-think pick, read aloud with a default so "yes" settles it | Spoken, one ask, no links or hex |
-| Z4 | Driving (no hands) | Same as Z3, but only asks that need no follow-up reading | Spoken, short, never more than one at a time |
+| Z1 | At the computer | Every tag | Links and full lines |
+| Z2 | At the phone | `drive`, `voice` and `phone` asks | Short text, one ask at a time, default pre-picked |
+| Z3 | On voice | `drive` and `voice` asks | Spoken, one ask, no links or hex |
+| Z4 | Driving (no hands) | `drive` asks only | Spoken, short, never more than one at a time |
 
-Never in Z3 or Z4: merges, clicks, signing, sends, money, keys. Those wait for Z1. A send or post can be done in Z2 only when his message names the item.
+## Two kinds of tap
+
+- Opening a link to read something is a `phone` step. He can do it at the phone (Z2).
+- A computer action is a merge, a click that changes something (an approval, a setting, a button in a tool), signing, a key, or money. It is a `computer` step, Z1 only, even when the page could open on a phone.
+
+Never in Z2, Z3 or Z4: computer actions. A send or post can be approved in Z2 only when his message names the item. The send itself still runs on a machine.
 
 ## Tagging asks
 
-Every Waiting on Zaal ask gets one tag, the lowest Zaal state that can answer it:
+Every Waiting on Zaal ask gets one tag: the most limited Zaal state that can answer it.
 
-- `voice`: a Context, Quick pick or Deep-think pick that he can answer by saying yes or picking a letter. It fits Z1 to Z4.
-- `phone`: needs reading a short text or tapping one link. It fits Z1 and Z2.
-- `computer`: a merge, click, signing, key, setting or money step. It fits Z1 only.
+- `drive`: a Context, Quick pick or Deep-think pick read aloud with a default, answered by "yes" or a letter, with nothing to read afterwards. Fits Z1 to Z4.
+- `voice`: a voice pick that needs a follow-up read or a second step after the answer. Fits Z1 to Z3, never Z4.
+- `phone`: needs reading a short text or opening a link. Fits Z1 and Z2.
+- `computer`: needs a computer action (see above). Fits Z1 only.
 
-When he is driving, Max chat serves only `voice` asks, oldest first, and stops when he says stop.
+When he is driving (Z4), Max chat serves only `drive` asks, oldest first, and stops when he says stop. The tag alone decides; an ask that needs follow-up reading is never tagged `drive`.
 
 ## Which machine
 
@@ -54,4 +59,4 @@ When he is driving, Max chat serves only `voice` asks, oldest first, and stops w
 ## Open picks for Zaal
 
 1. Does the mode come from him saying it ("I'm driving"), from Max chat asking, or both? Default: both, he says it and Max chat confirms in one line.
-2. Should the tag go on Waiting on Zaal lines as a word at the start (`[voice]`)? Default: yes.
+2. Should the tag go on Waiting on Zaal lines as a word at the start (`[drive]`)? Default: yes.
