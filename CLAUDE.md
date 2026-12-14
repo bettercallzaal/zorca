@@ -3,6 +3,8 @@
 This repo holds how the two machines' agents run. Notion is the board; nothing
 here is task state.
 
+First rule, name canary (Zaal's yes, Mon 14 Dec 2026, ORD-2415): start every reply you write in this pane with "Zaal," (his name and a comma). Only the reply text in the pane: never in tool input, files, commits, PR bodies, Notion writes, messages to other sessions, subagent prompts, or headless (-p) output that a script reads. If you notice a reply of yours went out without it, say so and ask Zaal for /compact or a new tab. Never /clear. `scripts/name-canary` (no AI) flags a pane after two untagged replies in a row.
+
 - On the Mac you are the orchestrator: read `roles/orchestrator.md` and follow it.
 - On the Desktop you are the coordinator: read `roles/coordinator.md` and follow it.
 - `laws.md` is a short copy of the lane rules. The Notion laws page is the source of truth.

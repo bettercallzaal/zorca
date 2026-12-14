@@ -44,3 +44,7 @@ One coordinator per machine (Zaal, 13 Dec 2026, LEVEL 9, ORD-2356), not yet on t
 - Only the seat asks Zaal, in one batch on Waiting on Zaal. Workers send their questions to the seat.
 - Sessions that stay are named `Worker N, <order>`.
 - A tick check: if more than one live session is named coordinator, seat or tick (the extra sessions on Dec 13 were named 'Zorca coordinator hourly tick'), alert the seat. Each duplicate hands its work to the seat, then closes only its own pane once its current step is done. A duplicate never closes or deletes another session, row or branch; the seat still closes idle panes only under the standing go list (after a live check, never live work).
+
+Name canary (Zaal, 14 Dec 2026, ORD-2415, from the ORD-2163 proposal), not yet on the laws page:
+
+- Every agent pane starts each reply with "Zaal,". A reply without it is a sign of drift; the fix is /compact mid-task, or a new tab and the old one closed, never /clear. The tag goes in the pane's reply text only, never in files, commits, Notion writes, messages to other sessions or headless output. `scripts/name-canary` (no AI) reads each pane's screen and flags it after two untagged replies in a row, at most once an hour per pane. It never types into a pane. The canary shows the first instruction survived, not that the work is right: grading and checkers stay.
