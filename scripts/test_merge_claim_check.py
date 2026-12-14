@@ -92,7 +92,10 @@ class Claims(unittest.TestCase):
 
     def test_bare_pr_number_ends_the_stretch(self):
         # Codex NEEDS_WORK 7697390609: "pull/68; #69 merged" must not credit 68.
-        for text in (f"{PR}; #69 merged", f"{PR}, PR 69 merged", f"{PR} and PR #69 merged at abc1234"):
+        for text in (f"{PR}; #69 merged", f"{PR}, PR 69 merged", f"{PR} and PR #69 merged at abc1234",
+                     # Codex 7697627839: no space after the link
+                     f"{PR};#69 merged", f"{PR},#69 merged", f"{PR}#69 merged", f"{PR}/files;#69 merged",
+                     f"{PR}#issuecomment-1;#69 merged", f"{PR};other/repo#68 merged"):
             c = mcc.claims_in(text)
             self.assertEqual([(x[1], x[4]) for x in c], [(68, True)], text)
             self.assertIsNone(c[0][2], text)
@@ -287,6 +290,14 @@ class Main(unittest.TestCase):
         bare2 = {k: v for k, v in page2.items() if k != "start_cursor"}
         bare3 = {k: v for k, v in page3.items() if k != "start_cursor"}
         self.assertIn("no start_cursor", self.refused(bare2, bare3))
+
+    def test_middle_page_without_start_cursor_is_refused(self):
+        # Codex 7697627839: only the middle page's start_cursor stripped
+        row = lambda n: {"Order ID": str(n), "Result": f"{PR} merged"}
+        pages = ({"results": [row(1)], "has_more": True, "next_cursor": "c1"},
+                 {"results": [row(2)], "has_more": True, "next_cursor": "c2"},
+                 {"results": [row(3)], "has_more": False, "start_cursor": "c2"})
+        self.assertIn("page 2 has no start_cursor", self.refused(*pages))
 
     def test_malformed_rows_exit_2(self):
         self.assertIn("not a row object", self.refused({"results": ["just text"]}))

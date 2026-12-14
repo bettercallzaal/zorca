@@ -52,7 +52,9 @@ import re
 import subprocess
 import sys
 
-PULL = re.compile(r"https?://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)\b[^\s)\]<\"']*")
+# the link ends at the PR number, a path (/files) or a fragment led by a letter
+# (#issuecomment-1), so "pull/68;#69" ends before ";#69"
+PULL = re.compile(r"https?://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)\b(?:/[\w./-]*)?(?:#[A-Za-z][\w-]*)?")
 MERGED = re.compile(r"\bmerged\b", re.I)
 NEGATION = re.compile(
     r"(\bnot\s+(?:yet\s+)?|\bun|\bnothing\s+(?:was\s+|is\s+)?|\bnever\s+|\bbefore\s+(?:it\s+|they\s+)?|\bno\s+)$",
