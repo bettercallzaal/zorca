@@ -131,6 +131,75 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         alerts3, _ = wd.evaluate_snapshot(healthy_snapshot(), now + 300, st3, now + 300)
         self.assertEqual([a for a in alerts3 if a["key"] == "bridge_stale_recovered"], [])
 
+    def test_second_pr_stalling_inside_first_pr_cooldown_is_reported(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        a_pr = {"repo": "bettercallzaal/zorca", "number": 1, "head": "aaaaaaaa11"}
+        b_pr = {"repo": "bettercallzaal/zorca", "number": 2, "head": "bbbbbbbb22"}
+        snap["prs"]["ready"] = [a_pr]
+        _, s1 = wd.evaluate_snapshot(snap, now - 10, {}, now)
+        # PR 1 stalls and is reported.
+        a2, s2 = wd.evaluate_snapshot(snap, now + 7250, s1, now + 7260)
+        self.assertEqual([a["key"] for a in a2], ["ready_pr_stalled"])
+        # PR 2 appears while PR 1's cooldown runs.
+        snap["prs"]["ready"] = [a_pr, b_pr]
+        a3, s3 = wd.evaluate_snapshot(snap, now + 7550, s2, now + 7560)
+        self.assertEqual(a3, [])
+        # PR 2 crosses two hours, still inside PR 1's four-hour cooldown: it is reported, PR 1 is not repeated.
+        a4, s4 = wd.evaluate_snapshot(snap, now + 14800, s3, now + 14810)
+        self.assertEqual([a["key"] for a in a4], ["ready_pr_stalled"])
+        self.assertIn("bettercallzaal/zorca#2", a4[0]["message"])
+        self.assertNotIn("bettercallzaal/zorca#1 ", a4[0]["message"])
+        # Both merged: their keys leave the state.
+        snap["prs"]["ready"] = []
+        _, s5 = wd.evaluate_snapshot(snap, now + 15000, s4, now + 15010)
+        self.assertEqual([k for k in s5["last_sent"] if k.startswith("ready_pr_stalled:")], [])
+        self.assertEqual([k for k in s5["active"] if k.startswith("ready_pr_stalled:")], [])
+
+    def test_failed_stalled_pr_send_restores_each_pr_cooldown(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        snap["prs"]["ready"] = [{"repo": "bettercallzaal/zorca", "number": 3, "head": "cccccccc33"}]
+        _, s1 = wd.evaluate_snapshot(snap, now - 10, {}, now)
+        a2, s2 = wd.evaluate_snapshot(snap, now + 7250, s1, now + 7260)
+        self.assertEqual(len(a2), 1)
+        wd.restore_failed_delivery(a2[0]["key"], s2, s1, keys=a2[0].get("keys"))
+        # The send failed, so the next check retries.
+        a3, _ = wd.evaluate_snapshot(snap, now + 7550, s2, now + 7560)
+        self.assertEqual([a["key"] for a in a3], ["ready_pr_stalled"])
+
+    def test_outage_returning_inside_cooldown_does_not_alert_again(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        snap["desktop"]["reachable"] = False
+        _, s1 = wd.evaluate_snapshot(snap, now - 30, {}, now)
+        a2, s2 = wd.evaluate_snapshot(snap, now + 270, s1, now + 300)
+        self.assertEqual([a["key"] for a in a2], ["desktop_offline"])
+        snap["desktop"]["reachable"] = True
+        a3, s3 = wd.evaluate_snapshot(snap, now + 570, s2, now + 600)
+        self.assertEqual([a["key"] for a in a3], ["desktop_offline_recovered"])
+        # Down again one hour later, inside the four-hour cooldown: no second alert.
+        snap["desktop"]["reachable"] = False
+        _, s4 = wd.evaluate_snapshot(snap, now + 3870, s3, now + 3900)
+        a5, s5 = wd.evaluate_snapshot(snap, now + 4170, s4, now + 4200)
+        self.assertEqual(a5, [])
+        # After the cooldown it alerts again.
+        a6, _ = wd.evaluate_snapshot(snap, now + 14700, s5, now + 14700)
+        self.assertEqual([a["key"] for a in a6], ["desktop_offline"])
+
+    def test_missing_desktop_reachable_claims_no_recovery(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        snap["desktop"]["reachable"] = False
+        _, s1 = wd.evaluate_snapshot(snap, now - 30, {}, now)
+        _, s2 = wd.evaluate_snapshot(snap, now + 270, s1, now + 300)
+        self.assertTrue(s2["active"]["desktop_offline"])
+        del snap["desktop"]["reachable"]
+        a3, s3 = wd.evaluate_snapshot(snap, now + 570, s2, now + 600)
+        self.assertEqual(a3, [])
+        self.assertTrue(s3["active"]["desktop_offline"])
+        self.assertEqual(s3["desktop_offline_streak"], 2)
+
     def test_send_telegram_error_never_leaks_bot_token(self):
         with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tf:
             tf.write('ZOE_BOT_TOKEN="123456:FAKE_SECRET_TOKEN_XYZ"\nZAAL_TELEGRAM_ID="99999"\n')

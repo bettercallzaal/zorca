@@ -26,6 +26,7 @@ DEFAULT_STATE_FILE = os.path.expanduser("~/.zao/zoe/fleet-state.json")
 DEFAULT_WATCHDOG_STATE = os.path.expanduser("~/.zao/zoe/watchdog-state.json")
 DEFAULT_TG_ENV = os.path.expanduser("~/.zao/private/tg.env")
 DEFAULT_DASHBOARD_URL = "http://100.81.77.87:8787"
+PR_STALL_PREFIX = "ready_pr_stalled:"
 
 _SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)(?:i?B)?\s*$", re.IGNORECASE)
 _UNIT_TO_GB = {
@@ -152,8 +153,9 @@ def evaluate_snapshot(
         was_active = bool(prev_active.get(key))
         new_active[key] = False
         if was_active and recovery_message:
+            # last_sent[key] is kept, so an outage that returns inside the
+            # cooldown does not alert again before the cooldown ends.
             alerts.append({"key": f"{key}_recovered", "severity": "info", "message": recovery_message})
-            new_sent.pop(key, None)
 
     # 1. Mac bridge freshness
     age = None if snapshot_mtime is None else max(0.0, now - snapshot_mtime)
@@ -177,7 +179,8 @@ def evaluate_snapshot(
 
     # 2. Windows Desktop reachability (require consecutive misses to avoid transient blips)
     desk = snapshot.get("desktop") or {}
-    if desk.get("reachable") is False:
+    reachable = desk.get("reachable")
+    if reachable is False:
         desk_misses += 1
         if desk_misses >= desktop_miss_threshold:
             record_alert(
@@ -185,9 +188,11 @@ def evaluate_snapshot(
                 "warn",
                 f"[FLEET WATCHDOG] Windows Desktop unreachable ({desk_misses} consecutive checks). Check Tailscale/Orca on Desktop.",
             )
-    else:
+    elif reachable is True:
         desk_misses = 0
         clear_alert("desktop_offline", "[FLEET WATCHDOG] Windows Desktop is reachable again.")
+    # Any other value (missing, None, a string) is no reading: the streak and
+    # the alert stay as they were, and no recovery is claimed.
 
     # 3. Mac SSD free space
     ssd = (snapshot.get("system") or {}).get("ssd") or {}
@@ -221,33 +226,47 @@ def evaluate_snapshot(
             clear_alert("quota_crit")
             clear_alert("quota_warn")
 
-    # 5. Stalled CLEAN Ready PRs
+    # 5. Stalled CLEAN Ready PRs. Each PR head has its own cooldown key, so a
+    # PR that stalls during another PR's cooldown is still reported.
     ready_list = (snapshot.get("prs") or {}).get("ready") or []
-    current_pr_keys = set()
-    stalled_labels = []
+    current_stall_keys = set()
+    due_keys = []
+    due_labels = []
     new_pr_first = {}
     for p in ready_list:
         repo = p.get("repo") or "?"
         num = p.get("number")
         head = (p.get("head") or "")[:8]
         pkey = f"{repo}#{num}@{head}"
-        current_pr_keys.add(pkey)
         first_seen = float(prev_pr_first.get(pkey) or now)
         new_pr_first[pkey] = first_seen
         if (now - first_seen) >= pr_stall_seconds:
-            hrs = (now - first_seen) / 3600.0
-            stalled_labels.append(f"{repo}#{num} ({hrs:.1f}h)")
+            skey = f"{PR_STALL_PREFIX}{pkey}"
+            current_stall_keys.add(skey)
+            new_active[skey] = True
+            if should_send(skey):
+                hrs = (now - first_seen) / 3600.0
+                due_keys.append(skey)
+                due_labels.append(f"{repo}#{num} ({hrs:.1f}h)")
 
-    if stalled_labels:
-        joined = ", ".join(stalled_labels[:5])
-        extra = f" (+{len(stalled_labels) - 5} more)" if len(stalled_labels) > 5 else ""
-        record_alert(
-            "ready_pr_stalled",
-            "warn",
-            f"[FLEET WATCHDOG] CLEAN PR(s) waiting to merge: {joined}{extra}. Dashboard: {dashboard_url}",
-        )
-    else:
-        clear_alert("ready_pr_stalled")
+    # A PR that left the ready list or stopped stalling drops its keys, so the
+    # state file does not grow without bound.
+    for table in (new_active, new_sent):
+        for k in [k for k in table if k.startswith(PR_STALL_PREFIX) and k not in current_stall_keys]:
+            del table[k]
+    new_active["ready_pr_stalled"] = bool(current_stall_keys)
+
+    if due_keys:
+        joined = ", ".join(due_labels[:5])
+        extra = f" (+{len(due_labels) - 5} more)" if len(due_labels) > 5 else ""
+        for skey in due_keys:
+            new_sent[skey] = now
+        alerts.append({
+            "key": "ready_pr_stalled",
+            "keys": due_keys,
+            "severity": "warn",
+            "message": f"[FLEET WATCHDOG] CLEAN PR(s) waiting to merge: {joined}{extra}. Dashboard: {dashboard_url}",
+        })
 
     return alerts, {
         "last_sent": new_sent,
@@ -258,7 +277,7 @@ def evaluate_snapshot(
     }
 
 
-def restore_failed_delivery(key, new_state, prior):
+def restore_failed_delivery(key, new_state, prior, keys=None):
     """Undo the state change for an alert whose Telegram send failed.
 
     Normal alert: restore the prior cooldown so the next tick retries.
@@ -267,6 +286,11 @@ def restore_failed_delivery(key, new_state, prior):
     last_sent) so the next healthy check emits the recovery again.
     """
     prior_sent = dict(prior.get("last_sent") or {})
+    if keys:
+        # A combined alert (stalled PRs): restore each PR's own cooldown.
+        for k in keys:
+            restore_failed_delivery(k, new_state, prior)
+        return
     suffix = "_recovered"
     if key.endswith(suffix):
         base = key[: -len(suffix)]
@@ -325,7 +349,7 @@ def main(argv=None):
             ok, note = send_telegram(a["message"], env_path=args.tg_env)
             delivery.append({**a, "sent": ok, "note": note})
             if not ok:
-                restore_failed_delivery(a["key"], new_state, prior)
+                restore_failed_delivery(a["key"], new_state, prior, keys=a.get("keys"))
 
     if not args.dry_run:
         save_json_atomic(args.state, new_state)
