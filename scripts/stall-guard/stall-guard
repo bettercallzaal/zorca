@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""stall-guard: catch a quiet board and a pane pile-up on the Desktop (ORD-2400).
+
+Built for the Error Log row on the Dec 13 quiet spell (page id
+435074f5adac8186bcb2e6edae53f3d4): the Desktop went quiet overnight while
+panes piled up, and nothing outside the stalled agents noticed. This runs
+outside every agent, with no model call, from the OS scheduler.
+
+Two checks, one run:
+
+  BOARD_QUIET     no Agent orders row for this machine was edited in the last
+                  --quiet-min minutes (default 60). The time is the newest
+                  "Last edited time" among rows whose Machine is --machine
+                  (default Desktop; "any" drops the filter).
+  PANES_OVER_CAP  more live agent panes than --pane-cap (default 8: the seat
+                  plus 7 workers). A live pane holds an agent, is connected
+                  and is not orphaned, as `orca terminal list --json` says.
+  CANNOT_READ     the board or the pane list could not be read. Never "all
+                  clear": it alerts like a catch and exits 2.
+
+DRY RUN IS THE DEFAULT. Without --send it prints what it would do and sends,
+runs and writes nothing of its own. With --send, each NEW catch:
+
+  1. Alerts. One line, mailed to --alert-to (the seat's Orca handle) with
+     `orca orchestration send`, and handed to --sender (for example
+     zao-notify.sh) when one is given, called as `<sender> "<line>" rung:3`
+     with NOTIFY_REPORT=1. A catch alerts again only after --repeat-min
+     (default 60) while it lasts; a catch that cleared and came back is new.
+  2. Acts, only through the existing guarded scripts in this repo:
+     - BOARD_QUIET runs scripts/watcher/nudge --send (restart a stuck
+       watcher). nudge sends the tick line only to an idle standing pane
+       named in its allowlist, after a fresh live read of that pane; it never
+       types into a busy pane and never restarts Claude Code.
+     - PANES_OVER_CAP runs scripts/precheck/reap-stale-tabs for each
+       --reap-prefix given. It closes only finished automation panes (a done
+       footer, no prompt, WAITING FOR YOU), one handle at a time. With no
+       --reap-prefix it alerts only.
+     Nothing else is closed, restarted or sent. No VPS, no settings.
+
+The Notion token is read the same way scripts/precheck/has-work reads it:
+NOTION_TOKEN from ~/.zao/private/notion-precheck.env, or the file named by
+ZORCA_PRECHECK_ENV. Zaal adds it himself; the value is never printed.
+--last-edit ISO skips the board read (tests, or a caller that already read it).
+
+State (what was alerted, and when) is one JSON file outside the repo:
+~/.zao/stall-guard-state.json, or --state.
+
+Exit codes: 0 = read everything, nothing caught. 1 = at least one catch.
+2 = could not run or could not read everything. Exit 2 is never all clear.
+"""
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+DATA_SOURCE = "41f074f5-adac-813b-98fe-000b6b8e7180"  # Agent orders
+API = "https://api.notion.com/v1/data_sources/%s/query" % DATA_SOURCE
+NOTION_VERSION = "2025-09-03"
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+NUDGE = os.path.join(REPO, "scripts", "watcher", "nudge")
+REAPER = os.path.join(REPO, "scripts", "precheck", "reap-stale-tabs")
+TIMEOUT = 20
+
+
+class CannotRead(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- reads
+
+def read_token(path):
+    """NOTION_TOKEN from a KEY=VALUE file, or None. Never printed."""
+    try:
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[len("export "):]
+                if line.startswith("NOTION_TOKEN="):
+                    return line.split("=", 1)[1].strip().strip("'\"") or None
+    except OSError:
+        return None
+    return None
+
+
+def http_post(token, body):
+    req = urllib.request.Request(
+        API, data=json.dumps(body).encode(), method="POST",
+        headers={"Authorization": "Bearer " + token, "Notion-Version": NOTION_VERSION,
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as err:
+        return err.code, None
+    except (urllib.error.URLError, OSError, ValueError):
+        return 0, None
+
+
+def board_body(machine):
+    body = {"sorts": [{"timestamp": "last_edited_time", "direction": "descending"}],
+            "page_size": 1}
+    if machine.lower() != "any":
+        body["filter"] = {"property": "Machine", "select": {"equals": machine}}
+    return body
+
+
+def last_board_edit(machine, token, post=http_post):
+    """Newest last_edited_time (aware datetime) for the machine's rows."""
+    code, data = post(token, board_body(machine))
+    if code != 200 or not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise CannotRead("Notion query failed, HTTP %s" % code)
+    if not data["results"]:
+        raise CannotRead("Notion returned no rows for Machine %s" % machine)
+    return parse_iso(data["results"][0].get("last_edited_time"))
+
+
+def parse_iso(text):
+    try:
+        dt = datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        raise CannotRead("not an ISO time: %r" % text)
+    if dt.tzinfo is None:
+        raise CannotRead("time has no zone: %r" % text)
+    return dt
+
+
+def run_cmd(argv, timeout=60, env=None):
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                             env=env, encoding="utf-8", errors="replace")
+        return res.returncode, res.stdout
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return -1, str(err)
+
+
+def live_panes(orca, run=run_cmd):
+    code, out = run([orca, "terminal", "list", "--json"])
+    if code != 0:
+        raise CannotRead("orca terminal list failed, exit %s" % code)
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        raise CannotRead("orca terminal list: output is not JSON")
+    result = doc.get("result") if isinstance(doc, dict) else None
+    rows = result.get("terminals") if isinstance(result, dict) else None
+    if doc.get("ok") is not True or not isinstance(rows, list):
+        raise CannotRead("orca terminal list: unexpected JSON shape")
+    if result.get("truncated"):
+        raise CannotRead("orca terminal list: the list was truncated")
+    return [r for r in rows if isinstance(r, dict) and r.get("agentIdentity")
+            and r.get("connected") is not False and not r.get("orphaned")]
+
+
+# ---------------------------------------------------------------- checks
+
+def find_catches(now, last_edit, panes, opts, errors):
+    """Return a list of (key, line). key is stable while the catch lasts."""
+    catches = []
+    for err in errors:
+        catches.append(("CANNOT_READ", "stall-guard %s: CANNOT_READ: %s" % (opts.machine, err)))
+    if last_edit is not None:
+        quiet = (now - last_edit).total_seconds() / 60.0
+        if quiet >= opts.quiet_min:
+            catches.append(("BOARD_QUIET:" + last_edit.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "stall-guard %s: BOARD_QUIET: no %s Agent orders row edited for %d min "
+                            "(last edit %s)" % (opts.machine, opts.machine, int(quiet),
+                                                last_edit.strftime("%Y-%m-%dT%H:%M:%SZ"))))
+    if panes is not None and len(panes) > opts.pane_cap:
+        catches.append(("PANES_OVER_CAP",
+                        "stall-guard %s: PANES_OVER_CAP: %d live agent panes, cap %d"
+                        % (opts.machine, len(panes), opts.pane_cap)))
+    return catches
+
+
+def due(state, key, now, repeat_min):
+    last = state.get("alerted", {}).get(key)
+    if last is None:
+        return True
+    try:
+        then = parse_iso(last)
+    except CannotRead:
+        return True
+    return (now - then).total_seconds() / 60.0 >= repeat_min
+
+
+def load_state(path):
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        raise CannotRead("state file unreadable: %s" % path)
+
+
+def save_state(path, state):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(state, fh, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- actions
+
+def alert(line, opts, run=run_cmd):
+    """Send one line on every configured channel. Returns a list of results."""
+    out = []
+    if opts.alert_to:
+        argv = [opts.orca, "orchestration", "send", "--to", opts.alert_to, "--type", "status",
+                "--subject", line, "--body", line, "--json"]
+        if opts.from_handle:
+            argv[3:3] = ["--from", opts.from_handle]
+        code, _ = run(argv)
+        out.append("orca mail %s" % ("sent" if code == 0 else "FAILED exit %s" % code))
+    if opts.sender:
+        env = dict(os.environ, NOTIFY_REPORT="1")
+        code, text = run([opts.sender, line, "rung:3"], env=env)
+        word = "result=sent" if "result=sent" in (text or "") else None
+        word = word or ("result=held" if "result=held" in (text or "") else None)
+        out.append("sender %s" % (word if code == 0 and word else "FAILED exit %s" % code))
+    if not out:
+        out.append("no channel set (--alert-to or --sender)")
+    return out
+
+
+def act(key, opts, run=run_cmd):
+    """Run the guarded script that answers this catch. Returns a short note."""
+    py = sys.executable or "python3"
+    if key.startswith("BOARD_QUIET"):
+        argv = [py, NUDGE, "--send"]
+        if opts.from_handle:
+            argv += ["--from", opts.from_handle]
+        code, _ = run(argv, timeout=600)
+        return "nudge exit %s" % code
+    if key == "PANES_OVER_CAP":
+        if not opts.reap_prefix:
+            return "no --reap-prefix, alert only"
+        argv = [py, REAPER]
+        for p in opts.reap_prefix:
+            argv += ["--title-prefix", p]
+        code, _ = run(argv, timeout=300)
+        return "reap-stale-tabs exit %s" % code
+    return "none"
+
+
+# ---------------------------------------------------------------- main
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="stall-guard", description="Quiet-board and pane-cap check (ORD-2400).")
+    ap.add_argument("--send", action="store_true", help="really alert and act; without it nothing is sent")
+    ap.add_argument("--machine", default="Desktop", help='Machine value to watch, or "any" (default Desktop)')
+    ap.add_argument("--quiet-min", type=float, default=60, help="minutes with no row edit before BOARD_QUIET")
+    ap.add_argument("--pane-cap", type=int, default=8, help="most live agent panes allowed (default 8)")
+    ap.add_argument("--repeat-min", type=float, default=60, help="minutes before the same catch alerts again")
+    ap.add_argument("--last-edit", default=None, help="ISO time of the last row edit; skips the board read")
+    ap.add_argument("--alert-to", default=os.environ.get("ZORCA_STALL_ALERT_TO"),
+                    help="Orca handle to mail each alert to (default $ZORCA_STALL_ALERT_TO)")
+    ap.add_argument("--from", dest="from_handle", default=os.environ.get("ZORCA_WATCHER_FROM"),
+                    help="handle this guard sends as (default $ZORCA_WATCHER_FROM)")
+    ap.add_argument("--sender", default=os.environ.get("ZORCA_STALL_SENDER"),
+                    help="notifier command, e.g. zao-notify.sh (default $ZORCA_STALL_SENDER)")
+    ap.add_argument("--reap-prefix", action="append", default=[], metavar="PREFIX",
+                    help="automation title prefix reap-stale-tabs may close when over the cap")
+    ap.add_argument("--state", default=os.path.join(os.path.expanduser("~"), ".zao", "stall-guard-state.json"))
+    ap.add_argument("--orca", default="orca", help="orca CLI name or path")
+    ap.add_argument("--test-label", default=None,
+                    help="prefix every alert line with this label, e.g. TEST (a live test of the alert)")
+    return ap
+
+
+def main(argv=None, post=http_post, run=run_cmd, now=None):
+    opts = build_parser().parse_args(argv)
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    errors = []
+
+    last_edit = None
+    try:
+        if opts.last_edit:
+            last_edit = parse_iso(opts.last_edit)
+        else:
+            env_path = os.environ.get("ZORCA_PRECHECK_ENV") or os.path.join(
+                os.path.expanduser("~"), ".zao", "private", "notion-precheck.env")
+            token = read_token(env_path)
+            if not token:
+                raise CannotRead("no NOTION_TOKEN in the precheck env file")
+            last_edit = last_board_edit(opts.machine, token, post=post)
+    except CannotRead as err:
+        errors.append("board: %s" % err)
+
+    panes = None
+    try:
+        panes = live_panes(opts.orca, run=run)
+    except CannotRead as err:
+        errors.append("panes: %s" % err)
+
+    try:
+        state = load_state(opts.state)
+    except CannotRead as err:
+        errors.append(str(err))
+        state = {}
+
+    catches = find_catches(now, last_edit, panes, opts, errors)
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if last_edit is not None:
+        print("board: last %s edit %s, %d min ago" % (
+            opts.machine, last_edit.strftime("%Y-%m-%dT%H:%M:%SZ"), int((now - last_edit).total_seconds() / 60)))
+    if panes is not None:
+        print("panes: %d live agent panes, cap %d" % (len(panes), opts.pane_cap))
+
+    alerted = dict(state.get("alerted", {}))
+    keys_now = set()
+    for key, line in catches:
+        keys_now.add(key)
+        if opts.test_label:
+            line = "%s %s" % (opts.test_label, line)
+        if not due(state, key, now, opts.repeat_min):
+            print("held (alerted under %d min ago): %s" % (opts.repeat_min, line))
+            continue
+        if not opts.send:
+            print("[dry-run] would alert: %s" % line)
+            if key != "CANNOT_READ":
+                print("[dry-run] would act: %s" % ("nudge --send" if key.startswith("BOARD_QUIET")
+                                                     else "reap-stale-tabs" if opts.reap_prefix else "alert only"))
+            continue
+        print("alert: %s -> %s" % (line, "; ".join(alert(line, opts, run=run))))
+        if key != "CANNOT_READ":
+            print("act: %s" % act(key, opts, run=run))
+        alerted[key] = stamp
+
+    if opts.send:
+        # A catch that cleared is forgotten, so it alerts at once if it comes back.
+        state["alerted"] = {k: v for k, v in alerted.items() if k in keys_now}
+        state["last_run"] = stamp
+        try:
+            save_state(opts.state, state)
+        except OSError as err:
+            print("state not saved: %s" % err)
+            return 2
+    if not catches:
+        print("all clear")
+    if errors:
+        return 2
+    return 1 if catches else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,43 @@
+# stall-guard (ORD-2400)
+
+The check for the Error Log row on the Dec 13 quiet spell (page id
+435074f5adac8186bcb2e6edae53f3d4): the Desktop went quiet overnight while panes
+piled up, and nothing outside the stalled agents noticed. Same stall the night
+of Dec 13 to 14 (ORD-2400 Details).
+
+`stall-guard` runs outside every agent, from the OS scheduler, with no model
+call. Python 3 standard library only. Read the header of the file for the
+full contract.
+
+| Catch | When | Alert | Act |
+|---|---|---|---|
+| BOARD_QUIET | no Agent orders row with Machine = Desktop edited for 60 min | Orca mail to the seat, plus the notifier at rung 3 if set | `scripts/watcher/nudge --send`: the tick line to an idle standing pane only, after a fresh live read |
+| PANES_OVER_CAP | more than 8 live agent panes | same | `scripts/precheck/reap-stale-tabs` for each `--reap-prefix`: finished automation panes only |
+| CANNOT_READ | board or pane list unreadable | same | none; exit 2 |
+
+Dry run is the default; `--send` alerts and acts. A catch alerts again only
+after 60 minutes while it lasts. It never closes a busy pane, never restarts
+Claude Code, and never touches the VPS or any setting. Those limits match the
+standing go list (ORD-2169: restart a stuck watcher, close an idle pane after
+a live check).
+
+## Tests
+
+    python -m unittest scripts/stall-guard/test_stall_guard.py
+
+## Going live (needs Zaal, not done by this PR)
+
+1. The Notion token for the board read: Zaal saves NOTION_TOKEN to
+   `~/.zao/private/notion-precheck.env` on the Desktop himself (the same file
+   `scripts/precheck/has-work` reads). Without it every run is CANNOT_READ and
+   exits 2.
+2. The restart allowlist: the seat's Orca handle mapped to `coordinator`, in a
+   local file named by `ZORCA_WATCHER_PANES` (see `scripts/watcher/nudge`).
+   Empty, the nudge sends nothing and exits 2.
+3. Optional phone alert: `--sender zao-notify.sh` once `tg.env` is on the
+   Desktop. Until then the alert is Orca mail only.
+4. A Windows scheduled task every 10 minutes (a setting, so Zaal's go):
+
+       schtasks /Create /SC MINUTE /MO 10 /TN "zorca stall-guard" /TR "python <repo>\scripts\stall-guard\stall-guard --send --alert-to <seat handle> --from <seat handle>"
+
+The Error Log row is marked Enforced only once this runs.
