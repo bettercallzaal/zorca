@@ -265,7 +265,12 @@ def run_batch(
         state = "MAIN-GREEN" if rc == 0 and "MAIN-GREEN" in combined else (
             "MAIN-RED" if "MAIN-RED" in combined else (
                 "MAIN-PENDING" if "MAIN-PENDING" in combined else (
-                    "MAIN-UNKNOWN" if "MAIN-UNKNOWN" in combined else "VERIFY-ERROR"
+                    "MAIN-UNKNOWN" if "MAIN-UNKNOWN" in combined else (
+                        # zao-merge prints MAIN-UNCHECKED (rc 0) when the repo runs no CI on
+                        # push to main. It is its own state, not an error and not a pass
+                        # (ORD-2395: 5 of 6 merges read VERIFY-ERROR for this reason).
+                        "MAIN-UNCHECKED" if "MAIN-UNCHECKED" in combined else "VERIFY-ERROR"
+                    )
                 )
             )
         )
@@ -282,7 +287,8 @@ def run_batch(
                 idx, vres = fut.result()
                 verified_by_idx[idx] = vres
                 done_v += 1
-                emit(f"  [{done_v}/{len(to_verify)}] {vres['main_state']:18} {vres['repo']}#{vres['number']} main@{(vres.get('merge_sha') or '?')[:8]}")
+                emit(f"  [{done_v}/{len(to_verify)}] {vres['main_state']:18} {vres['repo']}#{vres['number']} main@{(vres.get('merge_sha') or '?')[:8]}"
+                     + ("  (no push CI, not a pass)" if vres["main_state"] == "MAIN-UNCHECKED" else ""))
         for vres in verified_by_idx:
             results["verified"].append(vres)
             if vres["main_state"] != "MAIN-GREEN":
