@@ -36,3 +36,12 @@ Order maker, one watchdog, today and backlog (Zaal, 12 Dec 2026, ORD-2237 Q1, Q2
 - One WATCHDOG on the live board, every 10 minutes around the clock, replaces Claude Watch, Codex Watch and the Antigravity watcher from the day it is running (date set by Zaal); until then the current watchers and scripts stay in force. It flags stalls on the day page and pages Telegram at most once an hour, only for a blocked basic or security.
 - Agent orders gets two views: TODAY (created in the last 24 hours, or Urgent and not closed, or Status changed in the last 24 hours; UTC) and BACKLOG (everything else). Workers pull from TODAY first, then BACKLOG oldest first. TODAY is the pull view; the 10-minute Urgent alarm query in orchestrator.md stays as it is. Nothing is closed for age.
 - Max chat only talks with Zaal and sends requests to the order maker. It runs no board queries or checks, except reading what it needs to answer him.
+
+Never idle (Zaal, 13 Dec 2026, ORD-2351), not yet on the laws page. These hold on the Desktop now; the Mac follows them when it is back.
+
+- A worker that finishes pulls the next Open order itself: Urgent first, then TODAY, then BACKLOG oldest first. It does not wait for the coordinator. "running 0" while Open orders exist is a stall.
+- A claim that has not started within 15 minutes goes back to Open for any free worker, with one line why, and is written up as a stall. Started means a signed work line on the row after the claim line. This replaces the 60-minute release from ORD-2232 for claims; it releases, never closes.
+- Keep up to 5 workers busy, and up to 7 while CPU stays under 80%. Read CPU from the load snapshot, not from memory.
+- The coordinator writes a handoff file at 15% context left, then runs /compact or opens a fresh coordinator tab. Never /clear.
+- Every write on a row or page is signed with the worker: "Worker N".
+- Every stall goes on the week-goal scorecard (the WEEK GOAL order) with its cause, one line each.

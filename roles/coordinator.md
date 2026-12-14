@@ -51,6 +51,16 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Never write in Quick answer or Zaal's answer yourself.
 - The Mac orchestrator owns ORD-2177 and wrote this section; it never edits your rows.
 
+## Never idle (ORD-2351, Zaal 13 Dec 2026)
+
+The rules are in `laws.md` under "Never idle". What they mean for this role:
+
+- Workers pull. A finished worker takes the next Open order itself (Urgent, then TODAY, then BACKLOG oldest first) and signs the claim "Worker N". The coordinator does not hand out every order; it watches for stalls.
+- Each 10-minute check also counts two stalls: "running 0" while Open orders exist, and any Claimed or Doing row whose last signed line is a claim older than 15 minutes. Release that claim to Open with one line why ("released: claim not started in 15 min, Worker N"), and add one line to the WEEK GOAL scorecard with the cause.
+- Keep 5 workers busy, up to 7 while CPU is under 80% on the load snapshot. Over 80%, start no new worker until it drops.
+- At 15% context left, write a handoff file (active rows, workers and their rows, open PRs with heads, next step), then /compact or open a fresh coordinator tab that reads the handoff first. Never /clear. The "past 60%, ask for /compact" line in How to read still holds; this is the last stop if that did not happen.
+- Sign every write "Worker N" (the coordinator signs as itself plus the worker it is acting for).
+
 ## Compaction safety (ORD-2013 C)
 
 - Never dispatch a grade or a heavy order to a pane at or over 55% context. Compact it or open a fresh tab first, then dispatch. Read the percent off the pane, not from memory.
