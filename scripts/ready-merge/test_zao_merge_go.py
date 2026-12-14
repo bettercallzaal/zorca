@@ -112,7 +112,7 @@ class ZaoMergeGoTests(unittest.TestCase):
             if "--no-wait-main" in cmd:
                 return 1, "merged on GitHub, then post-merge step failed", ""
             if cmd[:3] == ["gh", "pr", "view"]:
-                return 0, json.dumps({"state": "MERGED", "mergedAt": "2026-12-14T02:17:00Z", "mergeCommit": {"oid": M1}}), ""
+                return 0, json.dumps({"state": "MERGED", "mergedAt": "2026-12-14T02:17:00Z", "mergeCommit": {"oid": M1}, "headRefOid": H1}), ""
             if "--verify-main-only" in cmd:
                 return 0, f"MAIN-GREEN: main at {cmd[-1][:8]} is clean", ""
             return 1, "", ""
@@ -146,6 +146,83 @@ class ZaoMergeGoTests(unittest.TestCase):
             retry_delay=0,
         )
         self.assertFalse(res["merged"][0]["merged"])
+
+    def test_nonzero_zao_merge_and_github_merged_at_other_head_is_not_this_merge(self):
+        # Codex and Claude on #69: a PR merged at a head other than the pinned one must not
+        # be recorded as this run's merge, and must not reach the main check.
+        calls = []
+
+        def fake_runner(cmd, timeout=180):
+            calls.append(cmd)
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                return 1, "REFUSED: head moved", ""
+            if cmd[:3] == ["gh", "pr", "view"]:
+                self.assertIn("headRefOid", cmd[-1])
+                return 0, json.dumps({"state": "MERGED", "mergedAt": "2026-12-14T02:17:00Z", "mergeCommit": {"oid": M1}, "headRefOid": H2}), ""
+            if "--verify-main-only" in cmd:
+                return 0, f"MAIN-GREEN: main at {cmd[-1][:8]} is clean", ""
+            return 1, "", ""
+
+        lines = []
+        res = zmg.run_batch(
+            [{"repo": "ZAODEVZ/iman-desk", "number": 263, "head": H1, "extra_args": []}],
+            execute=True,
+            runner=fake_runner,
+            meta_fn=lambda r, n, runner=None: (M1, ""),
+            on_progress=lines.append,
+            retry_delay=0,
+        )
+        self.assertFalse(res["merged"][0]["merged"])
+        self.assertEqual(res["merged"][0]["state"], "MERGED-OTHER-HEAD")
+        self.assertEqual(res["exit_code"], 1)
+        self.assertEqual(res["verified"], [])
+        self.assertFalse(any("--verify-main-only" in c for c in calls))
+        self.assertTrue(any("MERGED-OTHER-HEAD" in l and H2[:8] in l and H1[:8] in l for l in lines), lines)
+
+    def test_nonzero_zao_merge_github_merged_with_no_head_readable_is_not_this_merge(self):
+        def fake_runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                return 1, "post-merge step failed", ""
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return 0, json.dumps({"state": "MERGED", "mergedAt": "2026-12-14T02:17:00Z", "mergeCommit": {"oid": M1}}), ""
+            return 1, "", ""
+
+        res = zmg.run_batch(
+            [{"repo": "ZAODEVZ/iman-desk", "number": 263, "head": H1, "extra_args": []}],
+            execute=True,
+            runner=fake_runner,
+            meta_fn=lambda r, n, runner=None: (M1, ""),
+            retry_delay=0,
+        )
+        self.assertFalse(res["merged"][0]["merged"])
+        self.assertEqual(res["merged"][0]["state"], "MERGED-OTHER-HEAD")
+        self.assertEqual(res["exit_code"], 1)
+
+    def test_main_green_only_from_a_line_starting_with_the_green_form_for_this_sha(self):
+        # Codex on #69: a zero-exit output that merely contains MAIN-GREEN must not pass.
+        for bad in ("warning: not MAIN-GREEN yet, see log",
+                    f"MAIN-GREEN: main at {M2[:8]} is clean"):
+            def fake_runner(cmd, timeout=180, out=bad):
+                if "--dry-run" in cmd:
+                    return 0, "DRY RUN: every pre-merge gate passed", ""
+                if "--no-wait-main" in cmd:
+                    return 0, "merged", ""
+                if "--verify-main-only" in cmd:
+                    return 0, out, ""
+                return 1, "", ""
+
+            res = zmg.run_batch(
+                [{"repo": "bettercallzaal/DJ-ZAO", "number": 113, "head": H1, "extra_args": []}],
+                execute=True,
+                runner=fake_runner,
+                meta_fn=lambda r, n, runner=None: (M1, ""),
+            )
+            self.assertNotEqual(res["verified"][0]["main_state"], "MAIN-GREEN", bad)
+            self.assertEqual(res["exit_code"], 1, bad)
 
     def test_main_red_surfaces_nonzero_exit(self):
         def fake_runner(cmd, timeout=180):
