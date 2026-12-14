@@ -306,6 +306,8 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         alerts, s2 = wd.evaluate_snapshot(snap, now + 7200, s1, now + 7200)
         self.assertEqual(len(alerts), 1)
         msg = alerts[0]["message"]
+        self.assertIn("CLEAN PR(s) on the ready list 2h or more: ", msg)
+        self.assertNotIn("waiting to merge", msg)
         self.assertIn("(+2 more)", msg)
         # Exactly 5 PR labels, and they are the first 5 due PRs.
         self.assertEqual(msg.count("bettercallzaal/zorca#"), 5)

@@ -283,7 +283,7 @@ def evaluate_snapshot(
             "key": "ready_pr_stalled",
             "keys": due_keys,
             "severity": "warn",
-            "message": f"[FLEET WATCHDOG] CLEAN PR(s) waiting to merge: {joined}{extra}.{link}",
+            "message": f"[FLEET WATCHDOG] CLEAN PR(s) on the ready list {pr_stall_seconds / 3600:g}h or more: {joined}{extra}.{link}",
         })
 
     return alerts, {
