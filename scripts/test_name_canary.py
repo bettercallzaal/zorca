@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Tests for scripts/name-canary. Standard library only. No network, no panes.
+"""Tests for scripts/name-canary (ORD-2415). Standard library only. No network, no panes.
 
 Run from the repo root:  python3 scripts/test_name_canary.py -v
 """
 import importlib.machinery
 import importlib.util
 import os
+import shutil
+import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _loader = importlib.machinery.SourceFileLoader("name_canary", os.path.join(HERE, "name-canary"))
@@ -14,66 +17,163 @@ _spec = importlib.util.spec_from_loader("name_canary", _loader)
 nc = importlib.util.module_from_spec(_spec)
 _loader.exec_module(nc)
 
-B = "●"
-GOOD = ["  some output", B + " Zaal, ORD-2415 is claimed.", "  Called Notion", "❯ "]
-BAD = ["  some output", B + " ORD-2415 is claimed.", "  Called Notion", "❯ "]
+B = "\u25cf"
 
 
-class LatestReply(unittest.TestCase):
-    def test_tagged_reply_is_ok(self):
-        self.assertEqual(nc.verdict(GOOD)[0], "ok")
+def screen(*replies):
+    """A screen with each reply separated by tool output, like a real pane."""
+    lines = []
+    for i, r in enumerate(replies):
+        lines += ["  Called Notion %d" % i, B + " " + r]
+    return lines + ["\u276f "]
 
-    def test_missing_tag_is_a_miss(self):
-        self.assertEqual(nc.verdict(BAD), ("miss", "ORD-2415 is claimed."))
 
-    def test_tool_call_and_notices_are_not_replies(self):
-        lines = [B + " Zaal, done.", B + " Bash(git status)", B + ' Agent "x" finished',
-                 B + ' Task "y" completed in background', B + " notion-fetch(id)"]
-        self.assertEqual(nc.verdict(lines), ("ok", "Zaal, done."))
+class Replies(unittest.TestCase):
+    def test_tagged_and_untagged(self):
+        self.assertEqual([b for _, b in nc.replies(screen("Zaal, done.", "no tag"))],
+                         ["Zaal, done.", "no tag"])
 
-    def test_no_reply_on_screen(self):
-        self.assertEqual(nc.verdict(["  Called Notion", "❯ "])[0], "noreply")
+    def test_tool_calls_notices_status_bar_spinners_are_not_replies(self):
+        lines = [B + " Zaal, real", B + " Bash(git status)", B + ' Agent "x" finished',
+                 B + ' Task "y" completed in background', B + " notion-fetch(id)",
+                 "  " + B + " main", B + " Running red controls \u00b7 2m 0s",
+                 B + " Running 1 shell command \u00b7 7s \u2193"]
+        self.assertEqual([b for _, b in nc.replies(lines)], ["Zaal, real"])
 
     def test_mac_bullet(self):
-        self.assertEqual(nc.verdict(["⏺ Zaal, hi"])[0], "ok")
+        self.assertEqual([b for _, b in nc.replies(["\u23fa Zaal, hi"])], ["Zaal, hi"])
 
-    def test_status_bar_and_elapsed_notices_are_not_replies(self):
-        lines = [B + " Zaal, real reply", "  " + B + " main", B + " Running red controls \u00b7 2m 0s",
-                 B + " Running 1 shell command \u00b7 7s \u2193"]
-        self.assertEqual(nc.verdict(lines), ("ok", "Zaal, real reply"))
-
-    def test_latest_reply_wins(self):
-        self.assertEqual(nc.verdict([B + " Zaal, old", B + " new without tag"])[0], "miss")
+    def test_same_first_line_different_context_are_two_replies(self):
+        rs = nc.replies(screen("Same line", "Same line"))
+        self.assertEqual(len(rs), 2)
+        self.assertNotEqual(rs[0][0], rs[1][0])
 
 
 class Step(unittest.TestCase):
     def test_one_miss_does_not_flag_two_do(self):
         st = {}
-        self.assertFalse(nc.step(st, "p", ("miss", "a"), 1000))
-        self.assertTrue(nc.step(st, "p", ("miss", "b"), 1600))
+        self.assertFalse(nc.step(st, "p", screen("a"), 1000)[2])
+        kind, _, flag = nc.step(st, "p", screen("a", "b"), 1600)
+        self.assertEqual(kind, "miss")
+        self.assertTrue(flag)
 
-    def test_same_reply_seen_twice_is_one_miss(self):
+    def test_same_screen_twice_is_not_a_new_miss(self):
         st = {}
-        nc.step(st, "p", ("miss", "a"), 1000)
-        self.assertFalse(nc.step(st, "p", ("miss", "a"), 1600))
+        nc.step(st, "p", screen("a"), 1000)
+        self.assertEqual(nc.step(st, "p", screen("a"), 1600)[0], "seen")
+        self.assertEqual(st["p"]["misses"], 1)
 
-    def test_tagged_reply_resets(self):
+    def test_identical_first_lines_both_count(self):
         st = {}
-        nc.step(st, "p", ("miss", "a"), 1000)
-        nc.step(st, "p", ("ok", "Zaal, b"), 1100)
-        self.assertFalse(nc.step(st, "p", ("miss", "c"), 1200))
+        nc.step(st, "p", screen("Zaal, x", "Same line"), 0)
+        self.assertTrue(nc.step(st, "p", screen("Zaal, x", "Same line", "Same line"), 10)[2])
+
+    def test_tagged_reply_between_polls_resets(self):
+        st = {}
+        nc.step(st, "p", screen("a"), 0)
+        # Since the last run: a tagged reply, then an untagged one. Streak is 1, not 2.
+        kind, _, flag = nc.step(st, "p", screen("a", "Zaal, ok", "c"), 10)
+        self.assertEqual(kind, "miss")
+        self.assertFalse(flag)
+        self.assertEqual(st["p"]["misses"], 1)
+
+    def test_tagged_latest_is_ok(self):
+        st = {}
+        self.assertEqual(nc.step(st, "p", screen("a", "Zaal, b"), 0)[0], "ok")
+        self.assertEqual(st["p"]["misses"], 0)
 
     def test_at_most_once_an_hour(self):
         st = {}
-        nc.step(st, "p", ("miss", "a"), 0)
-        self.assertTrue(nc.step(st, "p", ("miss", "b"), 10))
-        self.assertFalse(nc.step(st, "p", ("miss", "c"), 20))
-        self.assertTrue(nc.step(st, "p", ("miss", "d"), 10 + nc.HOUR))
+        nc.step(st, "p", screen("a"), 0)
+        self.assertTrue(nc.step(st, "p", screen("a", "b"), 10)[2])
+        self.assertFalse(nc.step(st, "p", screen("a", "b", "c"), 20)[2])
+        self.assertTrue(nc.step(st, "p", screen("a", "b", "c", "d"), 10 + nc.HOUR)[2])
 
-    def test_noreply_never_flags(self):
+    def test_cooldown_is_per_pane(self):
         st = {}
-        for t in range(5):
-            self.assertFalse(nc.step(st, "p", ("noreply", None), t))
+        for p in ("p1", "p2"):
+            nc.step(st, p, screen("a"), 0)
+        self.assertTrue(nc.step(st, "p1", screen("a", "b"), 10)[2])
+        self.assertTrue(nc.step(st, "p2", screen("a", "b"), 11)[2])
+
+    def test_noreply_never_flags_and_keeps_streak(self):
+        st = {}
+        nc.step(st, "p", screen("a"), 0)
+        self.assertEqual(nc.step(st, "p", ["  Called Notion", "\u276f "], 5)[0], "noreply")
+        self.assertEqual(st["p"]["misses"], 1)
+        self.assertTrue(nc.step(st, "p", screen("b"), 10)[2])
+
+
+class StateFile(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.path = os.path.join(self.d, "s.json")
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def test_cooldown_survives_restart(self):
+        st = {}
+        nc.step(st, "p", screen("a"), 0)
+        self.assertTrue(nc.step(st, "p", screen("a", "b"), 10)[2])
+        nc.save_state(self.path, st)
+        st2, warn = nc.load_state(self.path)
+        self.assertIsNone(warn)
+        self.assertFalse(nc.step(st2, "p", screen("a", "b", "c"), 20)[2])
+
+    def test_missing_file_is_a_quiet_first_run(self):
+        self.assertEqual(nc.load_state(self.path), ({}, None))
+
+    def test_corrupt_file_is_reported(self):
+        with open(self.path, "w") as f:
+            f.write("{not json")
+        st, warn = nc.load_state(self.path)
+        self.assertEqual(st, {})
+        self.assertIn("unreadable", warn)
+
+    def test_corrupt_file_makes_main_exit_2(self):
+        with open(self.path, "w") as f:
+            f.write("[]")
+        with mock.patch.object(nc, "panes_orca", return_value=iter([])):
+            self.assertEqual(nc.main(["--state", self.path]), 2)
+
+    def test_write_is_atomic_and_leaves_no_temp(self):
+        nc.save_state(self.path, {"p": {"misses": 1}})
+        self.assertEqual(os.listdir(self.d), ["s.json"])
+
+
+class Hosts(unittest.TestCase):
+    def test_dash_host_is_refused(self):
+        for h in ("-oProxyCommand=x", "-p", "a b", "zaal@host;rm"):
+            with self.assertRaises(ValueError):
+                nc.check_host(h)
+
+    def test_normal_hosts_pass(self):
+        for h in ("zaal@ansuz", "zaal@100.86.220.18", "ansuz"):
+            self.assertEqual(nc.check_host(h), h)
+
+    def test_bad_host_exits_2_without_running_ssh(self):
+        d = tempfile.mkdtemp()
+        try:
+            with mock.patch.object(nc, "run") as r:
+                rc = nc.main(["--source", "tmux:-oProxyCommand=x", "--state", os.path.join(d, "s.json")])
+            self.assertEqual(rc, 2)
+            r.assert_not_called()
+        finally:
+            shutil.rmtree(d)
+
+    def test_every_tmux_pane_is_read(self):
+        calls = []
+
+        def fake_run(cmd, timeout=30):
+            calls.append(cmd[-1])
+            if "list-panes" in cmd[-1]:
+                return "s1:0.0\ns1:0.1\ns2:1.0\nbad;target\n"
+            return B + " Zaal, hi\n"
+        with mock.patch.object(nc, "run", side_effect=fake_run):
+            got = [p for p, _, _ in nc.panes_tmux("zaal@ansuz")]
+        self.assertEqual(got, ["tmux:zaal@ansuz:s1:0.0", "tmux:zaal@ansuz:s1:0.1", "tmux:zaal@ansuz:s2:1.0"])
+        self.assertFalse(any("bad;target" in c for c in calls))
 
 
 if __name__ == "__main__":
