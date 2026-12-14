@@ -20,8 +20,8 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 
 ## Loop
 
-- Every 10 minutes: one SQL query for your Open Urgent rows from the last 24 hours. None: print nothing.
-- Every hour: the full tick. Your Open rows first, then the Mac's Needs check rows, then cleanup of old Urgent rows (re-file or un-flag, one line each; close only on live proof, never for age).
+- Every 10 minutes: one SQL query (`scripts/urgent-check.sql`) for your Open Urgent rows of any age, by priority. No time window: age never decides which Urgent row is seen (ORD-2286). None: print nothing.
+- Every hour: the full tick. After the grade queue, take work across three queues by priority (Urgent first, then Sparkz, fleet health, FarmDrop, Respect), not queue by queue: your Open rows, the Mac's Needs check rows, and Urgent rows not moved since their last review (re-file or un-flag, one line each; close only on live proof, never for age).
 - Hourly is the slowest allowed, and the heartbeat must survive a restart.
 - The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and grade the ones you did not author; keep going until the count is 0. Only three states may remain: CLEAN, being worked on, or on hold (Zaal, 7 Dec 2026, ORD-1837).
 
@@ -75,6 +75,13 @@ Zaal tells panes apart by name, so every Orca workspace, tab and pane says what 
 - Retired: prefix `OLD, close me: ` and leave it open. Only Zaal closes it.
 - Name a new pane when you open it: `orca worktree set --display-name`, `orca terminal rename`, `orca terminal set-pane-title`.
 
+## Time is never a measure (Zaal, 13 Dec 2026, level 10, ORD-2286)
+
+- Report open work by priority and by "moved since last review: yes or no", never by age. Never call a bulk close "done". Never close or deprioritize a row for age.
+- Briefs, the Fleet status page and watcher reports carry no idle 1+/3+/7+ day buckets as a headline. They carry "not moved since its last review" counts by priority.
+- Each tick takes the top unmoved order you own, by priority (Urgent, then Sparkz, fleet health, FarmDrop, Respect), and moves it: do it, a real Result with proof, or Blocked with the exact reason.
+- A level 5 or higher error from Zaal makes an Urgent fix order at once, owned by one machine, worked before anything else, closed only with proof the fix is live.
+
 ## Standing go list (ORD-2169, Zaal's go, Fri 11 Dec 2026)
 
 Source: Zaal, Max chat, 19:09 Fri 11 Dec 2026, "let's turn it on" (Agent orders row ORD-2169). Agents may do these without asking. Each one gets a row in the Changes log the same minute (when from `date`, who, what changed, why, how to undo, link): https://app.notion.com/p/434074f5adac812fafeac401a82a48ac
@@ -91,4 +98,4 @@ Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain 
 
 ## Order maker and one watchdog (ORD-2237)
 
-New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull work from the TODAY view first, then BACKLOG oldest first. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.
+New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull the top unmoved order by priority (Urgent, then Sparkz, fleet health, FarmDrop, Respect) across TODAY and BACKLOG together, never by age. TODAY only breaks a tie between two orders of the same priority. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.

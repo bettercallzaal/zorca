@@ -24,6 +24,13 @@ Standing order (Zaal, 7 Dec 2026, ORD-1837), not yet on the laws page:
 
 - Each heartbeat drains the grade queue first when it is not empty. An open PR may only be CLEAN, being worked on, or on hold.
 
+Time is never a measure (Zaal, 13 Dec 2026, level 10, ORD-2286), not yet on the laws page:
+
+- Report open work by priority and by "moved since last review: yes or no", never by age. Never call a bulk close "done". Never close or deprioritize anything for age: an order from a week ago is still work that has not moved.
+- No age buckets (idle 1+, 3+, 7+ days) as a headline in a brief, the Fleet status page or a watcher report. Use "not moved since its last review" counts by priority.
+- Each 5-minute tick takes the top unmoved agent-owned order by priority (Urgent, then Sparkz, fleet health, FarmDrop, Respect) and moves it: do it, write a real Result with proof, or set Blocked with the exact reason. Post the count of agent orders moved per hour on the Fleet status page, on its own line, separate from the agent-session count line.
+- Any error Zaal rates level 5 or above makes an Urgent fix order at once, owned by one machine, worked before anything else, closed only with proof the fix is live. The error-log ingest creates it.
+
 No orphan states (Zaal, 8 Dec 2026, ORD-1951), not yet on the laws page. Full table in `owners.md`:
 
 - Every status has exactly one agent queue that picks it up. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings.
@@ -34,5 +41,5 @@ Order maker, one watchdog, today and backlog (Zaal, 12 Dec 2026, ORD-2237 Q1, Q2
 
 - New orders are made in one place: the ORDER MAKER lane. Max chat, Mac and Desktop lanes, watchers, Muse, Hermes and the CRM router send it a request instead of filing orders directly. A lane still files its own send-back rows, rows for its own work and answer rows. Muse, Hermes and the CRM router are the existing Zaal-side bots; the lane gets an owners.md entry when it is created. It checks for an existing order first (fold in, never duplicate), merges duplicates, writes the order complete (who, what, done-when), sizes it, picks one owner machine and respects the cap of 3 in progress (count of Claimed plus Doing rows per machine, read from Agent orders Status). It merges only duplicates it finds while making an order; the standing-go-list item for agents stays for existing rows. It runs on the VPS if `claude auth status` there shows signed in, else on the Mac, and reports requests in, orders made, merged and refused in the morning brief.
 - One WATCHDOG on the live board, every 10 minutes around the clock, replaces Claude Watch, Codex Watch and the Antigravity watcher from the day it is running (date set by Zaal); until then the current watchers and scripts stay in force. It flags stalls on the day page and pages Telegram at most once an hour, only for a blocked basic or security.
-- Agent orders gets two views: TODAY (created in the last 24 hours, or Urgent and not closed, or Status changed in the last 24 hours; UTC) and BACKLOG (everything else). Workers pull from TODAY first, then BACKLOG oldest first. TODAY is the pull view; the 10-minute Urgent alarm query in orchestrator.md stays as it is. Nothing is closed for age.
+- Agent orders gets two views: TODAY (created in the last 24 hours, or Urgent and not closed, or Status changed in the last 24 hours; UTC) and BACKLOG (everything else). Workers pull the top unmoved order by priority (Urgent, then Sparkz, fleet health, FarmDrop, Respect) across TODAY and BACKLOG together, never by age; TODAY only breaks a tie between two orders of the same priority (ORD-2286 supersedes the TODAY-first pull here). The 10-minute Urgent query has no time window: it reads every Open Urgent row, by priority. Nothing is closed for age.
 - Max chat only talks with Zaal and sends requests to the order maker. It runs no board queries or checks, except reading what it needs to answer him.
