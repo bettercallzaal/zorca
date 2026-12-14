@@ -51,6 +51,16 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Never write in Quick answer or Zaal's answer yourself.
 - The Mac orchestrator owns ORD-2177 and wrote this section; it never edits your rows.
 
+## Never idle (ORD-2351, proposed, takes effect on merge)
+
+The rules, with their source, are in `laws.md` under "Never idle". What they mean for this role:
+
+- Workers pull. A finished worker takes the next Open order itself (Urgent, then TODAY, then BACKLOG oldest first) and signs the claim "Worker N". The coordinator does not hand out every order; it watches for stalls.
+- Each 10-minute check also counts two stalls. The first is "running 0" while Open orders exist. The second is a Claimed or Doing row that meets the release rule: Release a Claimed or Doing row back to Open only when all three hold, checked in this order: (1) the row has no signed work line at all since its claim line; (2) the claim is more than 15 minutes old; (3) a live check of the owner's pane or worker, made right then (orca terminal list or ListAgents, not memory), shows the owner is not on that row. The row counts as a stall only after (3). If any of the three fails, leave the row as it is. The release is one line on the row saying why; it releases, never closes. Then add one line with the cause to the WEEK GOAL scorecard row. Release lines and scorecard lines are internal Notion board writes, not outside posts, so they need no go from Zaal.
+- Workers: keep 5 busy while Open orders exist, and start a 6th or 7th only while CPU on the load snapshot is below 80%. At 80% or above, start no new worker of any number and let the running ones finish; under 5 then is not a stall.
+- At 15% context left, write a handoff file (active rows, workers and their rows, open PRs with heads, next step), then /compact or open a fresh coordinator tab that reads the handoff first. Never /clear. The "past 60%, ask for /compact" line in How to read still holds; this is the last stop if that did not happen.
+- Sign every write "Worker N" (the coordinator signs as itself plus the worker it is acting for).
+
 ## Compaction safety (ORD-2013 C)
 
 - Never dispatch a grade or a heavy order to a pane at or over 55% context. Compact it or open a fresh tab first, then dispatch. Read the percent off the pane, not from memory.
