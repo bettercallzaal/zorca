@@ -7,6 +7,10 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import socket
+import subprocess
+import urllib.error
+import urllib.request
 import os
 import sys
 import tempfile
@@ -78,11 +82,20 @@ class GithubPaths(unittest.TestCase):
         self.assertEqual(g("https://github.com/o/r/pull/12"), "repos/o/r/pulls/12")
         self.assertEqual(g("https://github.com/o/r/pull/12/files"), "repos/o/r/pulls/12")
         self.assertEqual(g("https://github.com/o/r/pull/12#issuecomment-99"), "repos/o/r/issues/comments/99")
+        # Codex NEEDS_WORK 3: on a blob link the path is what is proven, never a fragment.
+        self.assertEqual(g("https://github.com/o/r/blob/gone/a.md#issuecomment-99"),
+                         "repos/o/r/contents/a.md?ref=gone")
+        self.assertEqual(g("https://github.com/o/r/blob/main/a.md#L4-L9"), "repos/o/r/contents/a.md?ref=main")
         self.assertEqual(g("https://github.com/o/r/issues/7"), "repos/o/r/issues/7")
         self.assertEqual(g("https://github.com/o/r/commit/abc123"), "repos/o/r/commits/abc123")
         self.assertEqual(g("https://github.com/o/r/actions/runs/55"), "repos/o/r/actions/runs/55")
         self.assertEqual(g("https://github.com/o/r/blob/main/a/b.md"), "repos/o/r/contents/a/b.md?ref=main")
         self.assertEqual(g("https://github.com/o/r"), "repos/o/r")
+        # Claude NEEDS_WORK: an unmapped sub-path must not fall back to the repo root.
+        self.assertEqual(g("https://github.com/o/r/releases/tag/v1"), dpc.UNMAPPED)
+        self.assertEqual(g("https://github.com/o/r/wiki/Page"), dpc.UNMAPPED)
+        self.assertEqual(dpc.open_link("https://github.com/o/r/releases/tag/v1",
+                                       gh=lambda p, t: (True, "should not be called"))[0], None)
         self.assertIsNone(g("https://github.com/o"))
         self.assertIsNone(g("https://trysparkz.com/explore"))
 
@@ -113,30 +126,139 @@ class Verdicts(unittest.TestCase):
         self.assertNotIn("https://app.notion.com/p/z", op.asked, "Notion links must not be opened")
         self.assertEqual(sorted(op.asked), ["https://dead.test/a", "https://ok.test/a"], "each URL opened once")
 
+    def test_proof_in_top_line_counts(self):
+        # Results put the newest line on top (ORD-1406, ORD-757). A proof in the top
+        # line counts the same as one in any other line; position is never read.
+        top = "[W5] 03:00Z CLOSE, Done: https://ok.test/proof<br />[W1] 01:00Z Stays Needs check."
+        bottom = "[W5] 03:00Z CLOSE, Done.<br />[W1] 01:00Z proof https://ok.test/proof"
+        v, _ = self.run_rows([{"Order ID": "1", "Result": top}, {"Order ID": "2", "Result": bottom}],
+                             {"https://ok.test/proof"})
+        self.assertEqual(v, {"1": "PROVEN", "2": "PROVEN"})
+
     def test_notion_plus_dead_outside_is_dead(self):
         v, _ = self.run_rows([{"Order ID": "9", "Result": "https://app.notion.com/p/q https://dead.test/"}], set())
         self.assertEqual(v["9"], "DEAD")
 
 
+def http_error(code):
+    def urlopen(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, code, "x", {}, None)
+    return urlopen
+
+
+def raising(exc):
+    def urlopen(req, timeout=None):
+        raise exc
+    return urlopen
+
+
+class RealFetchPath(unittest.TestCase):
+    """Codex NEEDS_WORK 1 and 4: the real http_opens and gh_opens, with only the
+    network call swapped. A refusal or a timeout is UNKNOWN, never PROVEN."""
+
+    def setUp(self):
+        self.real_urlopen = urllib.request.urlopen
+        self.real_run = subprocess.run
+
+    def tearDown(self):
+        urllib.request.urlopen = self.real_urlopen
+        subprocess.run = self.real_run
+
+    def opens(self, urlopen, url="https://site.test/p"):
+        urllib.request.urlopen = urlopen
+        return dpc.open_link(url, timeout=1)[0]
+
+    def test_403_and_429_are_unknown(self):
+        for code in (401, 403, 405, 429, 500, 503):
+            self.assertIsNone(self.opens(http_error(code)), code)
+
+    def test_404_and_410_are_missing(self):
+        for code in (404, 410):
+            self.assertIs(self.opens(http_error(code)), False, code)
+
+    def test_timeouts_are_unknown(self):
+        self.assertIsNone(self.opens(raising(socket.timeout("t"))))
+        self.assertIsNone(self.opens(raising(TimeoutError("t"))))
+        self.assertIsNone(self.opens(raising(urllib.error.URLError(socket.timeout("t")))))
+
+    def test_name_that_does_not_resolve_is_missing(self):
+        self.assertIs(self.opens(raising(urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed")))), False)
+
+    def gh(self, rc, stderr):
+        subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, rc, "", stderr)
+        return dpc.open_link("https://github.com/o/r/pull/1", timeout=1)[0]
+
+    def test_gh_paths(self):
+        self.assertIs(self.gh(0, ""), True)
+        self.assertIs(self.gh(1, "gh: Not Found (HTTP 404)"), False)
+        self.assertIsNone(self.gh(1, "gh: API rate limit exceeded (HTTP 403)"))
+        self.assertIsNone(self.gh(1, "gh: HTTP 429"))
+        self.assertIsNone(self.gh(1, "error connecting to api.github.com"))
+
+    def test_row_with_only_a_refused_link_is_unknown_and_red(self):
+        urllib.request.urlopen = http_error(403)
+        res = dpc.check([{"Order ID": "7", "Result": "Proof: https://site.test/p"}], workers=1)
+        self.assertEqual(res[0]["verdict"], "UNKNOWN")
+        urllib.request.urlopen = http_error(429)
+        out = io.StringIO()
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
+            json.dump({"results": [{"Order ID": "7", "Result": "https://site.test/p"}], "has_more": False}, f)
+        try:
+            with redirect_stdout(out):
+                rc = dpc.main([f.name])
+        finally:
+            os.unlink(f.name)
+        self.assertEqual(rc, 1)
+        self.assertIn("UNKNOWN      ORD-7", out.getvalue())
+        self.assertNotIn("1 PROVEN", out.getvalue())
+
+
 class Main(unittest.TestCase):
-    def run_main(self, payload, good):
+    def run_main(self, payload, good, more_pages=()):
         real = dpc.open_link
         dpc.open_link = fake_opener(good)
+        names = []
         try:
-            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
-                f.write(payload if isinstance(payload, str) else json.dumps(payload))
+            for page in (payload, *more_pages):
+                with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
+                    f.write(page if isinstance(page, str) else json.dumps(page))
+                names.append(f.name)
             out, err = io.StringIO(), io.StringIO()
             with redirect_stdout(out), redirect_stderr(err):
-                rc = dpc.main([f.name])
+                rc = dpc.main(names)
             return rc, out.getvalue(), err.getvalue()
         finally:
             dpc.open_link = real
-            os.unlink(f.name)
+            for n in names:
+                os.unlink(n)
+
+    def test_partial_page_is_refused(self):
+        # Codex NEEDS_WORK 2: a first page that says has_more must not exit 0.
+        page1 = {"results": [{"Order ID": "1", "Result": "https://ok.test/"}], "has_more": True, "next_cursor": "c1"}
+        rc, out, err = self.run_main(page1, {"https://ok.test/"})
+        self.assertEqual(rc, 2)
+        self.assertIn("partial input", err)
+        self.assertEqual(out, "")
+
+    def test_every_page_passed_is_checked(self):
+        page1 = {"results": [{"Order ID": "1", "Result": "https://ok.test/"}], "has_more": True, "next_cursor": "c1"}
+        page2 = {"results": [{"Order ID": "2", "Result": "https://ok.test/"},
+                             {"Order ID": "1", "Result": "https://ok.test/"}], "has_more": False}
+        rc, out, _ = self.run_main(page1, {"https://ok.test/"}, more_pages=(page2,))
+        self.assertEqual(rc, 0)
+        self.assertIn("2 PROVEN of 2 rows", out)
+
+    def test_pages_out_of_order_are_refused(self):
+        last = {"results": [{"Order ID": "2", "Result": "https://ok.test/"}], "has_more": False}
+        first = {"results": [{"Order ID": "1", "Result": "https://ok.test/"}], "has_more": True, "next_cursor": "c1"}
+        rc, _, err = self.run_main(last, {"https://ok.test/"}, more_pages=(first,))
+        self.assertEqual(rc, 2)
+        self.assertIn("partial input", err)
 
     def test_green_when_every_row_proven(self):
         rc, out, _ = self.run_main({"results": [{"Order ID": "1", "Result": "https://ok.test/"}]}, {"https://ok.test/"})
         self.assertEqual(rc, 0)
-        self.assertIn("TOTAL: 0 DEAD, 0 NO-LINK, 0 NOTION-ONLY, 1 PROVEN of 1 rows", out)
+        self.assertIn("TOTAL: 0 DEAD, 0 UNKNOWN, 0 NO-LINK, 0 NOTION-ONLY, 1 PROVEN of 1 rows", out)
 
     def test_red_control(self):
         # A Done row whose only proof link is dead MUST turn the run red. If this

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """done-proof-check - does every Done row's Result carry a proof link that opens?
 
-    done-proof-check ROWS.json [--json] [--timeout 15] [--workers 8]
+    done-proof-check PAGE1.json [PAGE2.json ...] [--json] [--timeout 30] [--workers 4]
     done-proof-check - < ROWS.json
 
 WHY (ORD-2394, round 1; idea 1 of the Idea chain). A row goes Done when its Result
@@ -22,24 +22,34 @@ HOW A LINK IS OPENED (read only; nothing is written anywhere):
     issue comment, commit, Actions run, blob/tree path or the repo itself.
   - Notion links (notion.so, app.notion.com, mention-page) are NOT opened: that
     needs a login. They are counted, not trusted.
-  - Any other http(s) link gets a GET; a status below 400 opens, and so does
-    401, 403, 405 or 429 (the server is there, it refused a bot).
+  - Any other http(s) link gets a GET; a status below 400 opens. 404 and other
+    4xx, or a name that does not resolve, is missing. 401, 403, 405, 429, 5xx,
+    a timeout or an SSL error is UNKNOWN: never PROVEN, never DEAD.
+  - gh: only HTTP 404 or 410 is missing; auth, rate limit or network is UNKNOWN.
+  - A blob or tree link is proven by its path at its ref, never by a fragment.
+  - Any other github.com sub-path (releases, wiki...) is UNKNOWN: the repo root
+    existing says nothing about it.
+  - Where a link sits in the Result does not matter. Results put the newest line
+    on top, and every line is read, so a proof in any line counts.
   - A bare Notion page id (8-4-4-4-12 hex) counts as a Notion link.
   - A file name Notion auto-linked (http://LOOP-BRIEF.md) is not a link.
 
 VERDICT PER ROW:
   PROVEN       at least one non-Notion link opens
-  DEAD         it has non-Notion links and none of them opens
+  DEAD         it has non-Notion links and every one of them is missing
+  UNKNOWN      none opens, and at least one could not be told (refused, timeout)
   NOTION-ONLY  its only links are Notion pages, so nothing outside Notion was checked
   NO-LINK      the Result has no link at all
 
-EXIT. 0 every row PROVEN. 1 at least one row is DEAD, NOTION-ONLY or NO-LINK.
-2 could not run (bad input, no rows). Report only: it changes no row.
+EXIT. 0 every row PROVEN. 1 at least one row is DEAD, UNKNOWN, NOTION-ONLY or
+NO-LINK. 2 could not run: bad input, no rows, or a partial row set (a page that
+says has_more without the pages after it). Report only: it changes no row.
 """
 import argparse
 import concurrent.futures
 import json
 import re
+import socket
 import subprocess
 import sys
 import urllib.error
@@ -55,8 +65,10 @@ TRAILING = ".,;:!?'\""
 # Notion turns a bare file name into a link: "LOOP-BRIEF.md" becomes http://LOOP-BRIEF.md.
 # Those are not proof and never open, so they are dropped.
 FILE_HOST = re.compile(r"\.(md|py|sh|json|txt|ts|tsx|js|yml|yaml|sql|toml|cmd|ps1)$", re.I)
-# A server that answers 401, 403, 405 or 429 is there; it refused an unsigned bot GET.
-REACHABLE = {401, 403, 405, 429}
+# 401, 403, 405 and 429 say the server refused this GET (a login, a bot wall, a
+# method or a rate limit), not that the page is missing. The link is UNKNOWN:
+# never counted as opening, never as dead. Fail closed.
+REFUSED = {401, 403, 405, 429}
 
 
 def clean(url):
@@ -93,8 +105,12 @@ def is_notion(url):
     return host in NOTION_HOSTS or host.endswith(".notion.site")
 
 
+UNMAPPED = "UNMAPPED"
+
+
 def github_api_path(url):
-    """The `gh api` path that proves a github.com URL exists, or None."""
+    """The `gh api` path that proves a github.com URL exists, UNMAPPED for a
+    github.com path this script cannot prove, or None for a non-repo URL."""
     p = urllib.parse.urlparse(url)
     if (p.hostname or "").lower() != "github.com":
         return None
@@ -103,9 +119,12 @@ def github_api_path(url):
         return None
     repo = f"repos/{parts[0]}/{parts[1]}"
     rest = parts[2:]
-    frag = p.fragment or ""
-    m = re.match(r"issuecomment-(\d+)$", frag)
-    if m:
+    if len(rest) >= 3 and rest[0] in ("blob", "tree"):
+        # The path is what proves a blob link; a fragment on it never stands in for it.
+        path = "/".join(rest[2:])
+        return f"{repo}/contents/{path}?ref={rest[1]}"
+    m = re.match(r"issuecomment-(\d+)$", p.fragment or "")
+    if m and len(rest) == 2 and rest[0] in ("pull", "issues") and rest[1].isdigit():
         return f"{repo}/issues/comments/{m.group(1)}"
     if len(rest) >= 2 and rest[0] == "pull" and rest[1].isdigit():
         return f"{repo}/pulls/{rest[1]}"
@@ -115,10 +134,11 @@ def github_api_path(url):
         return f"{repo}/commits/{rest[1]}"
     if len(rest) >= 3 and rest[0] == "actions" and rest[1] == "runs" and rest[2].isdigit():
         return f"{repo}/actions/runs/{rest[2]}"
-    if len(rest) >= 3 and rest[0] in ("blob", "tree"):
-        path = "/".join(rest[2:])
-        return f"{repo}/contents/{path}?ref={rest[1]}"
-    return repo
+    if not rest:
+        return repo
+    # Any other github.com path (releases, wiki, a tag page...) is not mapped. The
+    # repo root existing proves nothing about the sub-path, so it is UNKNOWN.
+    return UNMAPPED
 
 
 def gh_opens(api_path, timeout):
@@ -126,11 +146,15 @@ def gh_opens(api_path, timeout):
         p = subprocess.run(["gh", "api", api_path, "--silent"], capture_output=True,
                            text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
-        return False, f"gh failed: {e.__class__.__name__}"
+        return None, f"gh could not run: {e.__class__.__name__}"
     if p.returncode == 0:
         return True, "gh 200"
     err = (p.stderr or "").strip().splitlines()
-    return False, "gh: " + (err[-1][:120] if err else f"rc {p.returncode}")
+    how = "gh: " + (err[-1][:120] if err else f"rc {p.returncode}")
+    # Only a 404 (or 410) says the thing is not there. Auth, rate limit, network: UNKNOWN.
+    if re.search(r"HTTP (404|410)\b", p.stderr or ""):
+        return False, how
+    return None, how
 
 
 def http_opens(url, timeout):
@@ -139,16 +163,24 @@ def http_opens(url, timeout):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status < 400, f"http {r.status}"
     except urllib.error.HTTPError as e:
-        if e.code in REACHABLE:
-            return True, f"http {e.code} (reachable, refused a bot)"
-        return e.code < 400, f"http {e.code}"
-    except Exception as e:  # URLError, timeout, ssl: the link does not open
-        return False, f"http error: {e.__class__.__name__}"
+        if e.code in REFUSED or e.code >= 500:
+            return None, f"http {e.code} (refused or server error: UNKNOWN)"
+        return False, f"http {e.code}"
+    except (TimeoutError, socket.timeout) as e:
+        return None, f"http timeout: {e.__class__.__name__}"
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, (TimeoutError, socket.timeout)):
+            return None, "http timeout: URLError"
+        return False, f"http error: {str(e.reason)[:80]}"
+    except Exception as e:  # ssl and the rest: did not open, but not proven missing
+        return None, f"http error: {e.__class__.__name__}"
 
 
 def open_link(url, timeout=15, gh=gh_opens, http=http_opens):
-    """(opens, how) for one non-Notion link."""
+    """(opens, how) for one non-Notion link. opens is True, False (missing) or None (UNKNOWN)."""
     api = github_api_path(url)
+    if api == UNMAPPED:
+        return None, "github.com path not mapped to an API read: UNKNOWN"
     if api is not None:
         return gh(api, timeout)
     return http(url, timeout)
@@ -161,14 +193,35 @@ def judge(links, opened):
     outside = [u for u in links if not is_notion(u)]
     if not outside:
         return "NOTION-ONLY"
-    return "PROVEN" if any(opened[u][0] for u in outside) else "DEAD"
+    states = [opened[u][0] for u in outside]
+    if any(st is True for st in states):
+        return "PROVEN"
+    if any(st is None for st in states):
+        return "UNKNOWN"
+    return "DEAD"
 
 
-def load_rows(data):
-    rows = data.get("results") if isinstance(data, dict) else data
-    if not isinstance(rows, list):
-        raise ValueError("no 'results' list in the input")
-    return rows
+def load_rows(pages):
+    """Rows from one or more query pages. Refuses a partial set: every page but one
+    must say has_more, and the last must not. A query that stopped early is not checked."""
+    rows, more = [], 0
+    for data in pages:
+        part = data.get("results") if isinstance(data, dict) else data
+        if not isinstance(part, list):
+            raise ValueError("no 'results' list in the input")
+        if isinstance(data, dict) and (data.get("has_more") or data.get("next_cursor")):
+            more += 1
+        rows.extend(part)
+    if more != len(pages) - 1 or (pages and isinstance(pages[-1], dict) and pages[-1].get("has_more")):
+        raise ValueError(f"partial input: {more} of {len(pages)} page(s) say has_more; "
+                         "pass every page of the query, in order, ending with the page that has no next_cursor")
+    seen, out = set(), []
+    for r in rows:
+        key = str(r.get("Order ID") or r.get("url") or id(r))
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
 
 
 def check(rows, opener=None, workers=8, timeout=15):
@@ -199,16 +252,16 @@ def check(rows, opener=None, workers=8, timeout=15):
 
 
 def report(results):
-    order = {"DEAD": 0, "NO-LINK": 1, "NOTION-ONLY": 2, "PROVEN": 3}
+    order = {"DEAD": 0, "UNKNOWN": 1, "NO-LINK": 2, "NOTION-ONLY": 3, "PROVEN": 4}
     lines = []
     counts = {k: 0 for k in order}
     for x in sorted(results, key=lambda x: (order[x["verdict"]], x["order"])):
         counts[x["verdict"]] += 1
         line = f"{x['verdict']:<12} ORD-{x['order']}"
-        if x["verdict"] == "DEAD":
+        if x["verdict"] in ("DEAD", "UNKNOWN"):
             line += "  " + "; ".join(f"{l['url']} ({l['how']})" for l in x["links"] if not l["notion"])
         elif x["verdict"] == "PROVEN":
-            ok = next(l for l in x["links"] if l["opens"])
+            ok = next(l for l in x["links"] if l["opens"] is True)
             line += f"  {ok['url']} ({ok['how']})"
         lines.append(line)
     lines.append("TOTAL: " + ", ".join(f"{counts[k]} {k}" for k in order) + f" of {len(results)} rows")
@@ -217,14 +270,20 @@ def report(results):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("rows", help="JSON file from a rows-mode Agent orders query, or - for stdin")
+    ap.add_argument("rows", nargs="+", help="JSON page(s) from a rows-mode Agent orders query, in order, or - for stdin")
     ap.add_argument("--json", action="store_true", help="print the per-row results as JSON")
-    ap.add_argument("--timeout", type=float, default=15)
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--timeout", type=float, default=30)
+    ap.add_argument("--workers", type=int, default=4)
     a = ap.parse_args(argv)
     try:
-        raw = sys.stdin.read() if a.rows == "-" else open(a.rows, encoding="utf-8").read()
-        rows = load_rows(json.loads(raw))
+        pages = []
+        for f in a.rows:
+            if f == "-":
+                pages.append(json.loads(sys.stdin.read()))
+            else:
+                with open(f, encoding="utf-8") as fh:
+                    pages.append(json.loads(fh.read()))
+        rows = load_rows(pages)
     except (OSError, ValueError) as e:
         print(f"done-proof-check: could not read rows: {e}", file=sys.stderr)
         return 2
