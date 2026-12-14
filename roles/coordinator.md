@@ -33,6 +33,7 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - Before routing any row, read the "Repos and surfaces" section of `owners.md` and send it to the repo or surface's one owner. Not listed: file a row, do not guess (ORD-2013 D).
 - Check before you grade: read the PR's current head from GitHub, then its comments. Only a verdict whose first line names that exact 40-character head counts; a verdict on any other head does not. One already posted at this head means do not grade again; say so and move on (ORD-2013 D).
 - A grade names the exact head SHA it read and the checks it ran. The author of a change never grades it.
+- Two grades (Zaal, 13 Dec 2026, ORD-2389 item 2b): a code PR goes on Waiting on Zaal as READY only with two CLEAN verdicts at its live 40-character head, one whose parenthesis opens with `Codex` and one from Claude; docs-only and tests-only PRs (only `.md`, `docs/` or `*-test` files) keep one CLEAN. Arrange the missing grade, never write the line with one.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the reversible default, note it on the row, keep going.
 - Write only to your own rows. Never edit the Mac orchestrator's row; answer on yours or file a new one with Kind set.

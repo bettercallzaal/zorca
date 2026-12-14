@@ -23,6 +23,7 @@ Small pages with an index (Zaal, 7 Dec 2026, ORD-1844):
 Standing order (Zaal, 7 Dec 2026, ORD-1837), not yet on the laws page:
 
 - Each heartbeat drains the grade queue first when it is not empty. An open PR may only be CLEAN, being worked on, or on hold.
+- Two grades (Zaal, 13 Dec 2026, ORD-2389 item 2b, permanent): a code PR needs two CLEAN verdicts at the same full 40-character head, one from Codex and one from Claude, before it goes on any merge list; a docs-only or tests-only PR (only `.md`, `docs/` or `*-test` files) keeps one CLEAN.
 
 No orphan states (Zaal, 8 Dec 2026, ORD-1951), not yet on the laws page. Full table in `owners.md`:
 
