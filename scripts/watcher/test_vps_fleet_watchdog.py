@@ -95,7 +95,7 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         keys = {a["key"] for a in alerts}
         self.assertEqual(keys, {"mac_ssd_low", "quota_crit"})
 
-    def test_ready_pr_stalled_2h_or_more_alerts_and_clears_when_merged(self):
+    def test_ready_pr_stalled_2h_or_more_alerts_and_clears_when_it_leaves_the_ready_list(self):
         now = 1_700_000_000.0
         snap = healthy_snapshot()
         snap["prs"]["ready"] = [{"repo": "bettercallzaal/poidhz", "number": 274, "head": "c880ed9359ba"}]
@@ -109,7 +109,7 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         self.assertEqual([a["key"] for a in a2], ["ready_pr_stalled"])
         self.assertIn("bettercallzaal/poidhz#274", a2[0]["message"])
 
-        # Merged (ready list empty) -> clears tracking
+        # Left the ready list (list empty) -> clears tracking
         snap["prs"]["ready"] = []
         a3, s3 = wd.evaluate_snapshot(snap, now + 7550, s2, now + 7560, pr_stall_seconds=7200)
         self.assertEqual(a3, [])
@@ -153,7 +153,7 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         self.assertEqual([a["key"] for a in a4], ["ready_pr_stalled"])
         self.assertIn("bettercallzaal/zorca#2", a4[0]["message"])
         self.assertNotIn("bettercallzaal/zorca#1 ", a4[0]["message"])
-        # Both merged: their keys leave the state.
+        # Both left the ready list: their keys leave the state.
         snap["prs"]["ready"] = []
         _, s5 = wd.evaluate_snapshot(snap, now + 15000, s4, now + 15010)
         self.assertEqual([k for k in s5["last_sent"] if k.startswith("ready_pr_stalled:")], [])
@@ -305,7 +305,14 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         _, s1 = wd.evaluate_snapshot(snap, now - 10, {}, now)
         alerts, s2 = wd.evaluate_snapshot(snap, now + 7200, s1, now + 7200)
         self.assertEqual(len(alerts), 1)
-        self.assertIn("(+2 more)", alerts[0]["message"])
+        msg = alerts[0]["message"]
+        self.assertIn("(+2 more)", msg)
+        # Exactly 5 PR labels, and they are the first 5 due PRs.
+        self.assertEqual(msg.count("bettercallzaal/zorca#"), 5)
+        for n in range(1, 6):
+            self.assertIn(f"bettercallzaal/zorca#{n} (", msg)
+        for n in (6, 7):
+            self.assertNotIn(f"bettercallzaal/zorca#{n} (", msg)
         self.assertEqual(len(alerts[0]["keys"]), 7)
         self.assertEqual(len([k for k in s2["last_sent"] if k.startswith("ready_pr_stalled:")]), 7)
 

@@ -11,7 +11,8 @@ when:
   3. Mac SSD drops below 20 GB free (G, Gi, GB and GiB are all read as the
      same 1 GB; K, M, T and P scale by 1024).
   4. Weekly Claude quota reaches 80% or 90%.
-  5. Any CLEAN Ready PR waits unmerged for 2 hours or more. Each PR head has
+  5. Any CLEAN Ready PR is on the ready list for 2 hours or more (tracked
+     from the first time the watchdog saw that head). Each PR head has
      its own 4-hour cooldown. One combined message names up to 5 of the PRs
      that are due, plus "+N more" for the rest, and every due PR is marked
      sent (or, if the send fails, every due PR's cooldown is restored).
@@ -295,9 +296,10 @@ def evaluate_snapshot(
 
 
 def restore_failed_delivery(key, new_state, prior, keys=None):
-    """Undo the state change for an alert whose Telegram send failed.
+    """Restore the prior cooldown for an alert whose Telegram send failed.
 
-    Normal alert: restore the prior cooldown so the next tick retries.
+    Normal alert: restore the prior cooldown so the next tick retries. Its
+    active flag stays set, because the condition is still true.
     Recovery notice (key ends in _recovered): the condition was already
     marked inactive, so mark it active again (and restore its prior
     last_sent) so the next healthy check emits the recovery again.
@@ -322,7 +324,7 @@ def restore_failed_delivery(key, new_state, prior, keys=None):
 
 
 def main(argv=None, opener=None):
-    ap = argparse.ArgumentParser(description="Zero-LLM 24/7 VPS fleet watchdog")
+    ap = argparse.ArgumentParser(description="Zero-LLM VPS fleet watchdog")
     ap.add_argument("--snapshot", default=DEFAULT_STATE_FILE)
     ap.add_argument("--state", default=DEFAULT_WATCHDOG_STATE)
     ap.add_argument("--tg-env", default=DEFAULT_TG_ENV)
