@@ -8,8 +8,10 @@ import importlib.util
 import io
 import json
 import socket
+import ssl
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 import os
 import sys
@@ -181,8 +183,48 @@ class RealFetchPath(unittest.TestCase):
         self.assertIsNone(self.opens(raising(TimeoutError("t"))))
         self.assertIsNone(self.opens(raising(urllib.error.URLError(socket.timeout("t")))))
 
-    def test_name_that_does_not_resolve_is_missing(self):
-        self.assertIs(self.opens(raising(urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed")))), False)
+    def test_other_4xx_is_unknown(self):
+        # Claude NEEDS_WORK 7687030525: only a real 404 or 410 is DEAD.
+        for code in (400, 406, 418, 451):
+            self.assertIsNone(self.opens(http_error(code)), code)
+
+    def test_dns_failure_is_unknown(self):
+        self.assertIsNone(self.opens(raising(urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed")))))
+
+    def test_ssl_and_certificate_failure_is_unknown(self):
+        cert = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+        self.assertIsNone(self.opens(raising(urllib.error.URLError(cert))))
+        self.assertIsNone(self.opens(raising(urllib.error.URLError(ssl.SSLError(1, "handshake")))))
+        self.assertIsNone(self.opens(raising(ssl.SSLError(1, "bare"))))
+
+    def test_refused_connection_is_unknown(self):
+        self.assertIsNone(self.opens(raising(urllib.error.URLError(ConnectionRefusedError(10061, "refused")))))
+
+    def blob(self, answers, url):
+        """gh answers keyed by the ref in the contents read: True, 404 or 'rate'."""
+        asked = []
+
+        def run(cmd, **kw):
+            path = next(x for x in cmd if "contents/" in x)
+            ref = urllib.parse.unquote(path.split("?ref=")[1])
+            asked.append(ref)
+            a = answers.get(ref, 404)
+            if a is True:
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            err = "gh: Not Found (HTTP 404)" if a == 404 else "gh: API rate limit exceeded (HTTP 403)"
+            return subprocess.CompletedProcess(cmd, 1, "", err)
+        subprocess.run = run
+        return dpc.open_link(url, timeout=1)[0], asked
+
+    def test_branch_with_a_slash_is_resolved(self):
+        # Claude NEEDS_WORK note: blob/feature/x/a.md is ref feature/x + a.md.
+        ok, asked = self.blob({"feature/x": True}, "https://github.com/o/r/blob/feature/x/a.md")
+        self.assertIs(ok, True)
+        self.assertEqual(asked, ["feature", "feature/x"])
+
+    def test_blob_missing_only_when_every_split_is_404(self):
+        self.assertIs(self.blob({}, "https://github.com/o/r/blob/feature/x/a.md")[0], False)
+        self.assertIsNone(self.blob({"feature/x": "rate"}, "https://github.com/o/r/blob/feature/x/a.md")[0])
 
     def gh(self, rc, stderr):
         subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, rc, "", stderr)

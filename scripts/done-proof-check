@@ -22,11 +22,15 @@ HOW A LINK IS OPENED (read only; nothing is written anywhere):
     issue comment, commit, Actions run, blob/tree path or the repo itself.
   - Notion links (notion.so, app.notion.com, mention-page) are NOT opened: that
     needs a login. They are counted, not trusted.
-  - Any other http(s) link gets a GET; a status below 400 opens. 404 and other
-    4xx, or a name that does not resolve, is missing. 401, 403, 405, 429, 5xx,
-    a timeout or an SSL error is UNKNOWN: never PROVEN, never DEAD.
+  - Any other http(s) link gets a GET; a status below 400 opens. Only HTTP 404
+    or 410 is missing. Every other failure is UNKNOWN, never PROVEN and never
+    DEAD: other 4xx, 5xx, a timeout, a name that does not resolve, an SSL or
+    certificate error, a refused connection.
   - gh: only HTTP 404 or 410 is missing; auth, rate limit or network is UNKNOWN.
   - A blob or tree link is proven by its path at its ref, never by a fragment.
+    A branch name may hold "/", so every split of ref and path is tried: any
+    that opens proves it, any UNKNOWN makes it UNKNOWN, and it is missing only
+    when every split is a 404.
   - Any other github.com sub-path (releases, wiki...) is UNKNOWN: the repo root
     existing says nothing about it.
   - Where a link sits in the Result does not matter. Results put the newest line
@@ -68,7 +72,6 @@ FILE_HOST = re.compile(r"\.(md|py|sh|json|txt|ts|tsx|js|yml|yaml|sql|toml|cmd|ps
 # 401, 403, 405 and 429 say the server refused this GET (a login, a bot wall, a
 # method or a rate limit), not that the page is missing. The link is UNKNOWN:
 # never counted as opening, never as dead. Fail closed.
-REFUSED = {401, 403, 405, 429}
 
 
 def clean(url):
@@ -163,17 +166,31 @@ def http_opens(url, timeout):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status < 400, f"http {r.status}"
     except urllib.error.HTTPError as e:
-        if e.code in REFUSED or e.code >= 500:
-            return None, f"http {e.code} (refused or server error: UNKNOWN)"
-        return False, f"http {e.code}"
+        if e.code in (404, 410):
+            return False, f"http {e.code}"
+        return None, f"http {e.code} (not a 404 or 410: UNKNOWN)"
     except (TimeoutError, socket.timeout) as e:
         return None, f"http timeout: {e.__class__.__name__}"
     except urllib.error.URLError as e:
-        if isinstance(e.reason, (TimeoutError, socket.timeout)):
-            return None, "http timeout: URLError"
-        return False, f"http error: {str(e.reason)[:80]}"
+        # DNS (gaierror), SSL or certificate, refused, timeout: the link did not
+        # open, but nothing says it is gone. Only a real 404 or 410 is DEAD.
+        return None, f"http error (UNKNOWN): {str(e.reason)[:80]}"
     except Exception as e:  # ssl and the rest: did not open, but not proven missing
         return None, f"http error: {e.__class__.__name__}"
+
+
+def blob_candidates(url):
+    """Every (ref, path) `gh api` read for a blob or tree link, shortest ref first.
+    A branch name may hold "/", so blob/a/b/c.md is ref a + b/c.md or ref a/b + c.md."""
+    p = urllib.parse.urlparse(url)
+    if (p.hostname or "").lower() != "github.com":
+        return []
+    parts = [x for x in p.path.split("/") if x]
+    if len(parts) < 5 or parts[2] not in ("blob", "tree"):
+        return []
+    repo, rest = f"repos/{parts[0]}/{parts[1]}", parts[3:]
+    return [f"{repo}/contents/{'/'.join(rest[k:])}?ref={urllib.parse.quote('/'.join(rest[:k]), safe='')}"
+            for k in range(1, len(rest))]
 
 
 def open_link(url, timeout=15, gh=gh_opens, http=http_opens):
@@ -181,6 +198,17 @@ def open_link(url, timeout=15, gh=gh_opens, http=http_opens):
     api = github_api_path(url)
     if api == UNMAPPED:
         return None, "github.com path not mapped to an API read: UNKNOWN"
+    cands = blob_candidates(url)
+    if len(cands) > 1:
+        seen = []
+        for c in cands:
+            ok, how = gh(c, timeout)
+            if ok:
+                return True, how
+            seen.append((ok, how))
+        if any(ok is None for ok, _ in seen):
+            return None, "blob ref unclear: " + next(h for ok, h in seen if ok is None)
+        return False, seen[0][1] + f" (all {len(cands)} ref/path splits missing)"
     if api is not None:
         return gh(api, timeout)
     return http(url, timeout)
