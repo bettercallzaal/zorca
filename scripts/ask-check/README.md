@@ -51,3 +51,15 @@ python3 scripts/ask-check/test_ask_live_check.py
 ```
 
 No network: gh and `zao-merge-ready` are injected.
+
+Red control: copy `ask-live-check` somewhere else, delete the two lines of the CI
+gate in `check_pr` (`if ci != "green":` and its `return "DROP", ...`), then run
+the same tests on the copy:
+
+```
+python3 scripts/ask-check/test_ask_live_check.py --against /path/to/the/copy
+```
+
+Four tests must fail: `test_red_ci_drops`, `test_running_ci_drops`,
+`test_no_ci_drops` and `test_red_status_context_drops`. If they pass, the tests
+do not prove the gate.

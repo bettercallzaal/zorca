@@ -2,6 +2,9 @@
 """Tests for scripts/ask-check/ask-live-check. No network: gh and zao-merge-ready are injected.
 
 Run: python3 scripts/ask-check/test_ask_live_check.py
+Red control: python3 scripts/ask-check/test_ask_live_check.py --against COPY
+  runs the same tests on another copy of the script (for example one with the CI gate
+  removed), so a reviewer can show the tests fail without the fix. See README.md.
 """
 import importlib.machinery
 import importlib.util
@@ -14,7 +17,15 @@ from contextlib import redirect_stdout
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
-_loader = importlib.machinery.SourceFileLoader("ask_live_check", os.path.join(HERE, "ask-live-check"))
+TARGET = os.path.join(HERE, "ask-live-check")
+if "--against" in sys.argv:  # red control seam: test another copy of the script
+    i = sys.argv.index("--against")
+    if i + 1 >= len(sys.argv):
+        sys.exit("test_ask_live_check: --against needs a file")
+    TARGET = os.path.abspath(sys.argv[i + 1])
+    del sys.argv[i:i + 2]
+    print(f"testing {TARGET}", file=sys.stderr)
+_loader = importlib.machinery.SourceFileLoader("ask_live_check", TARGET)
 _spec = importlib.util.spec_from_loader("ask_live_check", _loader)
 alc = importlib.util.module_from_spec(_spec)
 _loader.exec_module(alc)
