@@ -274,6 +274,44 @@ class ZaoMergeGoTests(unittest.TestCase):
         self.assertEqual(res["merged"][0]["merge_sha"], M1)
         self.assertEqual(res["verified"][0]["merge_sha"], M1)
 
+    def test_recovered_merge_with_green_main_still_exits_1(self):
+        # Codex on #69 at 5790434f: a recovered merge must exit 1 even when main verifies green,
+        # because zao-merge itself exited non-zero.
+        res, calls = self._recovery_batch(
+            {"state": "MERGED", "mergedAt": "2026-12-14T02:17:00Z", "mergeCommit": {"oid": M1}, "headRefOid": H1})
+        self.assertTrue(res["merged"][0]["merged"])
+        self.assertEqual(res["verified"][0]["main_state"], "MAIN-GREEN")
+        self.assertEqual(res["exit_code"], 1)
+
+    def test_recovery_no_oid_keeps_the_merged_flag(self):
+        # Codex on #69 at 5790434f: GitHub did merge it, so merged stays True; only verify fails.
+        res, _ = self._recovery_batch(
+            {"state": "MERGED", "mergedAt": "2026-12-14T02:17:00Z", "mergeCommit": None, "headRefOid": H1})
+        self.assertTrue(res["merged"][0]["merged"])
+        self.assertIsNone(res["merged"][0]["merge_sha"])
+        self.assertEqual(res["verified"][0]["main_state"], "VERIFY-MISSING-SHA")
+
+    def test_recovery_bad_oid_shapes_are_no_oid(self):
+        # Codex on #69 at 5790434f: a whitespace-only, short or non-string oid, or a string
+        # mergeCommit, must not count as a merge sha and must not crash the read.
+        for mc in ({"oid": "   "}, {"oid": " " + M1[:12] + " "}, {"oid": 12345}, "abc", 7, []):
+            res, calls = self._recovery_batch(
+                {"state": "MERGED", "mergedAt": "2026-12-14T02:17:00Z", "mergeCommit": mc, "headRefOid": H1})
+            self.assertTrue(res["merged"][0]["merged"], mc)
+            self.assertIsNone(res["merged"][0]["merge_sha"], mc)
+            self.assertEqual(res["verified"][0]["main_state"], "VERIFY-MISSING-SHA", mc)
+            self.assertEqual(res["exit_code"], 1, mc)
+            self.assertFalse(any("--verify-main-only" in c for c in calls), mc)
+
+    def test_recovery_non_string_head_is_other_head_not_a_crash(self):
+        # Codex on #69 at 5790434f: a numeric or object headRefOid must not crash the read.
+        for head in (1234, {"oid": H1}, None):
+            res, calls = self._recovery_batch(
+                {"state": "MERGED", "mergedAt": "2026-12-14T02:17:00Z", "mergeCommit": {"oid": M1}, "headRefOid": head})
+            self.assertFalse(res["merged"][0]["merged"], head)
+            self.assertEqual(res["merged"][0]["state"], "MERGED-OTHER-HEAD", head)
+            self.assertEqual(res["exit_code"], 1, head)
+
     def test_indented_main_green_line_is_not_green(self):
         # Codex on #69 at 16247570: strip() before the anchored match let an indented line pass.
         def fake_runner(cmd, timeout=180):

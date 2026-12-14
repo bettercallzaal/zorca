@@ -145,11 +145,16 @@ def fetch_merge_truth(repo, number, expected_head, runner=run_cmd, attempts=3, d
             if not isinstance(data, dict):
                 data = {}
             if data.get("state") == "MERGED":
-                head = data.get("headRefOid") or ""
+                # Any field of the wrong type reads as missing, never as a crash (Codex, PR 69).
+                head = data.get("headRefOid")
+                head = head.strip() if isinstance(head, str) else ""
                 if head != expected_head:
                     return "MERGED-OTHER-HEAD", head
-                oid = (data.get("mergeCommit") or {}).get("oid") or ""
-                if oid:
+                mc = data.get("mergeCommit")
+                oid = mc.get("oid") if isinstance(mc, dict) else None
+                oid = oid.strip() if isinstance(oid, str) else ""
+                # A whitespace-only or malformed oid is no oid: only a full 40-hex sha counts.
+                if _FULL_SHA_RE.match(oid):
                     return "MERGED", oid
                 merged_no_oid = True
         if i + 1 < attempts and delay > 0:
