@@ -17,18 +17,25 @@ prints one line per pane and keeps a small state file so that:
 
 Sources:
   orca            the local machine's Orca panes (orca terminal list / read --screen)
-  tmux:USER@HOST  every pane of every tmux session on a remote host over ssh
+  tmux:USER@HOST  every pane of every tmux session on a remote host over ssh;
+                  a bare ssh alias (tmux:HOST) is allowed by design. A host
+                  starting with "-" is refused and ssh gets "--" first.
 
 Usage:
-  name-canary [--source orca] [--source tmux:zaal@ansuz] [--state FILE] [--tag "Zaal,"]
+  name-canary [--source orca] [--source tmux:USER@HOST] [--state FILE] [--tag "Zaal,"]
 
 Output lines start with FLAG, MISS, OK, NOREPLY, SKIP or WARN. Exit 0 on a
 clean run (flags are output, not failures); exit 2 when a source could not be
 read or the state file was unreadable, so a broken read is never mistaken for
 calm.
 
-Limit: only what is on the rendered screen is seen. A reply that scrolled off
-between two runs is not counted either way.
+Known limits:
+  - Only what is on the rendered screen is seen. A reply that scrolled off
+    between two runs is not counted either way.
+  - Two replies with the same first line and the same 3 lines above it share
+    one key, so the second is not counted as new.
+  - tmux sessions whose names have spaces or other characters outside
+    [A-Za-z0-9_.-] are skipped.
 """
 import argparse
 import hashlib
@@ -110,6 +117,25 @@ def step(state, pane, lines, now, tag=TAG):
     return kind, latest, flag
 
 
+def shape_error(data):
+    """None when data is a valid state map, else what is wrong with it."""
+    if not isinstance(data, dict):
+        return "not a JSON object"
+    for pane, st in data.items():
+        if not isinstance(st, dict):
+            return "pane %r is not an object" % pane
+        m, k, f = st.get("misses"), st.get("last_key", 0), st.get("last_flag", 0)
+        if type(m) is not int or m < 0:
+            return "pane %r has no valid misses count" % pane
+        if not (k is None or isinstance(k, str)):
+            return "pane %r has a bad last_key" % pane
+        if not (f is None or type(f) is int):
+            return "pane %r has a bad last_flag" % pane
+        if "last_key" not in st or "last_flag" not in st:
+            return "pane %r is missing last_key or last_flag" % pane
+    return None
+
+
 def load_state(path):
     """(state, warning). A missing file is a first run; anything else unreadable is a warning."""
     if not os.path.exists(path):
@@ -117,8 +143,9 @@ def load_state(path):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, dict):
-            raise ValueError("not a JSON object")
+        bad = shape_error(data)
+        if bad:
+            raise ValueError(bad)
         return data, None
     except (OSError, ValueError) as e:
         return {}, "state file %s unreadable (%s); streaks and hourly limits restart" % (path, e)

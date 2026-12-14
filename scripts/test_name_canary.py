@@ -137,6 +137,29 @@ class StateFile(unittest.TestCase):
         with mock.patch.object(nc, "panes_orca", return_value=iter([])):
             self.assertEqual(nc.main(["--state", self.path]), 2)
 
+    def test_wrong_shape_is_reported(self):
+        for bad in ('{"p": {}}', '{"p": 3}', '{"p": {"misses": "1", "last_key": null, "last_flag": null}}',
+                    '{"p": {"misses": 1, "last_key": 5, "last_flag": null}}',
+                    '{"p": {"misses": 1, "last_key": null, "last_flag": "x"}}'):
+            with open(self.path, "w") as f:
+                f.write(bad)
+            st, warn = nc.load_state(self.path)
+            self.assertEqual(st, {}, bad)
+            self.assertIn("unreadable", warn, bad)
+
+    def test_wrong_shape_makes_main_exit_2(self):
+        with open(self.path, "w") as f:
+            f.write('{"p": {}}')
+        with mock.patch.object(nc, "panes_orca", return_value=iter([])):
+            self.assertEqual(nc.main(["--state", self.path]), 2)
+
+    def test_saved_state_has_a_valid_shape(self):
+        st = {}
+        nc.step(st, "p", screen("a"), 0)
+        nc.step(st, "q", ["\u276f "], 0)
+        nc.save_state(self.path, st)
+        self.assertEqual(nc.load_state(self.path), (st, None))
+
     def test_write_is_atomic_and_leaves_no_temp(self):
         nc.save_state(self.path, {"p": {"misses": 1}})
         self.assertEqual(os.listdir(self.d), ["s.json"])
