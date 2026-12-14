@@ -53,24 +53,30 @@ class Links(unittest.TestCase):
         self.assertEqual(dpc.links_in(None), [])
         self.assertEqual(dpc.links_in("Done, checked live."), [])
 
+    # Page ids below are made up (all zeros plus a counter), not live pages.
     def test_mangled_mention_from_live_row(self):
-        # ORD-1245, Dec 13: Notion wrote an escaped mention whose url began with "[".
-        r = ('(\\<mention-page url="[https://app.notion.com/p/435074f5adac819091c9f4d613246e2c">Community]'
-             '(https://app.notion.com/p/435074f5adac819091c9f4d613246e2c)')
-        self.assertIn("https://app.notion.com/p/435074f5adac819091c9f4d613246e2c", dpc.links_in(r))
+        # Shape seen on a live row: Notion wrote an escaped mention whose url began with "[".
+        r = ('(\\<mention-page url="[https://app.notion.com/p/00000000000040008000000000000001">Community]'
+             '(https://app.notion.com/p/00000000000040008000000000000001)')
+        self.assertIn("https://app.notion.com/p/00000000000040008000000000000001", dpc.links_in(r))
         self.assertTrue(all(dpc.is_notion(u) for u in dpc.links_in(r)))
 
+    def test_self_closing_mention(self):
+        # The form a rows-mode read returns for a live mention.
+        r = 'Proof: <mention url="https://app.notion.com/p/00000000000040008000000000000003">Plan</mention>'
+        self.assertEqual(dpc.links_in(r), ["https://app.notion.com/p/00000000000040008000000000000003"])
+
     def test_file_name_autolinks_are_not_links(self):
-        # ORD-1396, Dec 13: "[LOOP-BRIEF.md](http://LOOP-BRIEF.md)" is a file name, not proof.
+        # Shape seen on a live row: "[LOOP-BRIEF.md](http://LOOP-BRIEF.md)" is a file name, not proof.
         self.assertEqual(dpc.links_in("add it to its [LOOP-BRIEF.md](http://LOOP-BRIEF.md)."), [])
         self.assertEqual(dpc.links_in("https://site.test/notes.md"), ["https://site.test/notes.md"])
 
     def test_bare_notion_page_id(self):
-        # ORD-2278, Dec 13: the proof was a page named only by its id.
-        self.assertEqual(dpc.links_in("its own page (435074f5-adac-81db-8d2f-ffc7cfef11fb): 5 jobs"),
-                         ["https://app.notion.com/p/435074f5adac81db8d2fffc7cfef11fb"])
-        self.assertEqual(dpc.links_in("https://app.notion.com/p/435074f5-adac-81db-8d2f-ffc7cfef11fb"),
-                         ["https://app.notion.com/p/435074f5-adac-81db-8d2f-ffc7cfef11fb"])
+        # Shape seen on a live row: the proof was a page named only by its id.
+        self.assertEqual(dpc.links_in("its own page (00000000-0000-4000-8000-000000000002): 5 jobs"),
+                         ["https://app.notion.com/p/00000000000040008000000000000002"])
+        self.assertEqual(dpc.links_in("https://app.notion.com/p/00000000-0000-4000-8000-000000000002"),
+                         ["https://app.notion.com/p/00000000-0000-4000-8000-000000000002"])
 
     def test_notion_hosts(self):
         for u in ("https://app.notion.com/p/1", "https://www.notion.so/x", "https://zao.notion.site/y"):
@@ -97,15 +103,25 @@ class GithubPaths(unittest.TestCase):
         self.assertEqual(g("https://github.com/o/r/releases/tag/v1"), dpc.UNMAPPED)
         self.assertEqual(g("https://github.com/o/r/wiki/Page"), dpc.UNMAPPED)
         self.assertEqual(dpc.open_link("https://github.com/o/r/releases/tag/v1",
-                                       gh=lambda p, t: (True, "should not be called"))[0], None)
+                                       gh=lambda p, t, e=None: (True, "should not be called"))[0], None)
         self.assertIsNone(g("https://github.com/o"))
-        self.assertIsNone(g("https://trysparkz.com/explore"))
+        self.assertIsNone(g("https://site.test/explore"))
+
+    def test_deeper_sub_paths_are_unmapped(self):
+        # Codex NEEDS_WORK 7688118962: a parent object must not prove a sub-path under it.
+        g = dpc.github_api_path
+        for u in ("https://github.com/o/r/pull/12/nope", "https://github.com/o/r/pull/12/files/x",
+                  "https://github.com/o/r/issues/7/nope", "https://github.com/o/r/commit/abc123/nope",
+                  "https://github.com/o/r/commit/not-a-sha", "https://github.com/o/r/actions/runs/55/job/9"):
+            self.assertEqual(g(u), dpc.UNMAPPED, u)
+        for tab in dpc.PULL_TABS:
+            self.assertEqual(g(f"https://github.com/o/r/pull/12/{tab}"), "repos/o/r/pulls/12")
 
     def test_open_link_routes(self):
         seen = []
-        dpc.open_link("https://github.com/o/r/pull/1", gh=lambda p, t: seen.append(("gh", p)) or (True, ""),
+        dpc.open_link("https://github.com/o/r/pull/1", gh=lambda p, t, e=None: seen.append(("gh", p)) or (True, ""),
                       http=lambda u, t: seen.append(("http", u)) or (True, ""))
-        dpc.open_link("https://x.test/", gh=lambda p, t: seen.append(("gh", p)) or (True, ""),
+        dpc.open_link("https://x.test/", gh=lambda p, t, e=None: seen.append(("gh", p)) or (True, ""),
                       http=lambda u, t: seen.append(("http", u)) or (True, ""))
         self.assertEqual(seen, [("gh", "repos/o/r/pulls/1"), ("http", "https://x.test/")])
 
@@ -129,7 +145,7 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(sorted(op.asked), ["https://dead.test/a", "https://ok.test/a"], "each URL opened once")
 
     def test_proof_in_top_line_counts(self):
-        # Results put the newest line on top (ORD-1406, ORD-757). A proof in the top
+        # Results put the newest line on top on some rows. A proof in the top
         # line counts the same as one in any other line; position is never read.
         top = "[W5] 03:00Z CLOSE, Done: https://ok.test/proof<br />[W1] 01:00Z Stays Needs check."
         bottom = "[W5] 03:00Z CLOSE, Done.<br />[W1] 01:00Z proof https://ok.test/proof"
@@ -210,7 +226,8 @@ class RealFetchPath(unittest.TestCase):
             asked.append(ref)
             a = answers.get(ref, 404)
             if a is True:
-                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                file_path = path.split("/contents/", 1)[1].split("?ref=")[0]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"path": file_path}), "")
             err = "gh: Not Found (HTTP 404)" if a == 404 else "gh: API rate limit exceeded (HTTP 403)"
             return subprocess.CompletedProcess(cmd, 1, "", err)
         subprocess.run = run
@@ -226,16 +243,37 @@ class RealFetchPath(unittest.TestCase):
         self.assertIs(self.blob({}, "https://github.com/o/r/blob/feature/x/a.md")[0], False)
         self.assertIsNone(self.blob({"feature/x": "rate"}, "https://github.com/o/r/blob/feature/x/a.md")[0])
 
-    def gh(self, rc, stderr):
-        subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, rc, "", stderr)
-        return dpc.open_link("https://github.com/o/r/pull/1", timeout=1)[0]
+    def gh(self, rc, stderr, stdout="", url="https://github.com/o/r/pull/1"):
+        subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, rc, stdout, stderr)
+        return dpc.open_link(url, timeout=1)[0]
 
     def test_gh_paths(self):
-        self.assertIs(self.gh(0, ""), True)
+        self.assertIs(self.gh(0, "", '{"number": 1}'), True)
         self.assertIs(self.gh(1, "gh: Not Found (HTTP 404)"), False)
         self.assertIsNone(self.gh(1, "gh: API rate limit exceeded (HTTP 403)"))
         self.assertIsNone(self.gh(1, "gh: HTTP 429"))
         self.assertIsNone(self.gh(1, "error connecting to api.github.com"))
+
+    def test_gh_exit_0_needs_a_body_that_names_the_link(self):
+        # Codex NEEDS_WORK 7688118962: exit 0 with empty or malformed output is not proof.
+        self.assertIsNone(self.gh(0, "", ""))
+        self.assertIsNone(self.gh(0, "", "not json"))
+        self.assertIsNone(self.gh(0, "", "{}"))
+        self.assertIsNone(self.gh(0, "", '{"number": 2}'))
+        sha = "a" * 40
+        self.assertIs(self.gh(0, "", json.dumps({"sha": sha}), "https://github.com/o/r/commit/aaaaaaa"), True)
+        self.assertIsNone(self.gh(0, "", json.dumps({"sha": "b" * 40}), "https://github.com/o/r/commit/aaaaaaa"))
+        self.assertIs(self.gh(0, "", '{"id": 55}', "https://github.com/o/r/actions/runs/55"), True)
+        self.assertIs(self.gh(0, "", '{"full_name": "o/r"}', "https://github.com/o/r"), True)
+
+    def test_comment_must_sit_on_the_linked_issue(self):
+        # Codex NEEDS_WORK 7688118962: a comment on another issue does not prove this link.
+        url = "https://github.com/o/r/pull/12#issuecomment-99"
+        on_12 = json.dumps({"id": 99, "issue_url": "https://api.github.com/repos/o/r/issues/12"})
+        on_13 = json.dumps({"id": 99, "issue_url": "https://api.github.com/repos/o/r/issues/13"})
+        self.assertIs(self.gh(0, "", on_12, url), True)
+        self.assertIs(self.gh(0, "", on_13, url), False)
+        self.assertIsNone(self.gh(0, "", '{"id": 98}', url))
 
     def test_row_with_only_a_refused_link_is_unknown_and_red(self):
         urllib.request.urlopen = http_error(403)
@@ -284,11 +322,44 @@ class Main(unittest.TestCase):
 
     def test_every_page_passed_is_checked(self):
         page1 = {"results": [{"Order ID": "1", "Result": "https://ok.test/"}], "has_more": True, "next_cursor": "c1"}
-        page2 = {"results": [{"Order ID": "2", "Result": "https://ok.test/"},
-                             {"Order ID": "1", "Result": "https://ok.test/"}], "has_more": False}
+        page2 = {"results": [{"Order ID": "2", "Result": "https://ok.test/"}], "has_more": False,
+                 "start_cursor": "c1"}
         rc, out, _ = self.run_main(page1, {"https://ok.test/"}, more_pages=(page2,))
         self.assertEqual(rc, 0)
         self.assertIn("2 PROVEN of 2 rows", out)
+
+    def refused(self, *pages):
+        rc, out, err = self.run_main(pages[0], {"https://ok.test/"}, more_pages=pages[1:])
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(out, "")
+        return err
+
+    def test_page_set_shape_is_checked(self):
+        # Codex NEEDS_WORK 7688118962: order and cursors, not just a count of markers.
+        row = lambda n: {"Order ID": str(n), "Result": "https://ok.test/"}
+        self.assertIn("partial input", self.refused({"results": [row(1)], "next_cursor": "c1"}))
+        self.assertIn("partial input", self.refused(
+            {"results": [row(1)], "has_more": True}, {"results": [row(2)], "has_more": False}))
+        self.assertIn("partial input", self.refused(
+            {"results": [row(1)], "has_more": True, "next_cursor": "c1"},
+            {"results": [row(2)], "has_more": False, "start_cursor": "c9"}))
+        self.assertIn("partial input", self.refused(
+            {"results": [row(1)], "has_more": True, "next_cursor": "c1"},
+            {"results": [row(2)], "has_more": True, "next_cursor": "c1"},
+            {"results": [row(3)], "has_more": False}))
+
+    def test_duplicate_row_is_refused_not_dropped(self):
+        err = self.refused({"results": [{"Order ID": "1", "Result": "https://ok.test/"}], "has_more": True,
+                            "next_cursor": "c1"},
+                           {"results": [{"Order ID": "1", "Result": "https://ok.test/"}], "has_more": False})
+        self.assertIn("appears twice", err)
+
+    def test_malformed_rows_exit_2(self):
+        # Codex NEEDS_WORK 7688118962: these crashed outside the exit-2 handler.
+        self.assertIn("not a row object", self.refused({"results": ["just text"]}))
+        self.assertIn("Result is not text", self.refused({"results": [{"Order ID": "1", "Result": {"x": 1}}]}))
+        self.assertIn("no Order ID or url", self.refused({"results": [{"Result": "https://ok.test/"}]}))
+        self.assertIn("not a JSON object", self.refused(7))
 
     def test_pages_out_of_order_are_refused(self):
         last = {"results": [{"Order ID": "2", "Result": "https://ok.test/"}], "has_more": False}
