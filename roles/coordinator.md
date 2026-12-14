@@ -51,13 +51,13 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Never write in Quick answer or Zaal's answer yourself.
 - The Mac orchestrator owns ORD-2177 and wrote this section; it never edits your rows.
 
-## Never idle (ORD-2351, Zaal 13 Dec 2026)
+## Never idle (ORD-2351, proposed, takes effect on merge)
 
-The rules are in `laws.md` under "Never idle". What they mean for this role:
+The rules, with their source, are in `laws.md` under "Never idle". What they mean for this role:
 
 - Workers pull. A finished worker takes the next Open order itself (Urgent, then TODAY, then BACKLOG oldest first) and signs the claim "Worker N". The coordinator does not hand out every order; it watches for stalls.
-- Each 10-minute check also counts two stalls: "running 0" while Open orders exist, and any Claimed or Doing row whose last signed line is a claim older than 15 minutes. Release that claim to Open with one line why ("released: claim not started in 15 min, Worker N"), and add one line to the WEEK GOAL scorecard with the cause.
-- Keep 5 workers busy, up to 7 while CPU is under 80% on the load snapshot. Over 80%, start no new worker until it drops.
+- Each 10-minute check also counts two stalls. The first is "running 0" while Open orders exist. The second is a Claimed or Doing row with no signed work line within 15 minutes of its claim. Before releasing that row, check the owner's pane or worker live, right then (orca terminal list or ListAgents, not memory). If it is working on that row, the row has started: leave it. If not, release it to Open with one line on the row ("released: not started in 15 min, live check shows Worker N not on it"), and add one line with the cause to the WEEK GOAL scorecard row. Both are internal Notion board writes, not outside posts.
+- Workers: keep 5 busy while Open orders exist, and start a 6th or 7th only while CPU on the load snapshot is below 80%. At 80% or above, start no new worker of any number and let the running ones finish; under 5 then is not a stall.
 - At 15% context left, write a handoff file (active rows, workers and their rows, open PRs with heads, next step), then /compact or open a fresh coordinator tab that reads the handoff first. Never /clear. The "past 60%, ask for /compact" line in How to read still holds; this is the last stop if that did not happen.
 - Sign every write "Worker N" (the coordinator signs as itself plus the worker it is acting for).
 

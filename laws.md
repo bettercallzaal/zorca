@@ -37,11 +37,12 @@ Order maker, one watchdog, today and backlog (Zaal, 12 Dec 2026, ORD-2237 Q1, Q2
 - Agent orders gets two views: TODAY (created in the last 24 hours, or Urgent and not closed, or Status changed in the last 24 hours; UTC) and BACKLOG (everything else). Workers pull from TODAY first, then BACKLOG oldest first. TODAY is the pull view; the 10-minute Urgent alarm query in orchestrator.md stays as it is. Nothing is closed for age.
 - Max chat only talks with Zaal and sends requests to the order maker. It runs no board queries or checks, except reading what it needs to answer him.
 
-Never idle (Zaal, 13 Dec 2026, ORD-2351), not yet on the laws page. These hold on the Desktop now; the Mac follows them when it is back.
+Never idle (ORD-2351, https://app.notion.com/p/435074f5adac81dfa85fd457ee8b2891 , Zaal's words in its Details at 3:01 PM EST Sun 13 Dec 2026), not yet on the laws page. Proposed in that row; takes effect on merge, on the Desktop first and on the Mac when it is back.
 
 - A worker that finishes pulls the next Open order itself: Urgent first, then TODAY, then BACKLOG oldest first. It does not wait for the coordinator. "running 0" while Open orders exist is a stall.
-- A claim that has not started within 15 minutes goes back to Open for any free worker, with one line why, and is written up as a stall. Started means a signed work line on the row after the claim line. This replaces the 60-minute release from ORD-2232 for claims; it releases, never closes.
-- Keep up to 5 workers busy, and up to 7 while CPU stays under 80%. Read CPU from the load snapshot, not from memory.
+- Started means either a signed work line on the row after the claim line, or a live check, made at that moment, of the owner's pane or worker showing it working on that row. A Claimed or Doing row is released back to Open only when both are missing: no signed work line within 15 minutes of the claim, AND a fresh live check of the owner's pane or worker shows it is not on that row. The release is one line on the row saying why. It releases, never closes. For claims this replaces the 60-minute release from ORD-2232.
+- Workers: keep 5 busy while Open orders exist. A 6th or 7th starts only while CPU on the load snapshot is below 80%. At 80% or above, start no new worker of any number and let the running ones finish; being under 5 then is not a stall. Read CPU from the load snapshot, not from memory.
 - The coordinator writes a handoff file at 15% context left, then runs /compact or opens a fresh coordinator tab. Never /clear.
 - Every write on a row or page is signed with the worker: "Worker N".
-- Every stall goes on the week-goal scorecard (the WEEK GOAL order) with its cause, one line each.
+- Every stall gets one line, with its cause, on the WEEK GOAL scorecard row in Agent orders.
+- Release lines and scorecard lines are internal Notion board writes, not outside posts, so they need no go from Zaal.
