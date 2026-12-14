@@ -58,7 +58,7 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         alerts2, st2 = wd.evaluate_snapshot(healthy_snapshot(), now - 1200, st1, now + 300, stale_seconds=900, cooldown_seconds=3600)
         self.assertEqual(alerts2, [])
 
-        # Snapshot refreshes -> recovery notice sent once
+        # Snapshot refreshes -> recovery notice queued once
         alerts3, st3 = wd.evaluate_snapshot(healthy_snapshot(), now + 580, st2, now + 600, stale_seconds=900, cooldown_seconds=3600)
         self.assertEqual([a["key"] for a in alerts3], ["bridge_stale_recovered"])
 
@@ -95,7 +95,7 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         keys = {a["key"] for a in alerts}
         self.assertEqual(keys, {"mac_ssd_low", "quota_crit"})
 
-    def test_ready_pr_stalled_over_2h_alerts_and_clears_when_merged(self):
+    def test_ready_pr_stalled_2h_or_more_alerts_and_clears_when_merged(self):
         now = 1_700_000_000.0
         snap = healthy_snapshot()
         snap["prs"]["ready"] = [{"repo": "bettercallzaal/poidhz", "number": 274, "head": "c880ed9359ba"}]
