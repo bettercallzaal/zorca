@@ -56,8 +56,8 @@ NOT_REPLY = re.compile(
 )
 ELAPSED = re.compile(r"\u00b7 (?:\d+h )?(?:\d+m )?\d+s\b")
 SKIP_TITLE = re.compile(r"codex|cmd\.exe|powershell|bash$", re.I)
-HOST = re.compile(r"^[A-Za-z0-9_][\w.-]*@[A-Za-z0-9_][\w.-]*$|^[A-Za-z0-9_][\w.-]*$")
-TMUX_TARGET = re.compile(r"^[\w.-]+:\d+\.\d+$")
+HOST = re.compile(r"[A-Za-z0-9_][\w.-]*(?:@[A-Za-z0-9_][\w.-]*)?", re.ASCII)  # used with fullmatch
+TMUX_TARGET = re.compile(r"[\w.-]+:\d+\.\d+", re.ASCII)  # used with fullmatch
 CONTEXT = 3  # lines above a reply that go into its key
 HOUR = 3600
 
@@ -194,16 +194,16 @@ def panes_orca():
 
 
 def check_host(host):
-    if host.startswith("-") or not HOST.match(host):
+    if host.startswith("-") or not HOST.fullmatch(host):
         raise ValueError("refusing host %r: expected user@host or host" % host)
     return host
 
 
 def panes_tmux(host):
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", check_host(host)]
-    targets = run(ssh + ["tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index}'"]).split()
+    targets = run(ssh + ["tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index}'"]).splitlines()
     for t in targets:
-        if not TMUX_TARGET.match(t):
+        if not TMUX_TARGET.fullmatch(t):
             continue
         screen = run(ssh + ["tmux capture-pane -p -t '%s'" % t]).splitlines()
         yield "tmux:%s:%s" % (host, t), t, screen

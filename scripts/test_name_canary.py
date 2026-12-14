@@ -167,7 +167,7 @@ class StateFile(unittest.TestCase):
 
 class Hosts(unittest.TestCase):
     def test_dash_host_is_refused(self):
-        for h in ("-oProxyCommand=x", "-p", "a b", "zaal@host;rm"):
+        for h in ("-oProxyCommand=x", "-p", "a b", "zaal@host;rm", "ansuz\n", "zaal@ansuz\n", "ans\u00fcz"):
             with self.assertRaises(ValueError):
                 nc.check_host(h)
 
@@ -197,6 +197,19 @@ class Hosts(unittest.TestCase):
             got = [p for p, _, _ in nc.panes_tmux("zaal@ansuz")]
         self.assertEqual(got, ["tmux:zaal@ansuz:s1:0.0", "tmux:zaal@ansuz:s1:0.1", "tmux:zaal@ansuz:s2:1.0"])
         self.assertFalse(any("bad;target" in c for c in calls))
+
+    def test_session_name_with_space_is_skipped_whole(self):
+        calls = []
+
+        def fake_run(cmd, timeout=30):
+            calls.append(cmd[-1])
+            if "list-panes" in cmd[-1]:
+                return "team work:0.0\nwork:0.0x\ns1:0.0\n"
+            return B + " Zaal, hi\n"
+        with mock.patch.object(nc, "run", side_effect=fake_run):
+            got = [p for p, _, _ in nc.panes_tmux("zaal@ansuz")]
+        self.assertEqual(got, ["tmux:zaal@ansuz:s1:0.0"])
+        self.assertFalse(any("work:0.0" in c for c in calls if "capture-pane" in c))
 
 
 if __name__ == "__main__":
