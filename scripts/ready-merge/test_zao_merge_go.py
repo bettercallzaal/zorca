@@ -105,6 +105,48 @@ class ZaoMergeGoTests(unittest.TestCase):
         self.assertEqual(sum(1 for c in calls if "--no-wait-main" in c), 2)
         self.assertEqual(sum(1 for c in calls if "--verify-main-only" in c), 2)
 
+    def test_nonzero_zao_merge_but_github_merged_is_not_merge_failed(self):
+        def fake_runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                return 1, "merged on GitHub, then post-merge step failed", ""
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return 0, json.dumps({"state": "MERGED", "mergedAt": "2026-12-14T02:17:00Z", "mergeCommit": {"oid": M1}}), ""
+            if "--verify-main-only" in cmd:
+                return 0, f"MAIN-GREEN: main at {cmd[-1][:8]} is clean", ""
+            return 1, "", ""
+
+        res = zmg.run_batch(
+            [{"repo": "ZAODEVZ/iman-desk", "number": 263, "head": H1, "extra_args": []}],
+            execute=True,
+            runner=fake_runner,
+            meta_fn=lambda r, n, runner=None: (M1, ""),
+            retry_delay=0,
+        )
+        self.assertTrue(res["merged"][0]["merged"])
+        self.assertEqual(res["merged"][0]["merge_sha"], M1)
+        self.assertEqual(res["verified"][0]["main_state"], "MAIN-GREEN")
+
+    def test_nonzero_zao_merge_and_github_open_stays_merge_failed(self):
+        def fake_runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                return 1, "REFUSED", ""
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return 0, json.dumps({"state": "OPEN", "mergedAt": None, "mergeCommit": None}), ""
+            return 1, "", ""
+
+        res = zmg.run_batch(
+            [{"repo": "ZAODEVZ/iman-desk", "number": 263, "head": H1, "extra_args": []}],
+            execute=True,
+            runner=fake_runner,
+            meta_fn=lambda r, n, runner=None: (M1, ""),
+            retry_delay=0,
+        )
+        self.assertFalse(res["merged"][0]["merged"])
+
     def test_main_red_surfaces_nonzero_exit(self):
         def fake_runner(cmd, timeout=180):
             if "--dry-run" in cmd:
@@ -161,6 +203,55 @@ class ZaoMergeGoTests(unittest.TestCase):
         )
         self.assertEqual(res2["exit_code"], 1)
         self.assertEqual(res2["verified"][0]["main_state"], "VERIFY-MISSING-SHA")
+
+    def test_main_unchecked_is_its_own_state_not_verify_error_and_not_green(self):
+        # ORD-2395: zao-merge --verify-main-only on a repo with no push CI prints this
+        # line with rc 0 (seen on zoroastrian-hq 19, merge 0bb0b469). It read as
+        # VERIFY-ERROR on 5 of 6 merges. It must be MAIN-UNCHECKED, and still not green.
+        line = ("MAIN-UNCHECKED: main at 0bb0b469 - no CI seen: the base fede5776 had 0 checks on "
+                "both surfaces and none appeared on this commit in 45s, so this repo most likely runs "
+                "no CI on push to main. Not a pass: VERIFY is the only check this merge got. If push CI "
+                "was just added, re-check with --verify-main-only.")
+
+        def fake_runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                return 0, "merged", ""
+            if "--verify-main-only" in cmd:
+                return 0, line, ""
+            return 1, "", ""
+
+        lines = []
+        res = zmg.run_batch(
+            [{"repo": "bettercallzaal/zoroastrian-hq", "number": 19, "head": H1, "extra_args": []}],
+            execute=True,
+            runner=fake_runner,
+            meta_fn=lambda r, n, runner=None: (M1, ""),
+            on_progress=lines.append,
+        )
+        self.assertEqual(res["verified"][0]["main_state"], "MAIN-UNCHECKED")
+        self.assertEqual(res["exit_code"], 1)
+        self.assertTrue(any("MAIN-UNCHECKED" in l and "no push CI, not a pass" in l for l in lines), lines)
+
+    def test_output_with_no_known_word_is_still_verify_error(self):
+        def fake_runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                return 0, "merged", ""
+            if "--verify-main-only" in cmd:
+                return 0, "Traceback (most recent call last): boom", ""
+            return 1, "", ""
+
+        res = zmg.run_batch(
+            [{"repo": "bettercallzaal/DJ-ZAO", "number": 113, "head": H1, "extra_args": []}],
+            execute=True,
+            runner=fake_runner,
+            meta_fn=lambda r, n, runner=None: (M1, ""),
+        )
+        self.assertEqual(res["verified"][0]["main_state"], "VERIFY-ERROR")
+        self.assertEqual(res["exit_code"], 1)
 
     def test_live_progress_streaming_and_deterministic_order(self):
         emitted = []

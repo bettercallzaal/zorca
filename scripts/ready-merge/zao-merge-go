@@ -118,6 +118,28 @@ def fetch_pr_meta(repo, number, runner=run_cmd):
         return None, ""
 
 
+def fetch_merge_truth(repo, number, runner=run_cmd, attempts=3, delay=1.0):
+    """Fresh read of GitHub's own merge state: returns the merge commit sha if the PR is MERGED, else None.
+
+    Bounded retry because the API can lag a just-completed merge (ORD-2395).
+    """
+    for i in range(max(1, attempts)):
+        rc, out, _ = runner(
+            ["gh", "pr", "view", str(number), "-R", repo, "--json", "state,mergedAt,mergeCommit"],
+            timeout=30,
+        )
+        if rc == 0:
+            try:
+                data = json.loads(out)
+            except json.JSONDecodeError:
+                data = {}
+            if data.get("state") == "MERGED" or data.get("mergedAt"):
+                return (data.get("mergeCommit") or {}).get("oid") or ""
+        if i + 1 < attempts and delay > 0:
+            time.sleep(delay)
+    return None
+
+
 def extract_merge_sha(stdout):
     m = _MERGE_SHA_RE.search(stdout or "")
     return m.group(1) if m else None
@@ -224,13 +246,21 @@ def run_batch(
         extra = [a for a in e["extra_args"] if a != "--no-wait-main"]
         cmd = [zao_merge_bin, e["repo"], str(e["number"]), "--head", e["head"], *extra, "--no-wait-main"]
         rc, out, err = runner(cmd, timeout=240)
+        late_sha = None
         if rc != 0:
+            # A non-zero exit from zao-merge is not proof the merge failed (ORD-2395): it can exit non-zero
+            # after the merge landed. GitHub's own state decides.
+            late_sha = fetch_merge_truth(e["repo"], e["number"], runner=runner, delay=retry_delay)
+        if rc != 0 and late_sha is not None:
+            emit(f"  [{idx}/{len(passing)}] NOTE           {e['repo']}#{e['number']} zao-merge exited {rc} but GitHub shows MERGED")
+            results["exit_code"] = 1
+        elif rc != 0:
             err_msg = (out + "\n" + err).strip()[:300]
             results["merged"].append({**e, "merged": False, "error": err_msg})
             results["exit_code"] = 1
             emit(f"  [{idx}/{len(passing)}] MERGE-FAILED   {e['repo']}#{e['number']} -> {err_msg}")
             continue
-        merge_sha = extract_merge_sha(out)
+        merge_sha = extract_merge_sha(out) or late_sha or None
         gh_sha, body = meta_fn(e["repo"], e["number"], runner=runner)
         final_sha = gh_sha or merge_sha
         results["merged"].append({**e, "merged": True, "merge_sha": final_sha})
@@ -265,7 +295,12 @@ def run_batch(
         state = "MAIN-GREEN" if rc == 0 and "MAIN-GREEN" in combined else (
             "MAIN-RED" if "MAIN-RED" in combined else (
                 "MAIN-PENDING" if "MAIN-PENDING" in combined else (
-                    "MAIN-UNKNOWN" if "MAIN-UNKNOWN" in combined else "VERIFY-ERROR"
+                    "MAIN-UNKNOWN" if "MAIN-UNKNOWN" in combined else (
+                        # zao-merge prints MAIN-UNCHECKED (rc 0) when the repo runs no CI on
+                        # push to main. It is its own state, not an error and not a pass
+                        # (ORD-2395: 5 of 6 merges read VERIFY-ERROR for this reason).
+                        "MAIN-UNCHECKED" if "MAIN-UNCHECKED" in combined else "VERIFY-ERROR"
+                    )
                 )
             )
         )
@@ -282,7 +317,8 @@ def run_batch(
                 idx, vres = fut.result()
                 verified_by_idx[idx] = vres
                 done_v += 1
-                emit(f"  [{done_v}/{len(to_verify)}] {vres['main_state']:18} {vres['repo']}#{vres['number']} main@{(vres.get('merge_sha') or '?')[:8]}")
+                emit(f"  [{done_v}/{len(to_verify)}] {vres['main_state']:18} {vres['repo']}#{vres['number']} main@{(vres.get('merge_sha') or '?')[:8]}"
+                     + ("  (no push CI, not a pass)" if vres["main_state"] == "MAIN-UNCHECKED" else ""))
         for vres in verified_by_idx:
             results["verified"].append(vres)
             if vres["main_state"] != "MAIN-GREEN":
