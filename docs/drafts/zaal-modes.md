@@ -21,7 +21,7 @@ Machine state:
 |---|---|---|
 | M1 | At the computer, focused | Any machine. Computer actions can happen now. |
 | M2 | At the computer, multitasking | Any machine. Batch the asks and serve them one at a time. |
-| M3 | Away, Mac open | Mac and Desktop. Nothing waits on a computer action. |
+| M3 | Away, Mac open | Mac and Desktop. Work that needs no computer action goes on; computer actions still wait for Z1. |
 | M4 | Away, Mac closed (travelling) | Desktop only. Mac-only rows wait, marked so. |
 
 Zaal state:
