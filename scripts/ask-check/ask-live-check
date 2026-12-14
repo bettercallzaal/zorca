@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""ask-live-check: check every ask live before it reaches Zaal (ORD-2398).
+
+Zaal's yes, Mon Dec 14. zaal-dotfiles 1096 had failed its checks and was still
+ask 4 in the morning brief (ORD-2393), and an ask for hands-on work went out
+for a row whose work was already done (ORD-2388). The rule: re-read each ask's
+source live just before it goes into the morning brief or the front of Waiting
+on Zaal.
+
+Input: the asks list, one ask per line, from --file or stdin. Blank lines and
+lines starting with # are skipped.
+
+READ ONLY. Per ask, one line on stdout:
+
+  PASS       a PR ask: zao-merge-ready says READY at the live head, the PR is
+             OPEN and not a draft, and every check at that head is green.
+  DROP       a PR ask that fails one of those: merged, closed, draft, not
+             READY, CI red or still running, or no CI at all. The reason names
+             which. Do not send it to Zaal as a merge ask.
+  ROW-CHECK  the ask names an order (ORD-N) and no PR. This script holds no
+             Notion key, so the caller reads that row's Result before asking.
+             If the work is done, report it as done instead of asking.
+  MANUAL     no PR and no order in the line. The caller checks it at its
+             source by hand.
+  UNKNOWN    gh or zao-merge-ready could not be read. Never a pass.
+
+A PR is found in an ask as a github.com pull URL, as owner/repo#N, or as
+repo#N (owner bettercallzaal). The first PR in the line is the one checked.
+
+Exit: 0 every ask is PASS. 1 at least one is not (a result). 2 could not run,
+or any UNKNOWN. Python 3 standard library only, no model call.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+TIMEOUT = 60
+DEFAULT_OWNER = "bettercallzaal"
+GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+PR_URL = re.compile(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
+PR_FULL = re.compile(r"(?<![\w./-])([\w.-]+)/([\w.-]+)#(\d+)\b")
+PR_SHORT = re.compile(r"(?<![\w./#-])([A-Za-z][\w.-]*)#(\d+)\b")
+ORDER = re.compile(r"\bORD-(\d+)\b")
+READY_TOOL = "zao-merge-ready"
+
+
+def tool_cmd(name):
+    """The argv prefix that runs `name`, or None when it is not on PATH.
+
+    On Windows (Git Bash) zao-merge-ready is an extensionless Python script that
+    shutil.which does not find and the OS cannot execute, so a file found on PATH
+    whose shebang names python runs under this interpreter.
+    """
+    found = shutil.which(name)
+    if found and os.name != "nt":
+        return [found]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        path = os.path.join(d, name)
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    first = f.readline()
+            except OSError:
+                continue
+            if first.startswith("#!") and "python" in first:
+                return [sys.executable, path]
+            return [path]
+    return [found] if found else None
+
+
+def run(cmd):
+    """Run a command; return (rc, stdout). rc None means it could not start or timed out."""
+    prefix = tool_cmd(cmd[0])
+    if prefix is None:
+        return None, ""
+    cmd = prefix + list(cmd[1:])
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, ""
+    return p.returncode, p.stdout
+
+
+def find_pr(line):
+    m = PR_URL.search(line)
+    if m:
+        return m.group(1), m.group(2), int(m.group(3))
+    m = PR_FULL.search(line)
+    if m:
+        return m.group(1), m.group(2), int(m.group(3))
+    m = PR_SHORT.search(line)
+    if m:
+        return DEFAULT_OWNER, m.group(1), int(m.group(2))
+    return None
+
+
+def ci_state(rollup):
+    """'green', 'red', 'running' or 'none' for a statusCheckRollup list."""
+    if not rollup:
+        return "none"
+    states = []
+    for c in rollup:
+        if c.get("__typename") == "StatusContext":
+            s = (c.get("state") or "").upper()
+            states.append("SUCCESS" if s == "SUCCESS" else ("PENDING" if s in ("PENDING", "EXPECTED") else "FAILURE"))
+        else:
+            if (c.get("status") or "").upper() != "COMPLETED":
+                states.append("PENDING")
+            else:
+                states.append((c.get("conclusion") or "").upper())
+    if any(s == "PENDING" for s in states):
+        return "running"
+    if all(s in GREEN for s in states):
+        return "green"
+    return "red"
+
+
+def check_pr(owner, repo, num, runner=run):
+    ref = f"{owner}/{repo}#{num}"
+    rc, out = runner(["gh", "pr", "view", str(num), "--repo", f"{owner}/{repo}", "--json",
+                      "state,isDraft,headRefOid,statusCheckRollup"])
+    if rc != 0:
+        return "UNKNOWN", ref, "gh pr view failed"
+    try:
+        pr = json.loads(out)
+    except ValueError:
+        return "UNKNOWN", ref, "gh pr view gave no JSON"
+    head = pr.get("headRefOid") or ""
+    if pr.get("state") != "OPEN":
+        return "DROP", ref, f"state {pr.get('state')}"
+    if pr.get("isDraft"):
+        return "DROP", ref, f"draft at {head}"
+    rc, out = runner([READY_TOOL, f"{owner}/{repo}", str(num)])
+    if rc is None or rc == 2:
+        return "UNKNOWN", ref, "zao-merge-ready could not read it"
+    word = ""
+    for ln in out.splitlines():
+        parts = ln.split()
+        if len(parts) >= 2 and parts[1] == ref:
+            word = parts[0]
+            break
+    if not word:
+        return "UNKNOWN", ref, "zao-merge-ready printed no line for it"
+    if word != "READY":
+        return "DROP", ref, f"{word} at {head}"
+    ci = ci_state(pr.get("statusCheckRollup") or [])
+    if ci != "green":
+        return "DROP", ref, f"READY but CI {ci} at {head}"
+    return "PASS", ref, f"READY, not draft, CI green at {head}"
+
+
+def check_line(line, runner=run):
+    pr = find_pr(line)
+    if pr:
+        return check_pr(*pr, runner=runner)
+    m = ORDER.search(line)
+    if m:
+        return "ROW-CHECK", f"ORD-{m.group(1)}", "read this row's Result now; if the work is done, report it, do not ask"
+    return "MANUAL", "-", "no PR or order in the line; check it at its source"
+
+
+def main(argv=None, runner=run, stdin=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--file", help="the asks list, one ask per line (default: stdin)")
+    args = ap.parse_args(argv)
+    if runner is run and (tool_cmd("gh") is None or tool_cmd(READY_TOOL) is None):
+        print("ask-live-check: gh or zao-merge-ready is not on PATH", file=sys.stderr)
+        return 2
+    if args.file:
+        with open(args.file, encoding="utf-8") as f:
+            text = f.read()
+    else:
+        text = (stdin or sys.stdin).read()
+    asks = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if not asks:
+        print("ask-live-check: no asks in the input", file=sys.stderr)
+        return 2
+    words = []
+    for i, ask in enumerate(asks, 1):
+        word, ref, reason = check_line(ask, runner=runner)
+        words.append(word)
+        print(f"{i}. {word:<9} {ref}  {reason}  | {ask}")
+    if "UNKNOWN" in words:
+        return 2
+    return 0 if all(w == "PASS" for w in words) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
