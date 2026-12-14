@@ -260,5 +260,80 @@ class SelectionPath(unittest.TestCase):
         self.assertIn("alert only", note)
 
 
+class VerdictTwo(Base):
+    """Seat verdict of 14 Dec at b9df264e (comment 7698320337): no crash path,
+    one key per fault source, stamp only a real send."""
+
+    def with_env(self, data_bytes):
+        env = os.path.join(self.tmp.name, "t.env")
+        with open(env, "wb") as fh:
+            fh.write(data_bytes)
+        os.environ["ZORCA_PRECHECK_ENV"] = env
+
+    def tearDown(self):
+        os.environ.pop("ZORCA_PRECHECK_ENV", None)
+        super().tearDown()
+
+    def mails(self, run):
+        return [c[c.index("--subject") + 1] for c in run.calls if c[1:3] == ["orchestration", "send"]]
+
+    def test_null_row_is_cannot_read_with_alert(self):
+        self.with_env(b"NOTION_TOKEN=x\n")
+        run = FakeRun([pane(1)])
+        rc = self.go(["--send"], run, post=lambda t, b: (200, {"results": [None]}))
+        self.assertEqual(rc, 2)
+        self.assertTrue(any("CANNOT_READ: board" in m for m in self.mails(run)))
+
+    def test_token_file_not_utf8_is_cannot_read_with_alert(self):
+        self.with_env(b"NOTION_TOKEN=\xff\xfe\xfa\n")
+        run = FakeRun([pane(1)])
+        rc = self.go(["--send"], run, post=lambda t, b: (200, {"results": []}))
+        self.assertEqual(rc, 2)
+        self.assertTrue(any("CANNOT_READ: board" in m for m in self.mails(run)))
+
+    def test_unexpected_error_in_a_read_is_cannot_read(self):
+        self.with_env(b"NOTION_TOKEN=x\n")
+
+        def boom(t, b):
+            raise RuntimeError("x")
+        run = FakeRun([pane(1)])
+        self.assertEqual(self.go(["--send"], run, post=boom), 2)
+        self.assertTrue(any("unexpected RuntimeError" in m for m in self.mails(run)))
+
+    def test_unexpected_error_anywhere_is_exit_2(self):
+        def run(argv, timeout=60, env=None):
+            if argv[1:3] == ["terminal", "list"]:
+                return 0, json.dumps({"ok": True, "result": {"terminals": []}})
+            raise RuntimeError("mail blew up")
+        self.assertEqual(self.go(["--send"], run, minutes_ago=90), 2)
+
+    def test_new_fault_source_is_not_held_behind_an_old_one(self):
+        run = FakeRun([pane(1)], list_code=1)
+        self.go(["--send"], run)  # panes fault, alerted and stamped
+        self.with_env(b"NOTION_TOKEN=x\n")
+        run2 = FakeRun([pane(1)], list_code=1)
+        later = NOW + datetime.timedelta(minutes=10)
+        rc = sg.main(["--state", self.state, "--alert-to", "term_seat", "--send"],
+                     run=run2, now=later, post=lambda t, b: (500, None))
+        self.assertEqual(rc, 2)
+        mails = self.mails(run2)
+        self.assertEqual(len(mails), 1)  # the panes fault is held, the board fault is new
+        self.assertIn("CANNOT_READ: board", mails[0])
+
+    def test_failed_alert_is_not_stamped_and_retries(self):
+        run = FakeRun([pane(1)], mail_code=3)
+        self.go(["--send"], run, minutes_ago=90)
+        run2 = FakeRun([pane(1)])
+        self.go(["--send"], run2, minutes_ago=100, now=NOW + datetime.timedelta(minutes=10))
+        self.assertEqual(len(self.mails(run2)), 1)  # retried, not held
+
+    def test_sender_held_alone_is_not_a_send(self):
+        o = sg.build_parser().parse_args(["--sender", "fake-sender"])
+        notes, delivered = sg.alert("x", o, run=FakeRun([], sender_out="result=held"))
+        self.assertFalse(delivered)
+        notes, delivered = sg.alert("x", o, run=FakeRun([], sender_out="result=sent"))
+        self.assertTrue(delivered)
+
+
 if __name__ == "__main__":
     unittest.main()

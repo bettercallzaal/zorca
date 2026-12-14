@@ -82,14 +82,14 @@ class CannotRead(Exception):
 def read_token(path):
     """NOTION_TOKEN from a KEY=VALUE file, or None. Never printed."""
     try:
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if line.startswith("export "):
                     line = line[len("export "):]
                 if line.startswith("NOTION_TOKEN="):
                     return line.split("=", 1)[1].strip().strip("'\"") or None
-    except OSError:
+    except (OSError, ValueError):  # ValueError covers a file that is not UTF-8
         return None
     return None
 
@@ -131,7 +131,10 @@ def last_board_edit(machine, token, post=http_post, agent=None):
         raise CannotRead("Notion query failed, HTTP %s" % code)
     if not data["results"]:
         raise CannotRead("Notion returned no rows for Machine %s" % machine)
-    return parse_iso(data["results"][0].get("last_edited_time"))
+    row = data["results"][0]
+    if not isinstance(row, dict):
+        raise CannotRead("Notion returned a row that is not an object")
+    return parse_iso(row.get("last_edited_time"))
 
 
 def parse_iso(text):
@@ -178,8 +181,10 @@ def live_panes(orca, run=run_cmd):
 def find_catches(now, last_edit, panes, opts, errors):
     """Return a list of (key, line). key is stable while the catch lasts."""
     catches = []
-    for err in errors:
-        catches.append(("CANNOT_READ", "stall-guard %s: CANNOT_READ: %s" % (opts.machine, err)))
+    for source, err in errors:
+        # One key per source, so a new fault is never held behind an old one.
+        catches.append(("CANNOT_READ:" + source,
+                        "stall-guard %s: CANNOT_READ: %s: %s" % (opts.machine, source, err)))
     if last_edit is not None:
         quiet = (now - last_edit).total_seconds() / 60.0
         if quiet >= opts.quiet_min:
@@ -227,24 +232,31 @@ def save_state(path, state):
 # ---------------------------------------------------------------- actions
 
 def alert(line, opts, run=run_cmd):
-    """Send one line on every configured channel. Returns a list of results."""
+    """Send one line on every configured channel.
+
+    Returns (notes, delivered). delivered is True only when a channel reports
+    sent: Orca mail exit 0, or the sender's result=sent.
+    """
     out = []
+    delivered = False
     if opts.alert_to:
         argv = [opts.orca, "orchestration", "send", "--to", opts.alert_to, "--type", "status",
                 "--subject", line, "--body", line, "--json"]
         if opts.from_handle:
             argv[3:3] = ["--from", opts.from_handle]
         code, _ = run(argv)
+        delivered = delivered or code == 0
         out.append("orca mail %s" % ("sent" if code == 0 else "FAILED exit %s" % code))
     if opts.sender:
         env = dict(os.environ, NOTIFY_REPORT="1")
         code, text = run([opts.sender, line, "rung:3"], env=env)
         word = "result=sent" if "result=sent" in (text or "") else None
+        delivered = delivered or (code == 0 and word == "result=sent")
         word = word or ("result=held" if "result=held" in (text or "") else None)
         out.append("sender %s" % (word if code == 0 and word else "FAILED exit %s" % code))
     if not out:
         out.append("no channel set (--alert-to or --sender)")
-    return out
+    return out, delivered
 
 
 def act(key, opts, run=run_cmd):
@@ -296,6 +308,14 @@ def build_parser():
 
 def main(argv=None, post=http_post, run=run_cmd, now=None):
     opts = build_parser().parse_args(argv)
+    try:
+        return _main(opts, post, run, now)
+    except Exception as err:  # anything unexpected is CANNOT_READ, exit 2, never a silent exit 1
+        print("stall-guard %s: CANNOT_READ: run: unexpected %s" % (opts.machine, type(err).__name__))
+        return 2
+
+
+def _main(opts, post, run, now):
     now = now or datetime.datetime.now(datetime.timezone.utc)
     errors = []
 
@@ -311,18 +331,22 @@ def main(argv=None, post=http_post, run=run_cmd, now=None):
                 raise CannotRead("no NOTION_TOKEN in the precheck env file")
             last_edit = last_board_edit(opts.machine, token, post=post, agent=opts.agent)
     except CannotRead as err:
-        errors.append("board: %s" % err)
+        errors.append(("board", str(err)))
+    except Exception as err:  # never crash without an alert
+        errors.append(("board", "unexpected %s" % type(err).__name__))
 
     panes = None
     try:
         panes = live_panes(opts.orca, run=run)
     except CannotRead as err:
-        errors.append("panes: %s" % err)
+        errors.append(("panes", str(err)))
+    except Exception as err:
+        errors.append(("panes", "unexpected %s" % type(err).__name__))
 
     try:
         state = load_state(opts.state)
     except CannotRead as err:
-        errors.append(str(err))
+        errors.append(("state", str(err)))
         state = {}
 
     catches = find_catches(now, last_edit, panes, opts, errors)
@@ -350,16 +374,18 @@ def main(argv=None, post=http_post, run=run_cmd, now=None):
             print("[dry-run] would alert: %s" % line)
             if hold:
                 print("[dry-run] would not act: %s" % hold)
-            elif key != "CANNOT_READ":
+            elif not key.startswith("CANNOT_READ"):
                 print("[dry-run] would act: %s" % ("nudge --send" if key.startswith("BOARD_QUIET")
                                                      else "reap-stale-tabs" if opts.reap_prefix else "alert only"))
             continue
-        print("alert: %s -> %s" % (line, "; ".join(alert(line, opts, run=run))))
+        notes, delivered = alert(line, opts, run=run)
+        print("alert: %s -> %s" % (line, "; ".join(notes)))
         if hold:
             print("act: none (%s)" % hold)
-        elif key != "CANNOT_READ":
+        elif not key.startswith("CANNOT_READ"):
             print("act: %s" % act(key, opts, run=run))
-        alerted[key] = stamp
+        if delivered:  # stamp only a real send, so a failed alert is retried next run
+            alerted[key] = stamp
 
     if opts.send and not opts.test_label:
         # A catch that cleared is forgotten, so it alerts at once if it comes back.
