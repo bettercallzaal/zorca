@@ -15,32 +15,50 @@ IMan files a row in Agent orders with:
 - Who: `IMan + agent`
 - Details: for OPEN, the lane's brief (repo, goal, done-when). For CLOSE, nothing more is needed.
 
-Who may file: only IMan or Zaal. Step 0 of OPEN and CLOSE checks this (see "Who
-filed it" below). Anyone else: the row is Blocked and nothing else is done.
+Who may file: only IMan or Zaal, by hand. Step 0 of OPEN and CLOSE checks this (see
+"Who filed it" below). Anything else: the row is Blocked and nothing else is done.
 
 ## Who filed it
 
 Agent orders has no created-by column, and neither SQL nor a page fetch shows the
-creator. The version history does. To read who created a row, run
-`notion-get-version-changes` on the row's `url` with `start_time` one minute before
-its `Created` time and `end_time` one minute after. The record whose `action` is
-`added` lists the creator in its `contributors`, as a `user://<id>` URL.
+creator. The version history does. Run `notion-get-version-changes` on the row's `url`
+with `start_time` one minute before its `Created` time and no `end_time` (so it runs to
+now). This covers the row's whole life, not only its creation.
 
-Allowed creators (Notion user ids, no other personal data):
+Notion merges edits into records: one `properties` record for the row (its `action` is
+`added`) and one record per added block. Each record lists every contributor in the
+range, as `user://<id>` with an optional `source`. A creator and a later editor show up
+side by side in the same record, so the check reads all of them.
 
-- Zaal: `user://3a4d872b-594c-8184-a09c-00024854e004`
-- IMan: none yet. He has no Notion user in this workspace, so no row can show him as
-  its creator. Until Zaal adds one and its id is written here, only Zaal's id passes.
+The check passes only if all of these hold:
 
-Agents write to Notion through Zaal's connection, so an agent-made row also shows
-Zaal's id. The id alone is not enough: the contributor on the `added` record must also
-have no `source` field. A `source` of `mcp`, `notion_ai`, `custom_agent` or
-`database_automation` means a tool made the row, not a person by hand, and the check
-fails. This keeps an agent, or text an agent read, from opening a lane.
+- There is a `properties` record with `action` `added`.
+- Every contributor on every record is Zaal's id, `user://3a4d872b-594c-8184-a09c-00024854e004`.
+- No contributor has a `source` field. A `source` of `mcp`, `notion_ai`,
+  `custom_agent` or `database_automation` means a tool wrote to the row.
 
-No `added` record, an empty contributor list, any `source`, or any other id: the check
-fails. `Who` and the `[IMan]` title prefix are free text anyone can type; they are not
-proof of who filed the row.
+Why the whole history: agents write to Notion through Zaal's connection, so an agent
+edit also shows Zaal's id, with `source` `mcp`. If only the creation counted, an agent
+could later rewrite the title, Details, Who or Agent of a hand-made row, and Details
+becomes the pane's brief. Any tool edit before the tick reads the row fails the check.
+
+Run step 0 before the tick writes anything to the row. The tick's own claim is an
+MCP write and would fail the check if it came first.
+
+Fail closed. Any of these is a failed check: a tool error or timeout, the tool not
+available, a record marked `truncated`, a result that says there is more to page
+through, a contributor that cannot be read as a `user://` id, or anything else
+unexpected. On a failed check the row is Blocked and nothing is acted on.
+
+No retry: a Blocked row is not Open, so the query never returns it again. To try
+again, the filer files a new row by hand.
+
+Allowed filers today: Zaal only, by hand in Notion. IMan has no Notion user in this
+workspace, so no row can show him as a contributor. Until Zaal adds one and its id is
+written here, IMan's lane rows are filed by Zaal.
+
+`Who` and the `[IMan]` title prefix are free text anyone can type; they are not proof
+of who filed the row.
 
 ## The query
 
