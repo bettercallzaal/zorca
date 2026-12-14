@@ -29,3 +29,18 @@ No orphan states (Zaal, 8 Dec 2026, ORD-1951), not yet on the laws page. Full ta
 - Every status has exactly one agent queue that picks it up. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings.
 - Rows and PRs that sit in one state too long raise a stall alarm. It wakes the owner, or adds one line to Waiting on Zaal when the owner is Zaal.
 - A scheduled run never starts a step that needs a click at the Mac. That step goes straight to Waiting on Zaal as one line with a link.
+
+Order maker, one watchdog, today and backlog (Zaal, 12 Dec 2026, ORD-2237 Q1, Q2, Q4, Q5), not yet on the laws page:
+
+- New orders are made in one place: the ORDER MAKER lane. Max chat, Mac and Desktop lanes, watchers, Muse, Hermes and the CRM router send it a request instead of filing orders directly. A lane still files its own send-back rows, rows for its own work and answer rows. Muse, Hermes and the CRM router are the existing Zaal-side bots; the lane gets an owners.md entry when it is created. It checks for an existing order first (fold in, never duplicate), merges duplicates, writes the order complete (who, what, done-when), sizes it, picks one owner machine and respects the cap of 3 in progress (count of Claimed plus Doing rows per machine, read from Agent orders Status). It merges only duplicates it finds while making an order; the standing-go-list item for agents stays for existing rows. It runs on the VPS if `claude auth status` there shows signed in, else on the Mac, and reports requests in, orders made, merged and refused in the morning brief.
+- One WATCHDOG on the live board, every 10 minutes around the clock, replaces Claude Watch, Codex Watch and the Antigravity watcher from the day it is running (date set by Zaal); until then the current watchers and scripts stay in force. It flags stalls on the day page and pages Telegram at most once an hour, only for a blocked basic or security.
+- Agent orders gets two views: TODAY (created in the last 24 hours, or Urgent and not closed, or Status changed in the last 24 hours; UTC) and BACKLOG (everything else). Workers pull from TODAY first, then BACKLOG oldest first. TODAY is the pull view; the 10-minute Urgent alarm query in orchestrator.md stays as it is. Nothing is closed for age.
+- Max chat only talks with Zaal and sends requests to the order maker. It runs no board queries or checks, except reading what it needs to answer him.
+
+One coordinator per machine (Zaal, 13 Dec 2026, LEVEL 9, ORD-2356), not yet on the laws page:
+
+- Each machine has one coordinator: the seat. A scheduled tick runs inside the seat's own session, never as a new session started by an automation.
+- Any other session that finds itself acting as coordinator or seat hands its open work to the seat and closes its own pane when its step is done. It never runs /clear.
+- Only the seat asks Zaal, in one batch on Waiting on Zaal. Workers send their questions to the seat.
+- Sessions that stay are named `Worker N, <order>`.
+- A tick check: if more than one live session is named coordinator, seat or tick (the extra sessions on Dec 13 were named 'Zorca coordinator hourly tick'), alert the seat. Each duplicate hands its work to the seat, then closes only its own pane once its current step is done. A duplicate never closes or deletes another session, row or branch; the seat still closes idle panes only under the standing go list (after a live check, never live work).

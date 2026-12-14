@@ -145,6 +145,14 @@ recalled. Read these before writing a new Orca call:
    tree that lanes switch branches in will make the file vanish under a running
    daemon. Keep daemons on a path that does not move.
 
+## Orca research
+
+Best-practice research on Orca in the ZAO research library:
+
+- [2513 - Orca ADE capabilities](https://github.com/bettercallzaal/ZAOOS/tree/main/research/dev-workflows/2513-orca-ade-capabilities): Orca's full CLI surface against what this estate uses, ending in eight best practices.
+- [2407 - Orca and tmux lane integration](https://github.com/bettercallzaal/ZAOOS/tree/main/research/dev-workflows/2407-orca-tmux-lane-integration): why Orca is the viewer and tmux is the substrate for lanes.
+- [2543 - Orca as the bridge to Antigravity](https://github.com/bettercallzaal/ZAOOS/tree/main/research/agents/2543-orca-antigravity-bridge): using Orca terminal primitives to talk to Claude Code and Antigravity from one terminal.
+
 ## Requires
 
 - Orca installed with its CLI on PATH (`orca status` works)

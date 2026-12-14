@@ -13,3 +13,17 @@ Rules for this repo:
 - No keys, no `.env`, no personal data, no finance amounts. The repo is public.
 - Changes go by PR. Merges stay gated: a rule or prompt PR never self-merges. Once graded CLEAN with CI green it goes on Waiting on Zaal as a zao-merge line with its full 40-character head.
 - No emoji, no em dash.
+
+## Standing go list (ORD-2169, Zaal's go, Fri 11 Dec 2026)
+
+Source: Zaal, Max chat, 19:09 Fri 11 Dec 2026, "let's turn it on" (Agent orders row ORD-2169). Agents may do these without asking. Each one gets a row in the Changes log the same minute (when from `date`, who, what changed, why, how to undo, link): https://app.notion.com/p/434074f5adac812fafeac401a82a48ac
+
+- Reword a row to make it checkable.
+- Merge duplicate rows (link both, keep one).
+- Reassign a row to its right owner.
+- Close an idle pane after a live check (never one with live work).
+- Restart a stuck watcher.
+- Pause a lane whose tool is out of quota.
+- Make a small undoable tweak to your own tick and check prompts.
+
+Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain acts, keys or secrets, settings outside this list, and adding anything new to this list. Reassigning a row overrides "write only your own rows" for reassignment only: change the Agent field and log it, nothing else on that row.
