@@ -55,7 +55,9 @@ PAGES. Pass every page of the query, in order. Every page but the last must say
 has_more with a next_cursor; the last must say neither. Page 1 carries no
 start_cursor, and every later page carries the start_cursor it was asked with,
 equal to the page before's next_cursor, so a set with page 1 missing is refused.
-Cursors never repeat.
+LIMIT: a lone page carries no marker that it is page 1, so a later page saved
+alone with no start_cursor and has_more false reads as a whole one-page set.
+Save every page the query returns. Cursors never repeat.
 Every item must be a row object with text (or no) Result, and no Order ID may
 appear twice: overlapping or repeated pages are refused, not quietly merged.
 
