@@ -24,13 +24,16 @@ def pane(i, agent="claude", connected=True, orphaned=False):
 class FakeRun:
     """Stands in for every subprocess: orca list, orca mail, sender, nudge, reaper."""
 
-    def __init__(self, panes, list_code=0, mail_code=0, sender_out="result=sent"):
+    def __init__(self, panes, list_code=0, mail_code=0, sender_out="result=sent", list_raw=None):
         self.panes, self.list_code, self.mail_code, self.sender_out = panes, list_code, mail_code, sender_out
+        self.list_raw = list_raw
         self.calls = []
 
     def __call__(self, argv, timeout=60, env=None):
         self.calls.append(list(argv))
         if argv[1:3] == ["terminal", "list"]:
+            if self.list_raw is not None:
+                return self.list_code, self.list_raw
             return self.list_code, json.dumps({"ok": True, "result": {"terminals": self.panes}})
         if argv[1:3] == ["orchestration", "send"]:
             return self.mail_code, "{}"
@@ -183,6 +186,78 @@ class CannotRead(Base):
         run = FakeRun([pane(1)], mail_code=3)
         self.assertEqual(self.go(["--send"], run, minutes_ago=70), 1)
         self.assertIn("nudge", run.kinds())
+
+
+class FailClosed(Base):
+    """Seat review of 14 Dec: a failed read or a TEST run alerts only."""
+
+    def test_failed_board_read_never_reaps(self):
+        os.environ["ZORCA_PRECHECK_ENV"] = os.path.join(self.tmp.name, "missing.env")
+        try:
+            run = FakeRun([pane(i) for i in range(9)])
+            rc = self.go(["--send", "--reap-prefix", "Desktop hourly tick"], run,
+                         post=lambda t, b: (200, {"results": []}))
+        finally:
+            del os.environ["ZORCA_PRECHECK_ENV"]
+        self.assertEqual(rc, 2)
+        self.assertNotIn("reap", run.kinds())
+        self.assertEqual(run.kinds().count("mail"), 2)  # CANNOT_READ and PANES_OVER_CAP, alert only
+
+    def test_failed_pane_read_never_nudges(self):
+        run = FakeRun([pane(1)], list_code=1)
+        self.assertEqual(self.go(["--send"], run, minutes_ago=90), 2)
+        self.assertNotIn("nudge", run.kinds())
+        self.assertEqual(run.kinds().count("mail"), 2)  # CANNOT_READ and BOARD_QUIET
+        # The alert time is kept, so the same fault is held for an hour, not re-sent each run.
+        run2 = FakeRun([pane(1)], list_code=1)
+        self.go(["--send"], run2, minutes_ago=100, now=NOW + datetime.timedelta(minutes=10))  # same last edit
+        self.assertEqual(run2.kinds(), ["list"])
+
+    def test_test_label_alerts_but_never_acts_or_saves(self):
+        run = FakeRun([pane(i) for i in range(9)])
+        rc = self.go(["--send", "--test-label", "TEST", "--reap-prefix", "Desktop hourly tick"], run,
+                     minutes_ago=90)
+        self.assertEqual(rc, 1)
+        self.assertEqual(run.kinds(), ["list", "mail", "mail"])
+        for c in run.calls:
+            if c[1:3] == ["orchestration", "send"]:
+                self.assertTrue(c[c.index("--subject") + 1].startswith("TEST "))
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_non_object_pane_list_is_cannot_read(self):
+        for raw in ("[]", "null", "3", '"x"'):
+            run = FakeRun([], list_raw=raw)
+            self.assertEqual(self.go([], run), 2, raw)
+
+
+class SelectionPath(unittest.TestCase):
+    """stall-guard never picks a pane itself: the reaper gets only --title-prefix
+    values and the nudge gets no pane at all (it reads its own allowlist)."""
+
+    def opts(self, **kw):
+        o = sg.build_parser().parse_args(["--from", "term_seat"] + kw.pop("extra", []))
+        return o
+
+    def test_reaper_argv_is_title_prefixes_only(self):
+        seen = []
+        o = self.opts(extra=["--reap-prefix", "A tick", "--reap-prefix", "B bot"])
+        sg.act("PANES_OVER_CAP", o, run=lambda argv, timeout=60, env=None: (seen.append(argv), (0, ""))[1])
+        argv = seen[0]
+        self.assertTrue(argv[1].endswith("reap-stale-tabs"))
+        self.assertEqual(argv[2:], ["--title-prefix", "A tick", "--title-prefix", "B bot"])
+
+    def test_nudge_argv_names_no_pane(self):
+        seen = []
+        sg.act("BOARD_QUIET:x", self.opts(), run=lambda argv, timeout=60, env=None: (seen.append(argv), (0, ""))[1])
+        argv = seen[0]
+        self.assertTrue(argv[1].endswith("nudge"))
+        self.assertEqual(argv[2:], ["--send", "--from", "term_seat"])
+
+    def test_no_prefix_means_no_reaper_call(self):
+        seen = []
+        note = sg.act("PANES_OVER_CAP", self.opts(), run=lambda *a, **k: (seen.append(a), (0, ""))[1])
+        self.assertEqual(seen, [])
+        self.assertIn("alert only", note)
 
 
 if __name__ == "__main__":

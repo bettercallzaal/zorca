@@ -19,6 +19,11 @@ Two checks, one run:
   CANNOT_READ     the board or the pane list could not be read. Never "all
                   clear": it alerts like a catch and exits 2.
 
+FAIL CLOSED. When any read failed (CANNOT_READ), it alerts only: no nudge
+and no reap. It still records the alert time, so a lasting fault (no token)
+alerts once an hour, not every run. A run with --test-label also alerts
+only, and writes no state at all.
+
 DRY RUN IS THE DEFAULT. Without --send it prints what it would do and sends,
 runs and writes nothing of its own. With --send, each NEW catch:
 
@@ -156,7 +161,9 @@ def live_panes(orca, run=run_cmd):
         doc = json.loads(out)
     except ValueError:
         raise CannotRead("orca terminal list: output is not JSON")
-    result = doc.get("result") if isinstance(doc, dict) else None
+    if not isinstance(doc, dict):
+        raise CannotRead("orca terminal list: answer is not a JSON object")
+    result = doc.get("result")
     rows = result.get("terminals") if isinstance(result, dict) else None
     if doc.get("ok") is not True or not isinstance(rows, list):
         raise CannotRead("orca terminal list: unexpected JSON shape")
@@ -326,6 +333,10 @@ def main(argv=None, post=http_post, run=run_cmd, now=None):
     if panes is not None:
         print("panes: %d live agent panes, cap %d" % (len(panes), opts.pane_cap))
 
+    # Fail closed: a failed read, or a TEST-labelled run, alerts only: it never
+    # nudges and never reaps. A TEST run also saves no state (below).
+    hold = ("a read failed, alert only" if errors else
+            "test run, alert only" if opts.test_label else None)
     alerted = dict(state.get("alerted", {}))
     keys_now = set()
     for key, line in catches:
@@ -337,16 +348,20 @@ def main(argv=None, post=http_post, run=run_cmd, now=None):
             continue
         if not opts.send:
             print("[dry-run] would alert: %s" % line)
-            if key != "CANNOT_READ":
+            if hold:
+                print("[dry-run] would not act: %s" % hold)
+            elif key != "CANNOT_READ":
                 print("[dry-run] would act: %s" % ("nudge --send" if key.startswith("BOARD_QUIET")
                                                      else "reap-stale-tabs" if opts.reap_prefix else "alert only"))
             continue
         print("alert: %s -> %s" % (line, "; ".join(alert(line, opts, run=run))))
-        if key != "CANNOT_READ":
+        if hold:
+            print("act: none (%s)" % hold)
+        elif key != "CANNOT_READ":
             print("act: %s" % act(key, opts, run=run))
         alerted[key] = stamp
 
-    if opts.send:
+    if opts.send and not opts.test_label:
         # A catch that cleared is forgotten, so it alerts at once if it comes back.
         state["alerted"] = {k: v for k, v in alerted.items() if k in keys_now}
         state["last_run"] = stamp
