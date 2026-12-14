@@ -142,6 +142,8 @@ class CleanAgainstCi(unittest.TestCase):
                              "comments": [verdict("CLEAN", extra=" pending CI green")],
                              "runs": [run("test", done="2026-12-10T10:30:00Z")]}})
         self.assertEqual(rc, 0, out)
+        self.assertIn("CLEAN pending CI at head, 0 of 1 check(s) green before it", out)
+        self.assertNotIn("CLEAN at head, 1 check(s) green before it", out)
 
     def test_merge_before_ci_finished_is_flagged(self):
         rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T10:20:00Z",
@@ -160,6 +162,56 @@ class CleanAgainstCi(unittest.TestCase):
         rc, out = audit({1: {"head": H, "comments": [verdict("CLEAN")]}})
         self.assertEqual(rc, 0, out)
         self.assertIn("no CI at head", out)
+
+
+class CodexRoundOne(unittest.TestCase):
+    """Fixes for the NEEDS_WORK on zorca PR 73 (ORD-2408)."""
+
+    def test_legacy_verdict_line_on_a_short_head_is_short_head_clean(self):
+        legacy = {"user": {"login": G}, "created_at": "2026-12-10T10:00:00Z",
+                  "body": "VERDICT: CLEAN at %s\n\nbody" % H[:8]}
+        rc, out = audit({1: {"head": H, "comments": [legacy], "runs": [run("test")]}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FLAG SHORT_HEAD_CLEAN", out)
+
+    def test_legacy_verdict_line_on_the_full_head_counts_as_clean(self):
+        legacy = {"user": {"login": G}, "created_at": "2026-12-10T10:00:00Z",
+                  "body": "VERDICT: CLEAN at %s\n\nbody" % H}
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z",
+                             "comments": [legacy], "runs": [run("test")]}})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("OK CLEAN at head", out)
+
+    def test_merge_with_no_clean_is_still_checked_for_ci_timing(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T10:20:00Z",
+                             "runs": [run("test", done="2026-12-10T10:30:00Z")]}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MERGED_WITHOUT_CLEAN_AT_HEAD", out)
+        self.assertIn("MERGED_BEFORE_CI:test", out)
+
+    def test_merge_with_no_clean_after_ci_has_no_ci_reason(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z",
+                             "runs": [run("test")]}})
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("MERGED_BEFORE_CI", out)
+
+    def test_running_the_script_writes_no_bytecode(self):
+        import shutil
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "verdict-audit"))
+            os.makedirs(os.path.join(d, "ready-merge"))
+            shutil.copy(TARGET, os.path.join(d, "verdict-audit", "verdict-audit"))
+            shutil.copy(os.path.join(HERE, "..", "ready-merge", "verdict_parser.py"),
+                        os.path.join(d, "ready-merge", "verdict_parser.py"))
+            env = dict(os.environ)
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+            p = subprocess.run([sys.executable, os.path.join(d, "verdict-audit", "verdict-audit"), "bad"],
+                               capture_output=True, text=True, env=env, timeout=60)
+            self.assertIn("CANNOT_READ args", p.stdout, p.stderr)
+            made = [r for r, dirs, _ in os.walk(d) if "__pycache__" in dirs]
+            self.assertEqual(made, [], "bytecode written under %s" % made)
 
 
 class OpenAndFailClosed(unittest.TestCase):
