@@ -144,7 +144,7 @@ class CleanAgainstCi(unittest.TestCase):
                              "comments": [verdict("CLEAN", extra=" pending CI green")],
                              "runs": [run("test", done="2026-12-10T10:30:00Z")]}})
         self.assertEqual(rc, 0, out)
-        self.assertIn("CLEAN pending CI at head, 0 of 1 check(s) green before it", out)
+        self.assertIn("CLEAN pending CI at head, 0 of 1 check(s) green before it, 1 of 1 green at the merge", out)
         self.assertNotIn("CLEAN at head, 1 check(s) green before it", out)
 
     def test_merge_before_ci_finished_is_flagged(self):
@@ -243,12 +243,55 @@ class RunHistory(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("CLEAN_ON_NOT_GREEN:test=failure", out)
 
+    def test_green_before_clean_then_red_rerun_before_merge_is_flagged(self):
+        # The seat's probe on af2c265f: this printed OK and exited 0.
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z", "comments": [verdict("CLEAN")],
+                             "runs": [run("test", done="2026-12-10T09:00:00Z"),
+                                      run("test", done="2026-12-10T10:30:00Z", concl="failure")]}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MERGED_RED_CI:test=failure", out)
+
+    def test_merge_with_no_clean_on_red_ci_is_flagged(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z",
+                             "runs": [run("test", concl="failure")]}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MERGED_RED_CI:test=failure", out)
+
     def test_pending_clean_then_red_before_merge_is_flagged(self):
         rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z",
                              "comments": [verdict("CLEAN", extra=" pending CI green")],
                              "runs": [run("test", done="2026-12-10T10:30:00Z", concl="failure")]}})
         self.assertEqual(rc, 1, out)
         self.assertIn("CLEAN_ON_NOT_GREEN:test=failure", out)
+
+
+    def test_red_at_merge_then_green_after_is_flagged(self):
+        # Codex, verdict 3 of 3: a later green rerun must not hide a red merge.
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z", "comments": [verdict("CLEAN")],
+                             "runs": [run("test", done="2026-12-10T09:00:00Z"),
+                                      run("test", done="2026-12-10T10:30:00Z", concl="failure"),
+                                      run("test", done="2026-12-10T12:00:00Z")]}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MERGED_RED_CI:test=failure", out)
+
+    def test_pending_clean_with_mixed_history_never_says_all_green(self):
+        # Green before the CLEAN on one check, still running at the CLEAN on the
+        # other, then red at the merge: flagged, and no "all green" anywhere.
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z",
+                             "comments": [verdict("CLEAN", extra=" pending CI green")],
+                             "runs": [run("lint", done="2026-12-10T09:00:00Z"),
+                                      run("test", done="2026-12-10T10:30:00Z", concl="failure"),
+                                      run("test", done="2026-12-10T12:00:00Z")]}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MERGED_RED_CI:test=failure", out)
+        self.assertNotIn("all green", out)
+
+    def test_pending_clean_open_pr_counts_running_checks(self):
+        rc, out = audit({1: {"head": H, "comments": [verdict("CLEAN", extra=" pending CI green")],
+                             "runs": [run("lint", done="2026-12-10T09:00:00Z"),
+                                      run("test", done=None, concl=None, status="in_progress")]}})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("CLEAN pending CI at head, 1 of 2 check(s) green before it, 1 of 2 green now, 1 still running", out)
 
 
 class OpenAndFailClosed(unittest.TestCase):

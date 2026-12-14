@@ -34,6 +34,8 @@ Reasons:
   CLEAN_BEFORE_CI:<check>       no run of that check had finished at the CLEAN,
                                 and the CLEAN did not say "pending CI"
   MERGED_BEFORE_CI:<check>      no run of that check had finished at the merge
+  MERGED_RED_CI:<check>=<c>     the run of that check in force at the merge was
+                                not green (it went red after a green CLEAN)
 Checks are judged by run history (filter=all plus the statuses list): the run
 in force at a moment is the last one completed at or before it, so a rerun
 after the CLEAN or the merge changes nothing.
@@ -239,7 +241,7 @@ def audit_pr(gh, repo, n, grader):
         pending_ok = bool(PENDING_CI.search(line1))
     # Each check is judged by the run in force at the moment that matters: at
     # the CLEAN, and at the merge. A rerun after either does not change it.
-    before_clean = 0
+    before_clean, green_at_merge, green_now, running_now = 0, 0, 0, 0
     for name in sorted(checks):
         runs = checks[name]
         if pinned_clean:
@@ -257,15 +259,29 @@ def audit_pr(gh, repo, n, grader):
                 reasons.append("CLEAN_ON_NOT_GREEN:%s=%s" % (name, at_clean))
             else:
                 before_clean += 1
-        if merged_at and state_at(runs, merged_at) is None:
-            reasons.append("MERGED_BEFORE_CI:%s" % name)
+        if not merged_at:
+            now = state_at(runs, "9999")
+            green_now += now in GREEN
+            running_now += now is None
+        if merged_at:
+            # The run in force at the merge decides, whatever ran before or after
+            # it: red at the merge then green again later is still flagged.
+            at_merge = state_at(runs, merged_at)
+            green_at_merge += at_merge in GREEN
+            if at_merge is None:
+                reasons.append("MERGED_BEFORE_CI:%s" % name)
+            elif at_merge not in GREEN:
+                reasons.append("MERGED_RED_CI:%s=%s" % (name, at_merge))
     if reasons:
         return "FLAG", reasons + notes, head
     if pending_ok and before_clean < len(checks):
-        why = "CLEAN pending CI at head, %d of %d check(s) green before it, all green before the merge" % (
-            before_clean, len(checks))
-        if not merged_at:
-            why = "CLEAN pending CI at head, %d of %d check(s) green before it" % (before_clean, len(checks))
+        # Every count is measured, never assumed: green at the merge, or green
+        # and still running now on an open PR.
+        why = "CLEAN pending CI at head, %d of %d check(s) green before it" % (before_clean, len(checks))
+        if merged_at:
+            why += ", %d of %d green at the merge" % (green_at_merge, len(checks))
+        else:
+            why += ", %d of %d green now, %d still running" % (green_now, len(checks), running_now)
         return "OK", [why] + notes, head
     return "OK", ["CLEAN at head, %d check(s) green before it" % len(checks)] + notes, head
 

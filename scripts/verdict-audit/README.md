@@ -16,6 +16,13 @@ picked for fit (19 of 30 sampled rows fit it). It reads GitHub and reports, per 
 - `CLEAN_BEFORE_CI:<check>`: no run of that check had finished when the CLEAN
   was posted, and its first line did not say "pending CI".
 - `MERGED_BEFORE_CI:<check>`: no run of that check had finished at the merge.
+- `MERGED_RED_CI:<check>=<conclusion>`: the run of that check in force at the
+  merge was not green, for example a green run before the CLEAN and a failed
+  rerun before the merge. A green rerun after the merge does not clear it.
+
+A "pending CI" CLEAN that passes prints its counts, never a claim: "X of N
+check(s) green before it, G of N green at the merge", or on an open PR "G of N
+green now, R still running".
 
 Each check is judged by its run history at the head (check runs with
 `filter=all`, and the full commit statuses list, both paginated): the run in
