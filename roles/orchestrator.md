@@ -81,6 +81,23 @@ One block at the top of Waiting on Zaal holds every PR that can be merged now. M
 - Removal is a zero-token check, not a model task: `scripts/ready-merge/prune` reads the block's lines and prints the ones gh shows as merged. Delete exactly those lines. It never removes a closed PR or a moved head; those it reports as `stale`.
 - Batch merging: Zaal can run `scripts/ready-merge/zao-merge-go` to preflight, fast-merge with `--no-wait-main`, verify `MAIN-GREEN` across all merged SHAs in parallel, and list any `Supersedes #N` PRs to close.
 
+## Pane layout, cap and reaper (ORD-2276, Zaal's go, 08:06 EST Sun 13 Dec 2026)
+
+Zaal's words: "move all to be children of the main orchestrator when we make new panes and close panes after the claude exits out; make 1 tab at top per lane and put lanes of orchestrators as children."
+
+- The main orchestrator workspace is `zorca` (`id:c5f3e87f-7b91-4d71-9eda-be992dce16be::/Users/zaalpanthaki/orca/workspaces/zorca/zorca`). Every new lane opens as a child of it: `orca worktree create ... --parent-worktree <that id>` (never `--no-parent`, never a loose terminal). A lane started by another orchestrator is a child of that orchestrator's workspace, which is itself a child of the main one.
+- One tab at the top per lane. A second pane for the same lane is a split inside its tab, not a new tab.
+- Before opening a pane or a lane, run `~/.zao/pane-guard/pane-guard can-open`. Exit 4 means WAIT: the cap (12 live agent panes) is full or the memory guard is on. Do not open it; leave the row Open, note "waiting on pane cap" in Result, and retry next tick.
+- When Claude exits in a pane the pane closes itself: `com.zao.pane-guard-reap` (launchd, every 5 minutes) closes a pane once Claude has exited, its ORD is Done or Needs check, or it has had no output for 30 minutes while waiting. It writes a handoff line to `~/.zao/pane-guard/handoffs.log` first and never sends /clear.
+- Each tick, write the ORD numbers of your rows that are Done or Needs check to `~/.zao/pane-guard/done-ords.txt` (one per line, replace the file). That is how the reaper knows a lane is finished.
+- `com.zao.pane-guard-mem` (every minute) stops new panes at 85 percent memory used, closes the oldest idle panes and pings Zaal; it lifts the stop at 80 percent.
+- The count (Zaal, 13 Dec 2026): `scripts/pane-guard/fleet-count` counts Claude and Codex sessions by process, with each one's Orca lane (or orphan), age and memory. The status line shows `claude <n> / cap <cap>` from `~/.zao/pane-guard/count.json`, which the mem job rewrites every minute. The cap in `can-open` uses the same Claude count. Orphans (no lane) close first, after a handoff line, and only when their folder is under `~/orca/workspaces` and not in the orchestrator registry.
+- Every hour at :00 the tick writes one line to the Fleet status page (https://app.notion.com/p/434074f5adac8160a2a9cf76adf6d0e7), replacing the old one: `[Mac orchestrator, Mac] <time from date> Agent sessions, Mac: claude <n> / cap <cap>, codex <n>, shells <n>, orphans <n>, memory <used> of 24 GB`, from `fleet-count --json`. The Desktop coordinator writes its own line the same way (`roles/coordinator.md`).
+- Never close a pane yourself with live work in it. Orchestrator, watcher, grader and coordinator panes are never closed for idleness.
+- Naming (Zaal, 13 Dec 2026): every new lane, tab and workspace is named `<what it does>, <how often>` in about 30 characters or fewer, for example `Urgent check, 5 min` or `Board watcher, 15 min, read-only`. Read what it actually runs before naming it. Name it when you open it (`orca worktree set --display-name`, `orca terminal rename`). Never close or delete a workspace to tidy up: an idle one with no live order behind it goes on the Result for Zaal.
+- Loops and multi-line shell never go inline: put them in a script under `scripts/` and run it by path, also under Monitor (`scripts/watch-prs`, `scripts/rename-lanes`).
+- Code and tests: `scripts/pane-guard/`. Load or reload with `scripts/pane-guard/install-launchd`.
+
 ## Naming panes
 
 Zaal tells panes apart by name, so every Orca workspace, tab and pane says what it is and where it runs.
