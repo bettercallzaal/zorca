@@ -169,7 +169,9 @@ class CannotRead(Base):
         finally:
             del os.environ["ZORCA_PRECHECK_ENV"]
         self.assertEqual(rc, 1)  # 90 minutes quiet
-        self.assertEqual(seen["filter"], {"property": "Machine", "select": {"equals": "Desktop"}})
+        self.assertEqual(seen["filter"], {"or": [
+            {"property": "Machine", "select": {"equals": "Desktop"}},
+            {"property": "Agent", "select": {"equals": "Desktop coordinator"}}]})
         self.assertEqual(seen["sorts"][0]["direction"], "descending")
         self.assertEqual(seen["page_size"], 1)
 

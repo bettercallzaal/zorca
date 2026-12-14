@@ -11,7 +11,7 @@ full contract.
 
 | Catch | When | Alert | Act |
 |---|---|---|---|
-| BOARD_QUIET | no Agent orders row with Machine = Desktop edited for 60 min | Orca mail to the seat, plus the notifier at rung 3 if set | `scripts/watcher/nudge --send`: the tick line to an idle standing pane only, after a fresh live read |
+| BOARD_QUIET | no Agent orders row with Machine = Desktop or Agent = Desktop coordinator edited for 60 min | Orca mail to the seat, plus the notifier at rung 3 if set | `scripts/watcher/nudge --send`: the tick line to an idle standing pane only, after a fresh live read |
 | PANES_OVER_CAP | more than 8 live agent panes | same | `scripts/precheck/reap-stale-tabs` for each `--reap-prefix`: finished automation panes only |
 | CANNOT_READ | board or pane list unreadable | same | none; exit 2 |
 

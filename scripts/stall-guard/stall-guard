@@ -11,7 +11,8 @@ Two checks, one run:
   BOARD_QUIET     no Agent orders row for this machine was edited in the last
                   --quiet-min minutes (default 60). The time is the newest
                   "Last edited time" among rows whose Machine is --machine
-                  (default Desktop; "any" drops the filter).
+                  (default Desktop) OR whose Agent is --agent (default
+                  Desktop coordinator); "--machine any" drops the filter.
   PANES_OVER_CAP  more live agent panes than --pane-cap (default 8: the seat
                   plus 7 workers). A live pane holds an agent, is connected
                   and is not orphaned, as `orca terminal list --json` says.
@@ -102,17 +103,25 @@ def http_post(token, body):
         return 0, None
 
 
-def board_body(machine):
+def board_body(machine, agent):
+    """Newest-first query for this machine's rows: Machine = machine OR Agent = agent.
+
+    Most rows leave Machine empty (on 14 Dec 2026, 229 of 232 rows Done in 24 hours
+    had no Machine), so the Agent field carries the Desktop's own rows.
+    """
     body = {"sorts": [{"timestamp": "last_edited_time", "direction": "descending"}],
             "page_size": 1}
     if machine.lower() != "any":
-        body["filter"] = {"property": "Machine", "select": {"equals": machine}}
+        ors = [{"property": "Machine", "select": {"equals": machine}}]
+        if agent:
+            ors.append({"property": "Agent", "select": {"equals": agent}})
+        body["filter"] = {"or": ors}
     return body
 
 
-def last_board_edit(machine, token, post=http_post):
+def last_board_edit(machine, token, post=http_post, agent=None):
     """Newest last_edited_time (aware datetime) for the machine's rows."""
-    code, data = post(token, board_body(machine))
+    code, data = post(token, board_body(machine, agent))
     if code != 200 or not isinstance(data, dict) or not isinstance(data.get("results"), list):
         raise CannotRead("Notion query failed, HTTP %s" % code)
     if not data["results"]:
@@ -257,6 +266,8 @@ def build_parser():
     ap = argparse.ArgumentParser(prog="stall-guard", description="Quiet-board and pane-cap check (ORD-2400).")
     ap.add_argument("--send", action="store_true", help="really alert and act; without it nothing is sent")
     ap.add_argument("--machine", default="Desktop", help='Machine value to watch, or "any" (default Desktop)')
+    ap.add_argument("--agent", default="Desktop coordinator",
+                    help='Agent value that also counts as this machine\'s rows ("" to drop it)')
     ap.add_argument("--quiet-min", type=float, default=60, help="minutes with no row edit before BOARD_QUIET")
     ap.add_argument("--pane-cap", type=int, default=8, help="most live agent panes allowed (default 8)")
     ap.add_argument("--repeat-min", type=float, default=60, help="minutes before the same catch alerts again")
@@ -291,7 +302,7 @@ def main(argv=None, post=http_post, run=run_cmd, now=None):
             token = read_token(env_path)
             if not token:
                 raise CannotRead("no NOTION_TOKEN in the precheck env file")
-            last_edit = last_board_edit(opts.machine, token, post=post)
+            last_edit = last_board_edit(opts.machine, token, post=post, agent=opts.agent)
     except CannotRead as err:
         errors.append("board: %s" % err)
 
