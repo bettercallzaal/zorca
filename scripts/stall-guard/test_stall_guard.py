@@ -335,5 +335,49 @@ class VerdictTwo(Base):
         self.assertTrue(delivered)
 
 
+class VerdictThree(Base):
+    """Seat verdict of 14 Dec at ea93aee1 (comment 7698449418): separate
+    alerted and acted stamps."""
+
+    def run_at(self, minutes_later, run, last_edit_ago_at_now=90):
+        last = (NOW - datetime.timedelta(minutes=last_edit_ago_at_now)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return sg.main(["--state", self.state, "--alert-to", "term_seat", "--send", "--last-edit", last],
+                       run=run, now=NOW + datetime.timedelta(minutes=minutes_later))
+
+    def test_mail_down_three_runs_gives_one_action(self):
+        kinds = []
+        for i in range(3):
+            run = FakeRun([pane(1)], mail_code=3)
+            self.run_at(10 * i, run)
+            kinds += run.kinds()
+        self.assertEqual(kinds.count("nudge"), 1)
+        self.assertEqual(kinds.count("mail"), 3)  # the alert keeps retrying while undelivered
+
+    def test_alert_during_read_fault_acts_on_first_clean_run(self):
+        run = FakeRun([pane(1)], list_code=1)  # pane read fails: alert only
+        self.assertEqual(self.run_at(0, run), 2)
+        self.assertNotIn("nudge", run.kinds())
+        self.assertIn("mail", run.kinds())
+        run2 = FakeRun([pane(1)])  # clean, 10 minutes later, same quiet spell
+        self.assertEqual(self.run_at(10, run2), 1)
+        self.assertEqual(run2.kinds(), ["list", "nudge"])  # acts now; the alert stays held
+
+    def test_action_repeats_only_after_its_own_hour(self):
+        self.run_at(0, FakeRun([pane(1)]))
+        run = FakeRun([pane(1)])
+        self.run_at(30, run)
+        self.assertEqual(run.kinds(), ["list"])
+        run = FakeRun([pane(1)])
+        self.run_at(61, run)
+        self.assertEqual(run.kinds(), ["list", "mail", "nudge"])
+
+    def test_state_keeps_both_stamps(self):
+        self.run_at(0, FakeRun([pane(1)]))
+        with open(self.state) as fh:
+            st = json.load(fh)
+        key = [k for k in st["alerted"] if k.startswith("BOARD_QUIET")][0]
+        self.assertIn(key, st["acted"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -199,8 +199,9 @@ def find_catches(now, last_edit, panes, opts, errors):
     return catches
 
 
-def due(state, key, now, repeat_min):
-    last = state.get("alerted", {}).get(key)
+def due(state, key, now, repeat_min, kind="alerted"):
+    """True when this catch's last `kind` stamp ("alerted" or "acted") is missing or old."""
+    last = state.get(kind, {}).get(key)
     if last is None:
         return True
     try:
@@ -361,35 +362,52 @@ def _main(opts, post, run, now):
     # nudges and never reaps. A TEST run also saves no state (below).
     hold = ("a read failed, alert only" if errors else
             "test run, alert only" if opts.test_label else None)
+    # Two stamps per catch, each with its own due time (seat verdict of 14 Dec,
+    # comment 7698449418): "alerted" is set only when a channel reports sent;
+    # "acted" only when act() really ran, never when a hold kept it back. So a
+    # mail outage cannot repeat the action every run, and an action held by a
+    # read fault runs on the first clean run.
     alerted = dict(state.get("alerted", {}))
+    acted = dict(state.get("acted", {}))
     keys_now = set()
     for key, line in catches:
         keys_now.add(key)
         if opts.test_label:
             line = "%s %s" % (opts.test_label, line)
-        if not due(state, key, now, opts.repeat_min):
-            print("held (alerted under %d min ago): %s" % (opts.repeat_min, line))
+        actionable = not key.startswith("CANNOT_READ")
+        alert_due = due(state, key, now, opts.repeat_min, "alerted")
+        act_due = actionable and due(state, key, now, opts.repeat_min, "acted")
+        if not alert_due and not act_due:
+            print("held (alerted and acted under %d min ago): %s" % (opts.repeat_min, line))
             continue
         if not opts.send:
-            print("[dry-run] would alert: %s" % line)
-            if hold:
-                print("[dry-run] would not act: %s" % hold)
-            elif not key.startswith("CANNOT_READ"):
-                print("[dry-run] would act: %s" % ("nudge --send" if key.startswith("BOARD_QUIET")
-                                                     else "reap-stale-tabs" if opts.reap_prefix else "alert only"))
+            if alert_due:
+                print("[dry-run] would alert: %s" % line)
+            if act_due:
+                if hold:
+                    print("[dry-run] would not act: %s" % hold)
+                else:
+                    print("[dry-run] would act: %s" % ("nudge --send" if key.startswith("BOARD_QUIET")
+                                                         else "reap-stale-tabs" if opts.reap_prefix else "alert only"))
             continue
-        notes, delivered = alert(line, opts, run=run)
-        print("alert: %s -> %s" % (line, "; ".join(notes)))
-        if hold:
-            print("act: none (%s)" % hold)
-        elif not key.startswith("CANNOT_READ"):
-            print("act: %s" % act(key, opts, run=run))
-        if delivered:  # stamp only a real send, so a failed alert is retried next run
-            alerted[key] = stamp
+        if alert_due:
+            notes, delivered = alert(line, opts, run=run)
+            print("alert: %s -> %s" % (line, "; ".join(notes)))
+            if delivered:  # stamp only a real send, so a failed alert is retried next run
+                alerted[key] = stamp
+        else:
+            print("alert held (sent under %d min ago): %s" % (opts.repeat_min, line))
+        if act_due:
+            if hold:
+                print("act: none (%s)" % hold)  # not stamped: it runs on the first clean run
+            else:
+                print("act: %s" % act(key, opts, run=run))
+                acted[key] = stamp
 
     if opts.send and not opts.test_label:
-        # A catch that cleared is forgotten, so it alerts at once if it comes back.
+        # A catch that cleared is forgotten, so it alerts and acts at once if it comes back.
         state["alerted"] = {k: v for k, v in alerted.items() if k in keys_now}
+        state["acted"] = {k: v for k, v in acted.items() if k in keys_now}
         state["last_run"] = stamp
         try:
             save_state(opts.state, state)
