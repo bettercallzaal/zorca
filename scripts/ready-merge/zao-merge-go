@@ -121,13 +121,15 @@ def fetch_pr_meta(repo, number, runner=run_cmd):
 def fetch_merge_truth(repo, number, expected_head, runner=run_cmd, attempts=3, delay=1.0):
     """Fresh read of GitHub's own merge state after zao-merge exited non-zero (ORD-2395).
 
-    Returns (status, merge_sha):
-      ("MERGED", sha)             merged, and GitHub's headRefOid is the pinned head
-      ("MERGED-OTHER-HEAD", head) merged, but at a head other than the pinned one (or no head
-                                  readable): NOT counted as this run's merge
+    Only state == "MERGED" counts; a truthy mergedAt alone does not. Returns (status, value):
+      ("MERGED", oid)             MERGED, headRefOid is the pinned head, and this same read gave a
+                                  non-empty merge commit oid. The caller uses ONLY this oid.
+      ("MERGED-OTHER-HEAD", head) MERGED at a head other than the pinned one (or no head readable):
+                                  NOT counted as this run's merge
+      ("MERGED-NO-OID", None)     MERGED at the pinned head, but no read gave a merge commit oid
+                                  (retried, since the API can lag a just-completed merge): the
+                                  caller fails it through VERIFY-MISSING-SHA, borrowing no sha
       (None, None)                not merged, or never readable
-    A merged PR with no merge commit oid yet is retried (the API can lag a just-completed
-    merge); if it never appears, the sha is "" and the caller's VERIFY-MISSING-SHA path fails the batch.
     """
     merged_no_oid = False
     for i in range(max(1, attempts)):
@@ -142,7 +144,7 @@ def fetch_merge_truth(repo, number, expected_head, runner=run_cmd, attempts=3, d
                 data = {}
             if not isinstance(data, dict):
                 data = {}
-            if data.get("state") == "MERGED" or data.get("mergedAt"):
+            if data.get("state") == "MERGED":
                 head = data.get("headRefOid") or ""
                 if head != expected_head:
                     return "MERGED-OTHER-HEAD", head
@@ -152,7 +154,7 @@ def fetch_merge_truth(repo, number, expected_head, runner=run_cmd, attempts=3, d
                 merged_no_oid = True
         if i + 1 < attempts and delay > 0:
             time.sleep(delay)
-    return ("MERGED", "") if merged_no_oid else (None, None)
+    return ("MERGED-NO-OID", None) if merged_no_oid else (None, None)
 
 
 def extract_merge_sha(stdout):
@@ -274,7 +276,7 @@ def run_batch(
             results["exit_code"] = 1
             emit(f"  [{idx}/{len(passing)}] MERGED-OTHER-HEAD {e['repo']}#{e['number']} -> {msg}")
             continue
-        if rc != 0 and late_state == "MERGED":
+        if rc != 0 and late_state in ("MERGED", "MERGED-NO-OID"):
             emit(f"  [{idx}/{len(passing)}] NOTE           {e['repo']}#{e['number']} zao-merge exited {rc} but GitHub shows MERGED")
             results["exit_code"] = 1
         elif rc != 0:
@@ -283,9 +285,13 @@ def run_batch(
             results["exit_code"] = 1
             emit(f"  [{idx}/{len(passing)}] MERGE-FAILED   {e['repo']}#{e['number']} -> {err_msg}")
             continue
-        merge_sha = extract_merge_sha(out) or late_sha or None
         gh_sha, body = meta_fn(e["repo"], e["number"], runner=runner)
-        final_sha = gh_sha or merge_sha
+        if rc != 0:
+            # A recovered merge uses only the oid from the recovery read (None when it gave none,
+            # which fails below as VERIFY-MISSING-SHA); never a sha from stdout or another lookup.
+            final_sha = late_sha or None
+        else:
+            final_sha = gh_sha or extract_merge_sha(out) or None
         results["merged"].append({**e, "merged": True, "merge_sha": final_sha})
         emit(f"  [{idx}/{len(passing)}] MERGED         {e['repo']}#{e['number']} -> main@{(final_sha or '?')[:8]}")
         if final_sha:
@@ -314,11 +320,12 @@ def run_batch(
     def verify_one(idx, item):
         cmd = [zao_merge_bin, "--verify-main-only", item["repo"], item["merge_sha"]]
         rc, out, err = runner(cmd, timeout=360)
-        combined = (out + "\n" + err).strip()
-        # Green only on a line that STARTS with zao-merge's own green form for this exact sha;
-        # a bare "MAIN-GREEN" anywhere in the output is not enough.
+        raw = (out + "\n" + err).rstrip()
+        combined = raw.strip()
+        # Green only on a line that STARTS (column 0, nothing stripped in front) with zao-merge's own
+        # green form for this exact sha; a bare or indented "MAIN-GREEN" is not enough.
         green_line = re.compile(r"(?m)^MAIN-GREEN: main at " + re.escape((item["merge_sha"] or "")[:8]) + r"\b")
-        state = "MAIN-GREEN" if rc == 0 and green_line.search(combined) else (
+        state = "MAIN-GREEN" if rc == 0 and green_line.search(raw) else (
             "MAIN-RED" if "MAIN-RED" in combined else (
                 "MAIN-PENDING" if "MAIN-PENDING" in combined else (
                     "MAIN-UNKNOWN" if "MAIN-UNKNOWN" in combined else (
