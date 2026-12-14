@@ -73,7 +73,7 @@ def audit(pulls, argv=None, fail=()):
 
 class MergedWithoutClean(unittest.TestCase):
     def test_merged_with_no_verdict_is_flagged(self):
-        # sparkz 533 shape: merged, no grader verdict on the PR at all.
+        # sparkz 533 shape: merged, no CLEAN pinned at its merged head (no verdict comment at all).
         rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z"}})
         self.assertEqual(rc, 1)
         self.assertIn("FLAG MERGED_WITHOUT_CLEAN_AT_HEAD", out)

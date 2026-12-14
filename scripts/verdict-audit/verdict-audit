@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """verdict-audit: catch a merge or a CLEAN that came before the check ran (ORD-2408).
 
-The biggest family in the Agentic Error Log is "Merge or verdict before the
-check ran": a PR merged with no CLEAN at its exact head, a CLEAN naming a short
+This audit covers one family in the Agentic Error Log, "Merge or verdict before
+the check ran": tied second by size (141 of 1,011 open rows on 2026-12-14),
+picked for fit (19 of 30 sampled rows fit it; see the README). It covers a PR merged with no CLEAN at its exact head, a CLEAN naming a short
 head, a CLEAN given while CI at that head was still running or red, or a merge
 made before CI finished. zao-merge guards the merge it runs itself; this audit
 reads what actually happened on GitHub, so it also sees merges and verdicts

@@ -1,11 +1,13 @@
 # verdict-audit
 
-A read-only audit for the top family in the Agentic Error Log, "Merge or verdict
-before the check ran" (ORD-2408). It reads GitHub and reports, per PR:
+A read-only audit for one family in the Agentic Error Log, "Merge or verdict
+before the check ran" (ORD-2408): tied second by size (141 of 1,011 open rows),
+picked for fit (19 of 30 sampled rows fit it). It reads GitHub and reports, per PR:
 
 - `MERGED_WITHOUT_CLEAN_AT_HEAD`: merged, and the newest grader verdict is not a
-  CLEAN naming the full 40-character merged head (sparkz 533: merged with no
-  grade on the PR).
+  CLEAN naming the full 40-character merged head (sparkz 533: no CLEAN pinned at
+  its merged head; its comment list holds only a vercel[bot] comment, with no
+  reviews and no review comments, read with gh on 2026-12-14).
 - `SHORT_HEAD_CLEAN`: a CLEAN naming a short head (the morning list of Dec 13:
   11 PRs whose only CLEAN named 8 characters).
 - `CLEAN_ON_NOT_GREEN:<check>`: a check at the graded head did not end green.
