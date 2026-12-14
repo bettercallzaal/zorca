@@ -104,6 +104,13 @@ class Claims(unittest.TestCase):
         self.assertEqual([x[4] for x in mcc.claims_in(f"{PR} merged; #69 open")], [False])
         self.assertEqual(mcc.claims_in(f"{PR} open; #69 merged"), [])
 
+    def test_same_number_in_another_repo_is_another_pr(self):
+        # Codex NEEDS_WORK 7697530960: "other/repo#68 merged" must not credit o/r 68.
+        self.assertEqual([x[4] for x in mcc.claims_in(f"{PR}; other/repo#68 merged")], [True])
+        self.assertEqual([x[4] for x in mcc.claims_in(f"other/repo#68 merged; {PR}")], [True])
+        # its own repo and number is the same PR
+        self.assertEqual([x[4] for x in mcc.claims_in(f"{PR} (o/r#68) merged")], [False])
+
     def test_no_claim(self):
         self.assertEqual(mcc.claims_in("Done, checked live."), [])
         self.assertEqual(mcc.claims_in(None), [])
@@ -210,6 +217,16 @@ class Main(unittest.TestCase):
         state, how = mcc.gh_pr("o/r", 68, 1)
         self.assertIsNone(state)
         self.assertEqual(how, "gh: first line")
+
+    def test_token_shapes_are_masked_in_gh_stderr(self):
+        # Codex 7697530960: never echo a token shape. Built in pieces so no scanner sees one here.
+        fakes = ["gh" + "p_" + "A1b2" * 9, "gh" + "s_" + "z9" * 18, "github" + "_pat_" + "x_Y1" * 10]
+        for fake in fakes:
+            subprocess.run = gh_says({"o/r#68": ("err", f"HTTP 401: bad credentials {fake} used")})
+            state, how = mcc.gh_pr("o/r", 68, 1)
+            self.assertIsNone(state)
+            self.assertNotIn(fake, how)
+            self.assertIn("[token]", how)
 
     def test_each_pr_read_once(self):
         subprocess.run = gh_says({"o/r#68": MERGED_OK})

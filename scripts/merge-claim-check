@@ -13,7 +13,9 @@ Its row reader and fail-closed rules are copied from done-proof-check.
 INPUT. Every page of a ROWS-MODE Agent orders query ({"results": [...],
 "has_more", "next_cursor"}), in order. Page 1 has no start_cursor; every later
 page carries the start_cursor it was asked with, equal to the page before's
-next_cursor. A partial set exits 2. SQL mode drops
+next_cursor. A partial set exits 2. LIMIT: a lone page carries no marker that it
+is page 1, so a later page saved alone with no start_cursor and has_more false
+reads as a whole one-page set. Save every page the query returns. SQL mode drops
 link targets, so it is not accepted as complete proof of anything.
 
 WHAT IS A MERGE CLAIM. A github.com pull link (owner/repo/pull/N) whose own
@@ -60,8 +62,9 @@ SHA_NEAR = re.compile(r"\b(?:at|head)\s+(?:sha\s+)?`?([0-9a-f]{7,40})\b")
 WINDOW = 120
 LINE_SPLIT = re.compile(r"<br\s*/?>|\n")
 ORDER = {"NOT-MERGED": 0, "SHA-MISMATCH": 1, "AMBIGUOUS": 2, "UNKNOWN": 3, "CONFIRMED": 4}
-# a bare PR number in text: "#69", "PR 69", "PR #69"
-BARE_REF = re.compile(r"(?:(?<![\w/])#|\bPR\s*#?\s*)(\d+)\b", re.I)
+# a bare PR number in text: "#69", "PR 69", "PR #69", or with its repo, "owner/repo#69"
+BARE_REF = re.compile(r"(?:(?<![\w./-])([\w.-]+/[\w.-]+)#|(?<![\w/])#|\bPR\s*#?\s*)(\d+)\b", re.I)
+TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})")
 
 
 def lines_of(result):
@@ -83,9 +86,11 @@ def merged_said(text):
 STATE_WORD = re.compile(r"\b(merged|open|opened|closed|draft)\b", re.I)
 
 
-def other_refs(text, number):
-    """Bare PR numbers in text that are not this PR's own number."""
-    return [m for m in BARE_REF.finditer(text) if int(m.group(1)) != number]
+def other_refs(text, repo, number):
+    """Bare PR references in text that are not this PR: another number, or the
+    same number in another repo ("other/repo#68" is not o/r#68)."""
+    return [m for m in BARE_REF.finditer(text)
+            if int(m.group(2)) != number or (m.group(1) and m.group(1).lower() != repo.lower())]
 
 
 def claims_in(result):
@@ -113,10 +118,10 @@ def claims_in(result):
         for i, (pr, start, end) in enumerate(groups):
             stop = groups[i + 1][1] if i + 1 < len(groups) else len(ln)
             window = ln[end:min(stop, end + WINDOW)]
-            cut = other_refs(window, pr[1])
+            cut = other_refs(window, *pr)
             after = window[:cut[0].start()] if cut else window
             whole_before = ln[max(0, start - WINDOW):start] if i == 0 else ""
-            back = other_refs(whole_before, pr[1])
+            back = other_refs(whole_before, *pr)
             before = "" if back else whole_before  # after "#69", the text is #69's
             ambiguous = False
             first = STATE_WORD.search(after)
@@ -149,7 +154,7 @@ def gh_pr(repo, number, timeout):
         return None, f"gh could not run: {e.__class__.__name__}"
     if p.returncode != 0:
         err = (p.stderr or "").strip().splitlines()
-        how = "gh: " + (err[0][:120] if err else f"rc {p.returncode}")
+        how = "gh: " + (TOKEN.sub("[token]", err[0])[:120] if err else f"rc {p.returncode}")
         if re.search(r"HTTP (404|410)\b", p.stderr or ""):
             return {"missing": True}, how
         return None, how
