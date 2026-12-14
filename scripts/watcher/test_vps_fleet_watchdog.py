@@ -273,6 +273,42 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         a3, _ = wd.evaluate_snapshot(snap, now + 7250, s1, now + 7260, dashboard_url="http://dash.example")
         self.assertIn("Dashboard: http://dash.example", a3[0]["message"])
 
+    def test_parse_size_gb_accepts_macos_df_units(self):
+        for raw, want in (("18Gi", 18.0), ("18.5Gi", 18.5), ("43G", 43.0), ("43GB", 43.0), ("18GiB", 18.0), ("900Mi", 900 / 1024.0), ("1Ti", 1024.0), (12, 12.0)):
+            with self.subTest(raw=raw):
+                self.assertAlmostEqual(wd.parse_size_gb(raw), want)
+        for raw in ("", "Gi", "18Xi", "18 G B", None):
+            with self.subTest(raw=raw):
+                self.assertIsNone(wd.parse_size_gb(raw))
+
+    def test_low_ssd_alert_fires_for_macos_gi_units(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        snap["system"]["ssd"]["avail"] = "18.5Gi"
+        alerts, _ = wd.evaluate_snapshot(snap, now - 20, {}, now, min_ssd_gb=20.0)
+        self.assertEqual([a["key"] for a in alerts], ["mac_ssd_low"])
+
+    def test_pr_stall_boundary_is_two_hours_or_more(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        snap["prs"]["ready"] = [{"repo": "bettercallzaal/zorca", "number": 8, "head": "8888888888"}]
+        _, s1 = wd.evaluate_snapshot(snap, now - 10, {}, now)
+        before, _ = wd.evaluate_snapshot(snap, now + 7199, s1, now + 7199)
+        self.assertEqual(before, [])
+        at, _ = wd.evaluate_snapshot(snap, now + 7200, s1, now + 7200)
+        self.assertEqual([a["key"] for a in at], ["ready_pr_stalled"])
+
+    def test_combined_alert_names_five_and_counts_the_rest_but_marks_all_sent(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        snap["prs"]["ready"] = [{"repo": "bettercallzaal/zorca", "number": n, "head": f"{n:010d}"} for n in range(1, 8)]
+        _, s1 = wd.evaluate_snapshot(snap, now - 10, {}, now)
+        alerts, s2 = wd.evaluate_snapshot(snap, now + 7200, s1, now + 7200)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("(+2 more)", alerts[0]["message"])
+        self.assertEqual(len(alerts[0]["keys"]), 7)
+        self.assertEqual(len([k for k in s2["last_sent"] if k.startswith("ready_pr_stalled:")]), 7)
+
     def test_send_telegram_error_never_leaks_bot_token(self):
         with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tf:
             tf.write('ZOE_BOT_TOKEN="000000:FAKE_TEST_TOKEN_NOT_REAL"\nZAAL_TELEGRAM_ID="FAKE_TEST_CHAT_ID"\n')

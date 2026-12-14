@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """vps-fleet-watchdog - 24/7 zero-LLM fleet monitor running on the VPS beside ZOE.
 
-Reads the scrubbed snapshot pushed every 2 minutes by `zoe-bridge-sync` to
+Reads the scrubbed snapshot pushed by `zoe-bridge-sync` to
 `~/.zao/zoe/fleet-state.json`, tracks persistent state atomically, and sends
 deduplicated Telegram alerts (plus recovery notices) via `~/.zao/private/tg.env`
 when:
   1. Mac bridge snapshot goes stale (>15 min) or recovers.
   2. Windows Desktop is unreachable for >=2 consecutive checks.
   3. Mac SSD drops below 20 GB free.
-  4. Weekly Claude quota crosses 80% or 90%.
-  5. Any CLEAN Ready PR waits unmerged for >2 hours.
+  4. Weekly Claude quota reaches 80% or 90%.
+  5. Any CLEAN Ready PR waits unmerged for 2 hours or more. Each PR head has
+     its own 4-hour cooldown. One combined message names up to 5 of the PRs
+     that are due, plus "+N more" for the rest, and every due PR is marked
+     sent (or, if the send fails, every due PR's cooldown is restored).
 
 Zero LLM calls. Zero secrets printed. Designed for cron every 5 minutes on VPS.
 """
@@ -29,7 +32,8 @@ DEFAULT_TG_ENV = os.path.expanduser("~/.zao/private/tg.env")
 DASHBOARD_URL_ENV = "ZAO_FLEET_DASHBOARD_URL"
 PR_STALL_PREFIX = "ready_pr_stalled:"
 
-_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)(?:i?B)?\s*$", re.IGNORECASE)
+# Accepts a bare number or a unit as G, Gi, GB or GiB (macOS df -h prints "18Gi").
+_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)(?:iB|B|i)?\s*$", re.IGNORECASE)
 _UNIT_TO_GB = {
     "K": 1.0 / (1024.0 * 1024.0),
     "M": 1.0 / 1024.0,
@@ -131,7 +135,9 @@ def evaluate_snapshot(
     """Evaluate one snapshot against prior watchdog state.
 
     Returns (alerts_to_send, new_state), where each alert is a dict
-    {key, severity, message}.
+    {key, severity, message}. The combined stalled-PR alert also carries
+    `keys`: the per-PR cooldown keys it covers (all due PRs, including any
+    counted only in "+N more"), so a failed send can restore each of them.
     """
     prev_sent = dict(state.get("last_sent") or {})
     prev_active = dict(state.get("active") or {})
@@ -178,7 +184,7 @@ def evaluate_snapshot(
             "checked_at": now,
         }
     else:
-        clear_alert("bridge_stale", "[FLEET WATCHDOG] Mac bridge recovered and is pushing live snapshots again.")
+        clear_alert("bridge_stale", "[FLEET WATCHDOG] Mac bridge: a fresh snapshot arrived (age within the threshold).")
 
     # 2. Windows Desktop reachability (require consecutive misses to avoid transient blips)
     desk = snapshot.get("desktop") or {}
