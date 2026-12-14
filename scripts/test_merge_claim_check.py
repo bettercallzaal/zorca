@@ -196,6 +196,46 @@ class Main(unittest.TestCase):
         self.assertIn("partial input", err)
         self.assertEqual(out, "")
 
+    def refused(self, *pages):
+        rc, out, err = self.run_main(list(pages), {"o/r#68": MERGED_OK})
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(out, "")
+        return err
+
+    def test_page_set_shape_is_checked(self):
+        # The same reader as done-proof-check after its Codex NEEDS_WORK: order and cursors.
+        row = lambda n: {"Order ID": str(n), "Result": f"{PR} merged"}
+        self.assertIn("partial input", self.refused({"results": [row(1)], "next_cursor": "c1"}))
+        self.assertIn("partial input", self.refused(
+            {"results": [row(1)], "has_more": True}, {"results": [row(2)], "has_more": False}))
+        self.assertIn("partial input", self.refused(
+            {"results": [row(1)], "has_more": True, "next_cursor": "c1"},
+            {"results": [row(2)], "has_more": False, "start_cursor": "c9"}))
+        self.assertIn("partial input", self.refused(
+            {"results": [row(1)], "has_more": True, "next_cursor": "c1"},
+            {"results": [row(2)], "has_more": True, "next_cursor": "c1"},
+            {"results": [row(3)], "has_more": False}))
+
+    def test_two_full_pages_in_order_are_read(self):
+        rc, out, err = self.run_main([
+            {"results": [{"Order ID": "1", "Result": f"{PR} merged"}], "has_more": True, "next_cursor": "c1"},
+            {"results": [{"Order ID": "2", "Result": "no PR"}], "has_more": False, "start_cursor": "c1"}],
+            {"o/r#68": MERGED_OK})
+        self.assertEqual(rc, 0, err)
+        self.assertIn("of 2 rows", out)
+
+    def test_duplicate_row_is_refused_not_dropped(self):
+        err = self.refused(
+            {"results": [{"Order ID": "1", "Result": f"{PR} merged"}], "has_more": True, "next_cursor": "c1"},
+            {"results": [{"Order ID": "1", "Result": f"{PR} merged"}], "has_more": False})
+        self.assertIn("appears twice", err)
+
+    def test_malformed_rows_exit_2(self):
+        self.assertIn("not a row object", self.refused({"results": ["just text"]}))
+        self.assertIn("Result is not text", self.refused({"results": [{"Order ID": "1", "Result": {"x": 1}}]}))
+        self.assertIn("no Order ID or url", self.refused({"results": [{"Result": f"{PR} merged"}]}))
+        self.assertIn("not a JSON object", self.refused(7))
+
     def test_empty_and_bad_input(self):
         self.assertEqual(self.run_main([{"results": []}], {})[0], 2)
         self.assertEqual(self.run_main(["not json"], {})[0], 2)

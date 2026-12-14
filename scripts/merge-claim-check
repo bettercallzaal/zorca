@@ -148,26 +148,58 @@ def judge(sha, state):
     return "CONFIRMED"
 
 
+PAGE_HINT = "pass every page of the query, in order, ending with the page that has no next_cursor"
+
+
 def load_rows(pages):
-    """Rows from one or more query pages; refuses a partial set (copied from done-proof-check)."""
-    rows, more = [], 0
-    for data in pages:
-        part = data.get("results") if isinstance(data, dict) else data
+    """Rows from one or more query pages, checked before anything is read (copied from
+    done-proof-check). Refuses a partial, out-of-order or overlapping page set and any
+    malformed row (ValueError)."""
+    if not pages:
+        raise ValueError("no pages")
+    rows, keys, cursors, prev = [], set(), set(), None
+    last = len(pages) - 1
+    for i, data in enumerate(pages):
+        if isinstance(data, list):
+            if last:
+                raise ValueError("a bare list of rows can only be the one page")
+            part, more, cur, start = data, False, None, None
+        elif isinstance(data, dict):
+            part = data.get("results")
+            more, cur, start = data.get("has_more"), data.get("next_cursor"), data.get("start_cursor")
+        else:
+            raise ValueError(f"page {i + 1} is not a JSON object")
         if not isinstance(part, list):
-            raise ValueError("no 'results' list in the input")
-        if isinstance(data, dict) and (data.get("has_more") or data.get("next_cursor")):
-            more += 1
-        rows.extend(part)
-    if more != len(pages) - 1 or (pages and isinstance(pages[-1], dict) and pages[-1].get("has_more")):
-        raise ValueError(f"partial input: {more} of {len(pages)} page(s) say has_more; "
-                         "pass every page of the query, in order, ending with the page that has no next_cursor")
-    seen, out = set(), []
-    for r in rows:
-        key = str(r.get("Order ID") or r.get("url") or id(r))
-        if key not in seen:
-            seen.add(key)
-            out.append(r)
-    return out
+            raise ValueError(f"page {i + 1} has no 'results' list")
+        if i < last:
+            if more is not True or not isinstance(cur, str) or not cur:
+                raise ValueError(f"partial input: page {i + 1} of {len(pages)} does not say has_more "
+                                 f"with a next_cursor; {PAGE_HINT}")
+            if cur in cursors:
+                raise ValueError(f"partial input: page {i + 1} repeats cursor {cur!r}; {PAGE_HINT}")
+            cursors.add(cur)
+        elif more or cur:
+            raise ValueError(f"partial input: the last page says has_more or next_cursor; {PAGE_HINT}")
+        if start is not None and start != prev:
+            raise ValueError(f"partial input: page {i + 1} starts at {start!r}, "
+                             f"but the page before it stopped at {prev!r}; {PAGE_HINT}")
+        prev = cur
+        for j, r in enumerate(part):
+            where = f"page {i + 1} row {j + 1}"
+            if not isinstance(r, dict):
+                raise ValueError(f"{where} is not a row object")
+            if r.get("Result") is not None and not isinstance(r.get("Result"), str):
+                raise ValueError(f"{where}: Result is not text")
+            key = r.get("Order ID")
+            key = r.get("url") if key in (None, "") else key
+            if key in (None, "") or isinstance(key, (dict, list)):
+                raise ValueError(f"{where} has no Order ID or url")
+            key = str(key)
+            if key in keys:
+                raise ValueError(f"{where}: row {key} appears twice, so the pages overlap or repeat")
+            keys.add(key)
+            rows.append(r)
+    return rows
 
 
 def check(rows, reader=None, workers=4, timeout=30):
