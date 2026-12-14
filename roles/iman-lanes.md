@@ -22,7 +22,15 @@ or Zaal" and do nothing more.
 ## The query
 
 Every tick, run `scripts/iman-lanes.sql` and act on each row it returns, oldest first.
-It returns up to 20 rows per tick; any more come on the next tick.
+It returns up to 20 rows per tick; any more wait for later ticks (41 rows take 3 ticks).
+A title with no name after the colon and space (`[IMan] OPEN LANE:` or
+`[IMan] OPEN LANE:foo`) is not returned. If IMan files one, it stays Open until he fixes it.
+
+One tick at a time: ticks run in the seat's own session, one after another, so two
+ticks never act together. As a guard all the same, re-read the row just before
+claiming it (rows mode) and act only if its Status is still `Open`. After claiming,
+re-read it once more and go on only if Claimed at is the time you wrote; otherwise
+another tick has it, so leave it.
 
 Fields it reads, all on Agent orders:
 
@@ -41,15 +49,16 @@ Fields it reads, all on Agent orders:
    already open" and stop. Never open a second pane for one name.
    Count the IMan lanes open now (panes named `iman <name>`). At 3 already, set the
    row Blocked with "3 IMan lanes already open: close one first" and stop.
-2. Claim the row (Status Claimed, Claimed at from `date -u`).
+2. Claim the row (Status Claimed, Claimed at from `date -u`), with the guard above.
 3. Open a new Orca pane named `iman <name>` with the row's Details as its brief, plus
    the limits below.
 4. Write the pane name and the time from `date` in Result. Set Status Doing.
 
 ## CLOSE LANE
 
-1. Find the pane `iman <name>`. None: set the row Done with "no open lane by that name".
-2. Claim the row (Status Claimed, Claimed at from `date -u`).
+1. Find the pane `iman <name>`. None: set the row Done with "no open lane by that name"
+   and stop. A Done row is never returned again.
+2. Claim the row (Status Claimed, Claimed at from `date -u`), with the guard above.
 3. Tell the pane to finish its current step, push its branch, and write one handoff
    line (branch, last commit, what is left).
 4. Copy that handoff line into Result, then close the pane. Never /clear.
