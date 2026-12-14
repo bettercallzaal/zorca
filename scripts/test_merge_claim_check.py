@@ -69,13 +69,13 @@ class Claims(unittest.TestCase):
         self.assertEqual(mcc.claims_in(f"PR opened: {PR}<br />Older line: #12 merged."), [])
 
     def test_line_order_does_not_matter(self):
-        # Newest line on top (ORD-1406, ORD-757): every line is read.
+        # Newest line on top, as real rows are written: every line is read.
         top = f"[W5] CLOSE: {PR} MERGED<br />[W1] Stays Needs check."
         self.assertEqual(len(mcc.claims_in(top)), 1)
 
     def test_neighbour_merged_does_not_leak(self):
-        # Live ORD-1206 and ORD-1923: "#496 MERGED (head ba04388), #497 OPEN" and
-        # "#56 MERGED (head 9f9219a); #53 CLOSED". Only the merged PRs are claims.
+        # Shapes seen on real rows: "#496 MERGED (head ...), #497 OPEN" and
+        # "#56 MERGED (head ...); #53 CLOSED". Only the merged PRs are claims.
         a = "https://github.com/o/r/pull/496"
         b = "https://github.com/o/r/pull/497"
         line = f"[{a}]({a}) MERGED 2026-12-02 (head ba04388), [{b}]({b}) OPEN (head 984eea0)"
