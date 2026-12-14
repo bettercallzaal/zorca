@@ -92,3 +92,11 @@ Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain 
 ## Order maker and one watchdog (ORD-2237)
 
 New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull work from the TODAY view first, then BACKLOG oldest first. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.
+
+## One coordinator per machine (ORD-2356)
+
+- The seat is the one coordinator on this machine. A scheduled tick runs inside the seat's own session, never as a new session started by an Orca automation or any other scheduler.
+- If you are any other session and find yourself acting as coordinator or seat (for example, you were started by a schedule and read this file), hand your open work to the seat and close your own pane when your current step is done. Never /clear.
+- Only the seat asks Zaal, all in one batch on Waiting on Zaal. Workers send their questions to the seat and never write Ask lines there themselves.
+- A session that stays is named `Worker N, <order>`.
+- Each tick checks the live sessions (`ListAgents`, `orca terminal list`). If more than one live session is named coordinator, seat or tick (the extra sessions on Dec 13 were named 'Zorca coordinator hourly tick'), alert the seat. Each duplicate hands its work to the seat, then closes only its own pane once its current step is done. A duplicate never closes or deletes another session, row or branch; the seat still closes idle panes only under the standing go list (after a live check, never live work).
