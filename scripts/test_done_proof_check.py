@@ -351,8 +351,22 @@ class Main(unittest.TestCase):
     def test_duplicate_row_is_refused_not_dropped(self):
         err = self.refused({"results": [{"Order ID": "1", "Result": "https://ok.test/"}], "has_more": True,
                             "next_cursor": "c1"},
-                           {"results": [{"Order ID": "1", "Result": "https://ok.test/"}], "has_more": False})
+                           {"results": [{"Order ID": "1", "Result": "https://ok.test/"}], "has_more": False,
+                            "start_cursor": "c1"})
         self.assertIn("appears twice", err)
+
+    def test_missing_first_page_is_refused(self):
+        # Codex on PR 70 (7697390609), same reader: a set with page 1 missing must not pass.
+        page2 = {"results": [{"Order ID": "2", "Result": "https://ok.test/"}], "has_more": True,
+                 "next_cursor": "c2", "start_cursor": "c1"}
+        page3 = {"results": [{"Order ID": "3", "Result": "https://ok.test/"}], "has_more": False,
+                 "start_cursor": "c2"}
+        self.assertIn("first page is missing", self.refused(page2, page3))
+        self.assertIn("first page is missing", self.refused(page3))
+        # pages saved without start cursors cannot show they follow page 1
+        bare2 = {k: v for k, v in page2.items() if k != "start_cursor"}
+        bare3 = {k: v for k, v in page3.items() if k != "start_cursor"}
+        self.assertIn("no start_cursor", self.refused(bare2, bare3))
 
     def test_malformed_rows_exit_2(self):
         # Codex NEEDS_WORK 7688118962: these crashed outside the exit-2 handler.

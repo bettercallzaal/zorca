@@ -52,8 +52,10 @@ VERDICT PER ROW:
   NO-LINK      the Result has no link at all
 
 PAGES. Pass every page of the query, in order. Every page but the last must say
-has_more with a next_cursor; the last must say neither. A page that carries
-"start_cursor" must start where the page before it stopped. Cursors never repeat.
+has_more with a next_cursor; the last must say neither. Page 1 carries no
+start_cursor, and every later page carries the start_cursor it was asked with,
+equal to the page before's next_cursor, so a set with page 1 missing is refused.
+Cursors never repeat.
 Every item must be a row object with text (or no) Result, and no Order ID may
 appear twice: overlapping or repeated pages are refused, not quietly merged.
 
@@ -341,6 +343,11 @@ def load_rows(pages):
             cursors.add(cur)
         elif more or cur:
             raise ValueError(f"partial input: the last page says has_more or next_cursor; {PAGE_HINT}")
+        if i == 0 and start is not None:
+            raise ValueError(f"partial input: page 1 starts at {start!r}, so the first page is missing; {PAGE_HINT}")
+        if i > 0 and not isinstance(start, str):
+            raise ValueError(f"partial input: page {i + 1} has no start_cursor, so it cannot be shown to follow "
+                             f"page {i}; save each later page with the start_cursor it was asked with")
         if start is not None and start != prev:
             raise ValueError(f"partial input: page {i + 1} starts at {start!r}, "
                              f"but the page before it stopped at {prev!r}; {PAGE_HINT}")
