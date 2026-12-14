@@ -19,7 +19,7 @@ Machine state:
 
 | # | Machine state | Who runs the work |
 |---|---|---|
-| M1 | At the computer, focused | Any machine. Computer actions can happen now. |
+| M1 | At the computer, focused | Any machine. Computer actions can happen now when he is also in Z1. |
 | M2 | At the computer, multitasking | Any machine. Batch the asks and serve them one at a time. |
 | M3 | Away, Mac open | Mac and Desktop. Work that needs no computer action goes on; computer actions still wait for Z1. |
 | M4 | Away, Mac closed (travelling) | Desktop only. Mac-only rows wait, marked so. |
@@ -38,7 +38,9 @@ Zaal state:
 - Opening a link to read something is a `phone` step. He can do it at the phone (Z2).
 - A computer action is a merge, a click that changes something (an approval, a setting, a button in a tool), signing, a key, or money. It is a `computer` step, Z1 only, even when the page could open on a phone.
 
-Never in Z2, Z3 or Z4: computer actions. A send or post can be approved in Z2 only when his message names the item. The send itself still runs on a machine.
+Never in Z2, Z3 or Z4: computer actions.
+
+A send or post is not a computer action for Zaal. In Z2 his message reply is the approval when it names the item (for example "send item 77"). A machine then does the send and logs his words. A reply that names no item approves nothing. If the approval itself needs a click in a tool, it is a computer action and waits for Z1.
 
 ## Tagging asks
 
