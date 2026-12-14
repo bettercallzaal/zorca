@@ -90,6 +90,20 @@ class Claims(unittest.TestCase):
         c = mcc.claims_in(f"{PR} merged at 0170a8e6<br />{PR} merged, head {HEAD}")
         self.assertEqual(len(c), 1)
 
+    def test_bare_pr_number_ends_the_stretch(self):
+        # Codex NEEDS_WORK 7697390609: "pull/68; #69 merged" must not credit 68.
+        for text in (f"{PR}; #69 merged", f"{PR}, PR 69 merged", f"{PR} and PR #69 merged at abc1234"):
+            c = mcc.claims_in(text)
+            self.assertEqual([(x[1], x[4]) for x in c], [(68, True)], text)
+            self.assertIsNone(c[0][2], text)
+        # the same before the link: "#69 merged; pull/68"
+        self.assertEqual([x[4] for x in mcc.claims_in(f"#69 merged; {PR}")], [True])
+        # its own number is not another PR
+        self.assertEqual([(x[1], x[4]) for x in mcc.claims_in(f"{PR} (#68) merged")], [(68, False)])
+        # its own state word comes first, so the later number does not matter
+        self.assertEqual([x[4] for x in mcc.claims_in(f"{PR} merged; #69 open")], [False])
+        self.assertEqual(mcc.claims_in(f"{PR} open; #69 merged"), [])
+
     def test_no_claim(self):
         self.assertEqual(mcc.claims_in("Done, checked live."), [])
         self.assertEqual(mcc.claims_in(None), [])
@@ -183,6 +197,20 @@ class Main(unittest.TestCase):
         self.assertIn("UNKNOWN       ORD-6", out)
         self.assertNotIn("1 CONFIRMED", out)
 
+    def test_ambiguous_claim_is_red_and_not_read(self):
+        subprocess.run = gh_says({})
+        rc, out, _ = self.run_main([{"results": [
+            {"Order ID": "4", "Result": f"{PR}; #69 merged"}], "has_more": False}], {"o/r#68": MERGED_OK})
+        self.assertEqual(rc, 1)
+        self.assertIn("AMBIGUOUS     ORD-4  o/r#68 AMBIGUOUS", out)
+        self.assertNotIn("1 CONFIRMED", out)
+
+    def test_gh_stderr_is_trimmed_to_its_first_line(self):
+        subprocess.run = gh_says({"o/r#68": ("err", "first line\nsecond line with more")})
+        state, how = mcc.gh_pr("o/r", 68, 1)
+        self.assertIsNone(state)
+        self.assertEqual(how, "gh: first line")
+
     def test_each_pr_read_once(self):
         subprocess.run = gh_says({"o/r#68": MERGED_OK})
         mcc.check([{"Order ID": "1", "Result": f"{PR} merged"},
@@ -227,8 +255,21 @@ class Main(unittest.TestCase):
     def test_duplicate_row_is_refused_not_dropped(self):
         err = self.refused(
             {"results": [{"Order ID": "1", "Result": f"{PR} merged"}], "has_more": True, "next_cursor": "c1"},
-            {"results": [{"Order ID": "1", "Result": f"{PR} merged"}], "has_more": False})
+            {"results": [{"Order ID": "1", "Result": f"{PR} merged"}], "has_more": False, "start_cursor": "c1"})
         self.assertIn("appears twice", err)
+
+    def test_missing_first_page_is_refused(self):
+        # Codex NEEDS_WORK 7697390609: a set with page 1 missing must not pass.
+        page2 = {"results": [{"Order ID": "2", "Result": f"{PR} merged"}], "has_more": True,
+                 "next_cursor": "c2", "start_cursor": "c1"}
+        page3 = {"results": [{"Order ID": "3", "Result": f"{PR} merged"}], "has_more": False,
+                 "start_cursor": "c2"}
+        self.assertIn("first page is missing", self.refused(page2, page3))
+        self.assertIn("first page is missing", self.refused(dict(page3, has_more=False)))
+        # pages saved without start cursors cannot show they follow page 1
+        bare2 = {k: v for k, v in page2.items() if k != "start_cursor"}
+        bare3 = {k: v for k, v in page3.items() if k != "start_cursor"}
+        self.assertIn("no start_cursor", self.refused(bare2, bare3))
 
     def test_malformed_rows_exit_2(self):
         self.assertIn("not a row object", self.refused({"results": ["just text"]}))
