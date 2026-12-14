@@ -60,7 +60,9 @@ class FakeGh:
         p = next(v for v in self.pulls.values() if v["head"] == sha)
         if "/check-runs" in path:
             return 0, json.dumps([{"check_runs": p.get("runs", [])}])
-        return 0, json.dumps({"statuses": p.get("statuses", [])})
+        if "/statuses" in path:
+            return 0, json.dumps([p.get("statuses", [])])
+        raise AssertionError("unexpected path %s" % path)
 
 
 def audit(pulls, argv=None, fail=()):
@@ -212,6 +214,41 @@ class CodexRoundOne(unittest.TestCase):
             self.assertIn("CANNOT_READ args", p.stdout, p.stderr)
             made = [r for r, dirs, _ in os.walk(d) if "__pycache__" in dirs]
             self.assertEqual(made, [], "bytecode written under %s" % made)
+
+
+class RunHistory(unittest.TestCase):
+    """Codex, zorca 73 grade 3: judge each check by its run history, not the latest run."""
+
+    def test_green_before_clean_then_rerun_after_merge_is_not_flagged(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z", "comments": [verdict("CLEAN")],
+                             "runs": [run("test", done="2026-12-10T09:00:00Z"),
+                                      run("test", done="2026-12-10T11:30:00Z")]}})
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("BEFORE_CI", out)
+        self.assertIn("OK CLEAN at head, 1 check(s) green before it", out)
+
+    def test_check_runs_are_read_with_filter_all_and_statuses_list(self):
+        fake = FakeGh({1: {"head": H, "comments": [verdict("CLEAN")], "runs": [run("test")]}})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            VA.main([R, "1"], gh=VA.Gh(fake))
+        paths = [c[-1] for c in fake.calls]
+        self.assertTrue(any("/check-runs" in p and "filter=all" in p for p in paths), paths)
+        self.assertTrue(any(p.split("?")[0].endswith("/statuses") for p in paths), paths)
+
+    def test_red_rerun_before_the_clean_is_flagged(self):
+        rc, out = audit({1: {"head": H, "comments": [verdict("CLEAN")],
+                             "runs": [run("test", done="2026-12-10T08:00:00Z"),
+                                      run("test", done="2026-12-10T09:30:00Z", concl="failure")]}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("CLEAN_ON_NOT_GREEN:test=failure", out)
+
+    def test_pending_clean_then_red_before_merge_is_flagged(self):
+        rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z",
+                             "comments": [verdict("CLEAN", extra=" pending CI green")],
+                             "runs": [run("test", done="2026-12-10T10:30:00Z", concl="failure")]}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("CLEAN_ON_NOT_GREEN:test=failure", out)
 
 
 class OpenAndFailClosed(unittest.TestCase):

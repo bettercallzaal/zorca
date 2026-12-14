@@ -10,10 +10,17 @@ picked for fit (19 of 30 sampled rows fit it). It reads GitHub and reports, per 
   reviews and no review comments, read with gh on 2026-12-14).
 - `SHORT_HEAD_CLEAN`: a CLEAN naming a short head (the morning list of Dec 13:
   11 PRs whose only CLEAN named 8 characters).
-- `CLEAN_ON_NOT_GREEN:<check>`: a check at the graded head did not end green.
-- `CLEAN_BEFORE_CI:<check>`: the CLEAN was posted before that check finished,
-  and its first line did not say "pending CI".
-- `MERGED_BEFORE_CI:<check>`: merged before that check finished.
+- `CLEAN_ON_NOT_GREEN:<check>`: the run of that check in force when the CLEAN
+  was posted was not green (for a "pending CI" CLEAN: the run in force at the
+  merge, or now while open).
+- `CLEAN_BEFORE_CI:<check>`: no run of that check had finished when the CLEAN
+  was posted, and its first line did not say "pending CI".
+- `MERGED_BEFORE_CI:<check>`: no run of that check had finished at the merge.
+
+Each check is judged by its run history at the head (check runs with
+`filter=all`, and the full commit statuses list, both paginated): the run in
+force at a moment is the last one completed at or before it. A rerun that ends
+after the CLEAN or the merge does not change the result.
 
 ```
 scripts/verdict-audit/verdict-audit OWNER/REPO N [N ...]
@@ -39,9 +46,11 @@ Tests: `python3 scripts/verdict-audit/test_verdict_audit.py` (no network).
   picked by fit, not size: in a sample of the 30 newest rows of each, 19 of 30
   fit the Merge family and 11 of 30 fit "Stated a fact". The counts and the
   sample are on the ORD-2408 row.
-- Merge claim (sparkz 533): this audit run on bettercallzaal/sparkz PRs merged
-  since 2026-12-01 (60 PRs: 26 FLAG, 34 OK, 0 CANNOT_READ) printed
-  `MERGED_WITHOUT_CLEAN_AT_HEAD` for 533. The root cause is the Error Log row
+- Merge claim (sparkz 533): this audit run on that one PR
+  (`verdict-audit bettercallzaal/sparkz 533`) prints
+  `MERGED_WITHOUT_CLEAN_AT_HEAD`, exit 1. It is not in the 60-PR history run
+  (the 60 most recent merges since 2026-12-01; 533 merged on 2026-12-04, gh
+  merged_at). The root cause is the Error Log row
   "Root cause of sparkz 533" (page id 435074f5adac81c98508e21daf5eb09c).
 - Dec 13 tally of 11 PRs: the Error Log row "Desktop coordinator listed 11 PRs
   as READY on the morning merge list whose only CLEAN verdict named a short

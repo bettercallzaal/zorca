@@ -29,10 +29,14 @@ Reasons:
   MERGED_WITHOUT_CLEAN_AT_HEAD  merged, and the newest grader verdict is not a
                                 CLEAN naming the full 40-character merged head
   SHORT_HEAD_CLEAN              the newest grader verdict is CLEAN on a short head
-  CLEAN_ON_NOT_GREEN:<check>    a check at the graded head did not end green
-  CLEAN_BEFORE_CI:<check>       the CLEAN was posted before that check finished,
+  CLEAN_ON_NOT_GREEN:<check>    the run of that check in force at the CLEAN was
+                                not green (pending-CI CLEAN: in force at the merge)
+  CLEAN_BEFORE_CI:<check>       no run of that check had finished at the CLEAN,
                                 and the CLEAN did not say "pending CI"
-  MERGED_BEFORE_CI:<check>      merged before that check finished
+  MERGED_BEFORE_CI:<check>      no run of that check had finished at the merge
+Checks are judged by run history (filter=all plus the statuses list): the run
+in force at a moment is the last one completed at or before it, so a rerun
+after the CLEAN or the merge changes nothing.
 A head with no CI at all is noted ("no CI at head"), not flagged: a repo with no
 runner has its suite evidenced in the verdict body, which this audit cannot run.
 
@@ -155,27 +159,42 @@ def grader_comments(gh, repo, n, grader):
 
 
 def checks_at(gh, repo, sha):
-    """Return [(name, status, conclusion, completed_at)] for check runs and commit statuses."""
-    res = []
-    for page in gh.pages("repos/%s/commits/%s/check-runs?per_page=100&filter=latest" % (repo, sha), "check-runs"):
+    """Return {name: [(completed_at or None, conclusion or None), ...]}: every run, not only the latest.
+
+    Check runs are read with filter=all and commit statuses from the full
+    statuses list, both paginated, so a rerun after the CLEAN or the merge does
+    not hide the earlier run that was green in time (Codex, zorca 73 grade 3).
+    """
+    res = {}
+    for page in gh.pages("repos/%s/commits/%s/check-runs?per_page=100&filter=all" % (repo, sha), "check-runs"):
         if not isinstance(page, dict) or not isinstance(page.get("check_runs"), list):
             raise CannotRead("check-runs (bad page)")
         for r in page["check_runs"]:
             if not isinstance(r, dict):
                 raise CannotRead("check-runs (bad item)")
-            res.append((r.get("name") or "?", r.get("status"), r.get("conclusion"), r.get("completed_at")))
-    st = gh.obj("repos/%s/commits/%s/status" % (repo, sha), "commit status")
-    statuses = st.get("statuses")
-    if not isinstance(statuses, list):
-        raise CannotRead("commit status (bad shape)")
-    for s in statuses:
-        if not isinstance(s, dict):
-            raise CannotRead("commit status (bad item)")
-        state = s.get("state")
-        done = state in ("success", "failure", "error")
-        res.append((s.get("context") or "?", "completed" if done else "in_progress",
-                    "success" if state == "success" else state, s.get("updated_at") if done else None))
+            done = r.get("status") == "completed" and r.get("completed_at")
+            res.setdefault(r.get("name") or "?", []).append(
+                (r.get("completed_at") if done else None, r.get("conclusion") if done else None))
+    for page in gh.pages("repos/%s/commits/%s/statuses?per_page=100" % (repo, sha), "commit statuses"):
+        if not isinstance(page, list):
+            raise CannotRead("commit statuses (bad page)")
+        for st in page:
+            if not isinstance(st, dict):
+                raise CannotRead("commit statuses (bad item)")
+            state = st.get("state")
+            done = state in ("success", "failure", "error") and st.get("updated_at")
+            res.setdefault(st.get("context") or "?", []).append(
+                (st.get("updated_at") if done else None, state if done else None))
     return res
+
+
+def state_at(runs, when):
+    """Conclusion of the run in force at `when`: the last one completed at or before it, or None."""
+    best = None
+    for done_at, concl in runs:
+        if done_at is not None and done_at <= when and (best is None or done_at >= best[0]):
+            best = (done_at, concl)
+    return best[1] if best else None
 
 
 def newest_clean_at(comments, head):
@@ -218,16 +237,27 @@ def audit_pr(gh, repo, n, grader):
         clean_at = clean.get("created_at") or ""
         line1 = (clean.get("body") or "").splitlines()[0] if clean.get("body") else ""
         pending_ok = bool(PENDING_CI.search(line1))
+    # Each check is judged by the run in force at the moment that matters: at
+    # the CLEAN, and at the merge. A rerun after either does not change it.
     before_clean = 0
-    for name, st, concl, done_at in checks:
+    for name in sorted(checks):
+        runs = checks[name]
         if pinned_clean:
-            if st == "completed" and concl not in GREEN:
-                reasons.append("CLEAN_ON_NOT_GREEN:%s=%s" % (name, concl))
-            if done_at is not None and done_at <= clean_at:
+            at_clean = state_at(runs, clean_at)
+            if at_clean is None:
+                if not pending_ok:
+                    reasons.append("CLEAN_BEFORE_CI:%s" % name)
+                else:
+                    # A pending-CI CLEAN rests on CI going green: judge the run
+                    # in force at the merge, or now while the PR is open.
+                    later = state_at(runs, merged_at or "9999")
+                    if later is not None and later not in GREEN:
+                        reasons.append("CLEAN_ON_NOT_GREEN:%s=%s" % (name, later))
+            elif at_clean not in GREEN:
+                reasons.append("CLEAN_ON_NOT_GREEN:%s=%s" % (name, at_clean))
+            else:
                 before_clean += 1
-            elif not pending_ok:
-                reasons.append("CLEAN_BEFORE_CI:%s" % name)
-        if merged_at and (done_at is None or done_at > merged_at):
+        if merged_at and state_at(runs, merged_at) is None:
             reasons.append("MERGED_BEFORE_CI:%s" % name)
     if reasons:
         return "FLAG", reasons + notes, head
