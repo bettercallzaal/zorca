@@ -110,6 +110,13 @@ class Main(unittest.TestCase):
         self.assertEqual(hw.main(["x", "tick"], post=poster([], called)), 2)
         self.assertEqual(called, [])
 
+    def test_corrupt_token_file_fails_closed_with_exit_2(self):
+        with open(self.tmp.name, "wb") as stream:
+            stream.write(b"NOTION_TOKEN=\xff\n")
+        called = []
+        self.assertEqual(hw.main(["x", "tick"], post=poster([], called)), 2)
+        self.assertEqual(called, [])
+
     def test_network_exception_fails_closed(self):
         def broken_post(token, body):
             raise OSError("fixture network unavailable")

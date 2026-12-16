@@ -94,7 +94,8 @@ def verdict_at_head(comments, head, reviewer_login, reviewer_id, dispatched_at):
         created_at = PS.parse_time(c.get("createdAt"))
         if (v and v[1] and FULL_SHA.fullmatch(v[1]) and v[1].lower() == head.lower()
                 and reviewer_marker and reviewer_marker.group(1).casefold() == reviewer_id.casefold()
-                and created_at is not None and created_at >= dispatched_at):
+                and created_at is not None
+                and (created_at >= dispatched_at or v[0] == "NEEDS_WORK")):
             return True
     return False
 
@@ -176,7 +177,38 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
                 prs[(PS.repo_of(p), p.get("number"))] = p
         elif which("gh") is None:
             raise CannotRun("gh not found")
-        flagged, unreadable = [], []
+        # Only the latest dispatch per PR is active. A malformed older record
+        # must not poison a newer valid dispatch, but equal timestamps are
+        # ambiguous and any unrankable record remains visible as unreadable.
+        newest = {}
+        unreadable = []
+        ambiguous = set()
+        for rec in recs:
+            repo, num = rec.get("repo"), rec.get("number")
+            at = PS.parse_time(rec.get("dispatched_at"))
+            if not isinstance(repo, str) or not repo or not isinstance(num, int):
+                unreadable.append({"repo": repo if isinstance(repo, str) else None,
+                                   "number": num, "reason": "record has no repo or number"})
+                continue
+            if at is None:
+                unreadable.append({"repo": repo, "number": num,
+                                   "reason": "record has no usable dispatched_at"})
+                continue
+            key = (repo, num)
+            previous = newest.get(key)
+            if previous is None or at > previous[0]:
+                newest[key] = (at, rec)
+                ambiguous.discard(key)
+            elif at == previous[0]:
+                ambiguous.add(key)
+        for key in ambiguous:
+            unreadable.append({"repo": key[0], "number": key[1],
+                               "reason": "ambiguous dispatches at the same time"})
+            newest.pop(key, None)
+        recs = [row[1] for key, row in newest.items() if key not in ambiguous]
+        if not recs:
+            raise CannotRun("no rankable dispatch records; skipping review retries")
+        flagged = []
         counts = {"answered": 0, "young": 0, "superseded": 0}
         for rec in recs:
             repo, num = rec.get("repo"), rec.get("number")
@@ -199,11 +231,11 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
                 unreadable.append({"repo": repo, "number": num, "reason": str(e) or type(e).__name__})
                 continue
             if state == "DROPPED":
-                flagged.append({"repo": repo, "number": num, "head": rec["head"].lower()[:8],
+                flagged.append({"repo": repo, "number": num, "head": rec["head"].lower(),
                                 "pane": rec.get("pane"), "age_minutes": age})
             else:
                 counts[state] += 1
-        if len(unreadable) == len(recs):
+        if not any(counts.values()) and not flagged:
             raise CannotRun("every dispatch record was unreadable")
     except CannotRun as e:
         err.write("grade-drop: %s\n" % e)

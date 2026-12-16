@@ -53,7 +53,7 @@ def read_token(path):
                 if line.startswith("NOTION_TOKEN="):
                     value = line.split("=", 1)[1].strip().strip("'\"")
                     return value or None
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     return None
 

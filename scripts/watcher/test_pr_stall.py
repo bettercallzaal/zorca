@@ -131,12 +131,39 @@ class States(unittest.TestCase):
         p = pr(comments=[cm("VERDICT: CLEAN at %s" % HEAD)])
         code, res, _ = run_main([p], dispatches=[])
         self.assertEqual(code, 1)
-        self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
+        self.assertEqual(res["flagged"], [])
+        self.assertEqual(res["blocked"][0]["state"], "REVIEWER_IDENTITY_BLOCKED")
 
     def test_unassigned_commenter_cannot_clear_review(self):
         p = pr(comments=[cm("VERDICT: NEEDS_WORK at %s" % HEAD, age=90)])
         result = P.classify(p, P.parse_time(NOW), 60)
-        self.assertEqual(result["state"], "WAITING_ON_GRADE")
+        self.assertEqual(result["state"], "REVIEWER_IDENTITY_BLOCKED")
+
+    def test_reviewer_same_account_is_blocked_not_queued_for_redo(self):
+        p = pr(comments=[cm("VERDICT: CLEAN at %s" % HEAD)])
+        d = dispatch(p)
+        d["reviewer_login"] = d["author_login"]
+        code, res, _ = run_main([p], dispatches=[d])
+        self.assertEqual(code, 1)
+        self.assertEqual(res["flagged"], [])
+        self.assertEqual(res["blocked"][0]["reason"],
+                         "reviewer GitHub account matches author or proposer")
+
+    def test_older_malformed_dispatch_does_not_mask_newer_valid_record(self):
+        p = pr()
+        old = dispatch(p, age=500)
+        old["head"] = HEAD[:12]
+        new = dispatch(p, age=300)
+        code, res, _ = run_main([p], dispatches=[old, new])
+        self.assertEqual(code, 1)
+        self.assertEqual(res["unreadable"], [])
+        self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
+
+    def test_needs_work_from_before_redispatch_still_routes_to_builder(self):
+        p = pr(push_age=500, comments=[cm("VERDICT: NEEDS_WORK at %s" % HEAD, age=90)])
+        code, res = one_state(p, dispatch_age=10)
+        self.assertEqual(code, 1)
+        self.assertEqual(res["flagged"][0]["state"], "NEEDS_WORK_NO_MOVE")
 
     def test_wrong_reviewer_session_marker_does_not_count(self):
         comment = cm("VERDICT: CLEAN at %s" % HEAD).copy()

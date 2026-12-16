@@ -1,9 +1,12 @@
 # Week 1 progress — 2026-12-16
 
 Branch: `codex/week1-precheck-review-gates` in the existing `mac-codex-2`
-Orca worktree. Commit `4445613` is on the branch. Draft PR #75 is open at
-https://github.com/bettercallzaal/zorca/pull/75. No schedule or automation was
-changed; the PR has not been merged.
+Orca worktree. Draft PR #75 is open at
+https://github.com/bettercallzaal/zorca/pull/75. The exact live head is read
+from GitHub before review because this branch is actively changing. The latest
+reviewed pushed head was `4661edefc36fba22460bfeab436dc9f2c3c39687`; the
+follow-up fixes are being prepared on the same branch. It targets `main`,
+remains draft and is not merged. No schedule or automation was changed.
 
 ## Verified completed
 
@@ -20,36 +23,50 @@ changed; the PR has not been merged.
   exact full head, distinct author/proposer/reviewer session identities, a
   reviewer account distinct from author and proposer, an assigned reviewer
   comment with the matching `Reviewer-ID`, and a comment timestamp at or after
-  dispatch. Without a matching dispatch it remains `WAITING_ON_GRADE`.
-- Added `scripts/coordination/lease.py` for a local exclusive lock, incrementing
-  generation, atomic state, child lock inheritance, explicit timeout and
-  generation check. It is not integrated into a schedule.
+  dispatch. Missing or unavailable reviewer identity is reported separately as
+  `REVIEWER_IDENTITY_BLOCKED`, outside the dispatchable grader queue.
+- Added `scripts/coordination/lease.py` for a local exclusive lock, atomic
+  generation state, unique run fencing token, same-process-group cleanup on
+  timeout/interrupt, and explicit execution timeout. It is not integrated into
+  a schedule.
 - Added `docs/week-1-coordinator-contract.md` reusing Agent Orders and
   `federation/schemas/outcome-receipt.v1.schema.json`; no queue or database was
   added. This progress file is the weekly record for this branch.
 
 ## Tests and evidence
 
-- Synthetic suite: 104 tests passed across precheck, lease, grade-drop and
-  pr-stall after the reviewer-dispatch and timeout fixes.
+- Synthetic suite: 113 tests passed across precheck, lease, grade-drop and
+  pr-stall after addressing the Claude review findings.
 - Negative controls against saved pre-change sources in
   `/private/tmp/zorca-pr75-redcontrol` reproduce four malformed Notion result
   rows, an unassigned reviewer comment, a pre-dispatch verdict and a timeout
   descendant surviving its leader, and a same-path lease/state alias when the
   prior state is valid JSON. These controls fail against saved old sources and
-  pass against the updated implementation.
-- Lease tests cover lock contention (no command starts), interrupted runner
-  with a surviving child (next run remains blocked), monotonic generation and
-  stale-generation rejection, corrupt-state fail-closed behavior, and timeout
-  termination.
+  pass against the updated implementation. Additional controls against the
+  pushed `4661edefc36fba22460bfeab436dc9f2c3c39687` source reproduced the
+  corrupt-token exit, orphan descendant, runner-signal escape, generation
+  reuse after state deletion, pre-existing NEEDS_WORK loss, legacy dispatch
+  masking, short SHA output and reviewer-identity retry loop.
+- Lease tests cover lock contention (no command starts), SIGTERM cleanup before
+  lock release, background descendant cleanup, same-path rejection, monotonic
+  generation, deleted-state token non-reuse, corrupt-state fail-closed
+  behavior, and timeout termination.
 - Tests made no external calls. No model inference, protected-resource access
-  or real Agent Orders/Notion request occurred. The fixes are ready to commit
-  to the existing PR branch; schedules remain disabled and no merge occurred.
-- A read-only Codex session reviewed PR #75 at full head
+  or real Agent Orders/Notion request occurred. The latest observed checks for
+  the previously pushed `4661edefc36fba22460bfeab436dc9f2c3c39687` were
+  `links, frontmatter, secrets` PASS and `python compiles` PASS. The current
+  code changes require CI on their new pushed head. No merge occurred.
+- Claude's read-only review of that pushed head returned NEEDS WORK with eight
+  findings recorded at
+  `/Users/zaalpanthaki/orca/workspaces/zorca/zorca/.handoffs/claude-review-pr75/REVIEW-4661edef.md`.
+  The findings are being fixed locally; a new exact-head independent review is
+  still required after push.
+- An earlier Codex session reviewed PR #75 at the previous full head
   `e92cbc4d8ef02020b59be83e6ce018d5ab6e0efa` and reported seven findings. It
   shared the PR author's GitHub login, so it does not satisfy the independent
-  account gate. Review of the final pushed head by a distinct existing reviewer
-  identity is pending.
+  account gate. A review request for
+  `4661edefc36fba22460bfeab436dc9f2c3c39687` was refused before turn by an
+  existing Gemini review session. No review comment or verdict was posted.
 
 ## Skills, lessons and usage
 
@@ -59,7 +76,7 @@ changed; the PR has not been merged.
   short-prefix acceptance. The fixtures were updated to make those cases
   negative controls, then the suite passed against the new implementation and
   failed against the pre-change copy.
-- Usage: 104 local synthetic tests; 0 model invocations. No inference token or
+- Usage: 113 local synthetic tests; 0 model invocations. No inference token or
   cloud model cost was incurred. Timing/cost receipts were not added for these
   test runs.
 
@@ -70,6 +87,17 @@ changed; the PR has not been merged.
   and no clean authorized feature workspace was established for that repo in
   this bounded pass. The installed crontab remains unmeasured. All 11 Mac Orca
   automations remain disabled.
+- Read-only comparison confirms `~/zaal-dotfiles` is four commits behind its
+  already-present `origin/main` ref and has many dirty and untracked files. The
+  missing changes are the Mac/Claude usage statusline segment, Desktop Python
+  3.13 fast path, Desktop overlay Edit allowance and Gmail write-tool denies,
+  and eight Notion tool allowlist entries. No fetch, checkout or write was
+  performed. `~/bin` is a symlink to `~/zaal-dotfiles/bin`, so a root checkout
+  update would change files invoked by future status-line refreshes; whether
+  every active session refreshes immediately is UNCHECKED. The Desktop overlay
+  is not loaded on this Mac. The approval allowlist affects CI policy, not
+  runtime tool permissions. The dirty root checkout and local-only files make
+  updating unsafe without separate review and Zaal's approval.
 - `has-work` still uses its pre-existing Notion REST token-file mechanism when
   actually invoked. It was not invoked against Notion. A safe approved access
   path is required before enabling it; no fallback to the Notion UI or private

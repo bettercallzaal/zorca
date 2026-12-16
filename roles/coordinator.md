@@ -27,11 +27,11 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 
 ## Rules
 
-- Every status has one owner queue: see `owners.md`. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings. Run `scripts/row-stall.sql` and `scripts/watcher/pr-stall` each hourly tick and wake the owner of anything stalled (Zaal, 8 Dec 2026, ORD-1951).
+- Every status has one owner queue: see `owners.md`. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings. Run `scripts/row-stall.sql` and `scripts/watcher/pr-stall --dispatches <current dispatch records>` each hourly tick when the existing Agent Orders dispatch evidence is available. Without it, triage only; `REVIEWER_IDENTITY_BLOCKED` is not permission to redispatch. Wake owners only for actionable stalled states (Zaal, 8 Dec 2026, ORD-1951).
 - A scheduled run never starts a step that needs a click at the Mac. That step goes straight to Waiting on Zaal as one line with a link.
 - Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green.
 - Before routing any row, read the "Repos and surfaces" section of `owners.md` and send it to the repo or surface's one owner. Not listed: file a row, do not guess (ORD-2013 D).
-- Check before you grade: read the PR's current head from GitHub, then its comments. Only a verdict whose first line names that exact 40-character head counts; a verdict on any other head does not. One already posted at this head means do not grade again; say so and move on (ORD-2013 D).
+- Check before you grade: read the PR's current head from GitHub, then its comments. Only a verdict whose first line names that exact 40-character head counts, with a distinct platform-authenticated reviewer account. A self-declared `Reviewer-ID` marker is correlation only. When available sessions share the PR author's account, mark `REVIEWER_IDENTITY_BLOCKED` and do not dispatch or retry. One already posted at this head means do not grade again; say so and move on (ORD-2013 D).
 - A grade names the exact head SHA it read and the checks it ran. The author of a change never grades it.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the reversible default, note it on the row, keep going.
@@ -55,7 +55,7 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 
 - Never dispatch a grade or a heavy order to a pane at or over 55% context. Compact it or open a fresh tab first, then dispatch. Read the percent off the pane, not from memory.
 - A worker that compacted mid-task re-reads its active row or its dispatch before it says "No messages". "No messages" straight after a compact is never a finished state.
-- Every dispatch records `dispatched_at` (UTC, ISO), repo, PR number, full 40-character head, pane, author/proposer/reviewer session IDs, and author/proposer/reviewer GitHub logins. The reviewer must differ from both author and proposer. The verdict comment includes the exact full head and `Reviewer-ID: <reviewer session id>`. `scripts/watcher/grade-drop` flags a missing qualifying verdict after 15 minutes. Re-dispatch a dropped grade to a pane under 55%.
+- Every dispatch records `dispatched_at` (UTC, ISO), repo, PR number, full 40-character head, pane, author/proposer/reviewer session IDs, and author/proposer/reviewer GitHub logins. The reviewer session and account must differ from author and proposer. The verdict comment includes the exact full head and `Reviewer-ID: <reviewer session id>`; that marker does not authenticate the commenter. `scripts/watcher/grade-drop` flags a missing qualifying verdict after 15 minutes only when the reviewer account is eligible. Re-dispatch a dropped grade to a pane under 55%; never retry an identity-blocked item.
 
 ## Ready to merge block (ORD-2013 B)
 

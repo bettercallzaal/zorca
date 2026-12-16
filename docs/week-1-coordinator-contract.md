@@ -36,8 +36,8 @@ not create a competing database. Include:
 |---|---|
 | `order_id` | Existing Agent Orders identifier |
 | `owner` | One assigned owner queue from `owners.md` |
-| `run_id`, `generation` | `scripts/coordination/lease.py` output/environment |
-| `executor_id`, `author_id`, `proposer_id`, `reviewer_id` | Distinct Orca session identities; reviewer is not author or proposer |
+| `run_id`, `generation`, `fencing_token` | `scripts/coordination/lease.py` output/environment; every commit-side effect checks both generation and unique run token |
+| `executor_id`, `author_id`, `proposer_id`, `reviewer_id` | Orca session IDs recorded as provenance; reviewer session differs from author and proposer. Session IDs are claims unless read from an authenticated Orca source. |
 | `input_ref` | Full 40-character commit SHA for code work; otherwise immutable task/input reference |
 | `started_at`, `finished_at`, `outcome` | Run record; unavailable values remain `UNKNOWN` |
 | `evidence` | Test command and result, readback link, artifact hash, or independent probe |
@@ -71,11 +71,14 @@ yet establish cost per verified task.
   provider refusal, or ambiguous side effect. These are proposed caps, not
   active settings.
 - The lease lock is an advisory OS lock held by the runner and inherited by
-  its child. A generation increments atomically per run; a child must check
-  its generation before committing a result. A child that survives a runner
-  interruption continues holding the lock, so the next tick skips. Corrupt
-  state fails closed. `scripts/coordination/test_lease.py` exercises those
-  cases with synthetic commands only.
+  its direct child. The runner also waits for its process group to exit and
+  terminates remaining same-group descendants on timeout or SIGTERM/SIGINT
+  before releasing the lock. Each acquisition increments a generation and
+  creates a unique run token; downstream writes must check both. The run token
+  prevents deleted/reset state from making an old generation current again.
+  Corrupt state fails closed. `scripts/coordination/test_lease.py` exercises
+  these cases with synthetic commands only. Detached processes that leave the
+  process group are not fenced and remain an activation blocker.
 - This lock prevents overlapping executions on one Mac. It does not create an
   atomic cross-machine Agent Orders claim. Duplicate claims across Mac/Desktop
   remain blocked until the existing Agent Orders path can provide and test an

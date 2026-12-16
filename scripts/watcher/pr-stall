@@ -9,7 +9,8 @@ writes no file, sends nothing, comments on nothing and never prints a comment
 body.
 
 Non-allowed states (flagged when older than --minutes, default 60):
-  WAITING_ON_GRADE     not a draft, and no verdict comment on the PR.
+  WAITING_ON_GRADE     a valid independent reviewer dispatch exists, but no
+                       qualifying verdict is recorded.
   NEEDS_REGRADE        the latest verdict names a head sha that is not the PR's
                        current head, or names no sha at all.
   NEEDS_WORK_NO_MOVE   the latest verdict is NEEDS_WORK at the current head and
@@ -22,6 +23,10 @@ Non-allowed states (flagged when older than --minutes, default 60):
                        verdict, owner builder. A CLEAN with checks still pending
                        is not flagged yet, and a CLEAN is only ever handed to
                        Zaal with CI green.
+Blocked (never dispatched): REVIEWER_IDENTITY_BLOCKED when no authenticated,
+independent reviewer dispatch exists. This is returned in `blocked`, not in
+the grader's `flagged` queue. A self-declared Reviewer-ID marker is not proof
+of the commenter's identity.
 Allowed (never flagged): a draft; a title containing the word HOLD; a latest
 verdict of CLEAN at the current head, until it passes --clean-minutes.
 
@@ -58,8 +63,8 @@ Every call has a timeout. --from-json FILE reads a list of PR objects instead
 touched. --now ISO_TIME overrides the clock.
 
 Output, JSON on stdout:
-  {"checked": N, "flagged": [{repo, number, title, state, age_minutes, head,
-   age_source, owner}], "unreadable": [{repo, number, reason}]}
+  {"checked": N, "flagged": [...], "blocked": [{repo, number, head, reason}],
+   "unreadable": [{repo, number, reason}]}
 
 Exit codes: 0 = nothing flagged. 1 = at least one flagged. 2 = could not run
 (gh missing, search failed, bad input), or every PR was unreadable, or no PR
@@ -84,10 +89,12 @@ NEEDS_REGRADE = "NEEDS_REGRADE"
 NEEDS_WORK_NO_MOVE = "NEEDS_WORK_NO_MOVE"
 CLEAN_WAITING_ON_ZAAL = "CLEAN_WAITING_ON_ZAAL"
 CLEAN_CI_RED = "CLEAN_CI_RED"
+REVIEWER_IDENTITY_BLOCKED = "REVIEWER_IDENTITY_BLOCKED"
 DEFAULT_CLEAN_MINUTES = 1440.0
 OWNERS = {WAITING_ON_GRADE: "grader", NEEDS_REGRADE: "grader",
           NEEDS_WORK_NO_MOVE: "builder", CLEAN_WAITING_ON_ZAAL: "zaal",
           CLEAN_CI_RED: "builder"}
+OWNERS[REVIEWER_IDENTITY_BLOCKED] = "blocked"
 
 _V = r"(CLEAN|NEEDS_WORK)"
 _SHA = r"([0-9a-fA-F]{7,40})"
@@ -106,6 +113,10 @@ VERDICT_PATTERNS = [
 
 class CannotRun(Exception):
     """The run cannot give a trustworthy answer."""
+
+
+class ReviewerIdentityBlocked(ValueError):
+    """No platform-authenticated independent reviewer identity is available."""
 
 
 def parse_time(text):
@@ -145,16 +156,16 @@ def validate_dispatch(record, pr):
     fields = ("author_id", "proposer_id", "reviewer_id", "author_login",
               "proposer_login", "reviewer_login")
     if any(not isinstance(record.get(field), str) or not record[field].strip() for field in fields):
-        raise ValueError("dispatch is missing reviewer identity")
+        raise ReviewerIdentityBlocked("dispatch is missing reviewer identity evidence")
     values = {field: record[field].strip() for field in fields}
     if any(value.casefold() in {"unknown", "unmeasured", "none", "null", "n/a"}
            for value in values.values()):
-        raise ValueError("dispatch has unknown reviewer identity")
+        raise ReviewerIdentityBlocked("dispatch has unknown reviewer identity evidence")
     if len({values[field].casefold() for field in ("author_id", "proposer_id", "reviewer_id")}) != 3:
-        raise ValueError("author, proposer and reviewer session IDs must be distinct")
+        raise ReviewerIdentityBlocked("author, proposer and reviewer session IDs are not distinct")
     if values["reviewer_login"].casefold() in {
             values["author_login"].casefold(), values["proposer_login"].casefold()}:
-        raise ValueError("reviewer account is not independent")
+        raise ReviewerIdentityBlocked("reviewer GitHub account matches author or proposer")
     if record.get("repo") != repo_of(pr) or record.get("number") != pr.get("number"):
         raise ValueError("dispatch does not match PR identity")
     author = pr.get("author")
@@ -188,7 +199,7 @@ def latest_verdict(comments, dispatch, dispatched_at):
         if not marker or marker.group(1).casefold() != dispatch["reviewer_id"].strip().casefold():
             continue
         t = parse_time(c.get("createdAt"))
-        if t is None or t < dispatched_at:
+        if t is None or (t < dispatched_at and v[0] != "NEEDS_WORK"):
             continue
         key = (t.timestamp() if t else float("-inf"), idx)
         if best is None or key >= best[0]:
@@ -250,7 +261,11 @@ def classify(pr, now, minutes, clean_minutes=DEFAULT_CLEAN_MINUTES):
         dispatched_head, dispatched_at = validate_dispatch(dispatch, pr)
         verdict = latest_verdict(pr.get("comments"), dispatch, dispatched_at)
     else:
-        verdict = None
+        pushed, _ = head_pushed(pr)
+        age = int((now - pushed).total_seconds() / 60.0) if pushed else 0
+        return {"title": title[:TITLE_MAX], "state": REVIEWER_IDENTITY_BLOCKED,
+                "age_minutes": age, "head": head, "age_source": "updatedAt",
+                "owner": "blocked", "reason": "no authenticated reviewer dispatch for this head"}
     if dispatch is not None and dispatched_head != head:
         state = NEEDS_REGRADE
         vtime = None
@@ -405,7 +420,7 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
             dispatches = []
         if not prs:
             raise CannotRun("no open pull requests found; an empty result is not a clean bill")
-        flagged, unreadable = [], []
+        flagged, unreadable, blocked = [], [], []
         for pr in prs:
             repo, num = repo_of(pr), pr.get("number")
             if pr.get("_error") or not repo or not isinstance(num, int):
@@ -414,27 +429,40 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
             try:
                 matches = [d for d in dispatches if d.get("repo") == repo and d.get("number") == num]
                 if matches:
-                    validated = [(validate_dispatch(d, pr)[1], d) for d in matches]
-                    validated.sort(key=lambda pair: pair[0])
-                    if len(validated) > 1 and validated[-1][0] == validated[-2][0]:
+                    timed = [(parse_time(d.get("dispatched_at")), d) for d in matches]
+                    if any(t is None for t, _ in timed):
+                        raise ValueError("dispatch record has no usable dispatched_at")
+                    latest_time = max(t for t, _ in timed)
+                    latest = [d for t, d in timed if t == latest_time]
+                    if len(latest) > 1:
                         raise ValueError("ambiguous dispatches at the same time")
-                    pr["_dispatch"] = validated[-1][1]
+                    pr["_dispatch"] = latest[0]
                 res = classify(pr, clock, args.minutes, args.clean_minutes)
+            except ReviewerIdentityBlocked as e:
+                blocked.append({"repo": repo, "number": num, "head": pr.get("headRefOid"),
+                                "reason": str(e)})
+                continue
             except ValueError as e:
                 unreadable.append({"repo": repo, "number": num, "reason": str(e)})
                 continue
             if res:
                 res.update({"repo": repo, "number": num})
-                flagged.append({k: res[k] for k in ("repo", "number", "title", "state", "age_minutes",
-                                                    "head", "age_source", "owner")})
+                fields = ("repo", "number", "title", "state", "age_minutes", "head",
+                          "age_source", "owner", "reason")
+                row = {k: res[k] for k in fields if k in res}
+                if res["state"] == REVIEWER_IDENTITY_BLOCKED:
+                    blocked.append(row)
+                else:
+                    flagged.append(row)
         if len(unreadable) == len(prs):
             raise CannotRun("every pull request was unreadable")
     except CannotRun as e:
         err.write("pr-stall: %s\n" % e)
         return 2
-    json.dump({"checked": len(prs), "flagged": flagged, "unreadable": unreadable}, out)
+    json.dump({"checked": len(prs), "flagged": flagged, "blocked": blocked,
+               "unreadable": unreadable}, out)
     out.write("\n")
-    return 1 if flagged else 0
+    return 1 if flagged or blocked else 0
 
 
 if __name__ == "__main__":

@@ -88,6 +88,26 @@ class GradeDropTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(res["flagged"][0]["number"], 1)
 
+    def test_preexisting_needs_work_survives_same_head_redispatch(self):
+        old = verdict(v="NEEDS_WORK")
+        old["createdAt"] = ago(3 * 24 * 60)
+        rc, res, _ = run_main([rec(60)], [pr(comments=[old])])
+        self.assertEqual(rc, 0)
+        self.assertEqual(res["answered"], 1)
+
+    def test_older_malformed_dispatch_does_not_mask_newer_valid_record(self):
+        older = rec(500)
+        older["head"] = HEAD[:12]
+        rc, res, _ = run_main([older, rec(5)], [pr()])
+        self.assertEqual(rc, 0)
+        self.assertEqual(res["unreadable"], [])
+        self.assertEqual(res["young"], 1)
+
+    def test_flagged_record_reports_full_head_sha(self):
+        rc, res, _ = run_main([rec(16)], [pr()])
+        self.assertEqual(rc, 1)
+        self.assertEqual(res["flagged"][0]["head"], HEAD)
+
     def test_needs_work_verdict_also_answers(self):
         rc, res, _ = run_main([rec(60)], [pr(comments=[verdict(v="NEEDS_WORK")])])
         self.assertEqual(res["answered"], 1)
