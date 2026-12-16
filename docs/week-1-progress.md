@@ -1,8 +1,9 @@
 # Week 1 progress — 2026-12-16
 
 Branch: `codex/week1-precheck-review-gates` in the existing `mac-codex-2`
-Orca worktree. Local changes only; no commit, push, PR, schedule or automation
-change.
+Orca worktree. Commit `4445613` is on the branch. Draft PR #75 is open at
+https://github.com/bettercallzaal/zorca/pull/75. No schedule or automation was
+changed; the PR has not been merged.
 
 ## Verified completed
 
@@ -36,8 +37,10 @@ change.
   with a surviving child (next run remains blocked), monotonic generation and
   stale-generation rejection, corrupt-state fail-closed behavior, and timeout
   termination.
-- No external calls, model inference, protected-resource access, or real
-  Agent Orders/Notion requests occurred.
+- Tests made no external calls. No model inference, protected-resource access
+  or real Agent Orders/Notion request occurred. Outside tests, the only remote
+  actions were checking for a duplicate PR, pushing this branch and opening
+  draft PR #75.
 - Independent reviewer sign-off is still pending; the automated tests do not
   count as an independent code review.
 
@@ -49,9 +52,9 @@ change.
   short-prefix acceptance. The fixtures were updated to make those cases
   negative controls, then the suite passed against the new implementation and
   failed against the pre-change copy.
-- Usage: 94 local synthetic tests; 0 model invocations and 0 external API
-  calls. No token or cloud cost was incurred by this work. Timing/cost receipts
-  were not added for these test runs.
+- Usage: 96 local synthetic tests; 0 model invocations. No inference token or
+  cloud model cost was incurred. Timing/cost receipts were not added for these
+  test runs.
 
 ## Active and blocked
 
