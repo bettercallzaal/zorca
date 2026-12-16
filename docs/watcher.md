@@ -350,7 +350,9 @@ still exits 2.
 
 ## Dropped grades (ORD-2013 C)
 
-`scripts/watcher/grade-drop --dispatches FILE` flags a grade dispatch with no verdict at the dispatched head after more than 15 minutes. It is read only, makes no model call, and reuses the verdict parser in `pr-stall`. Records are `{repo, number, head, dispatched_at, pane}`. A moved head or a closed PR is `superseded`, never flagged. Tests: `python3 scripts/watcher/test_grade_drop.py`.
+`scripts/watcher/grade-drop --dispatches FILE` flags a grade dispatch with no verdict at the dispatched head after more than 15 minutes. It is read only, makes no model call, and reuses the verdict parser in `pr-stall`. Each record binds `{repo, number, head, dispatched_at, pane}` plus distinct author, proposer and reviewer session IDs and GitHub logins. The head is the full 40-character SHA. A qualifying comment must come from that assigned reviewer, carry `Reviewer-ID: <reviewer_id>`, name the exact head, and be posted after dispatch. A moved head or a closed PR is `superseded`, never flagged. Tests: `python3 -m unittest scripts.watcher.test_grade_drop scripts.watcher.test_pr_stall`.
+
+`scripts/watcher/pr-stall` accepts the same records through `--dispatches FILE`. Without a matching, valid reviewer-dispatch record, it does not accept any comment as an independent verdict and leaves the PR `WAITING_ON_GRADE`. Older records missing the identity fields are unreadable. This intentionally fails closed until the existing dispatch producer writes the new fields; do not treat a reviewer comment or a green CI result by itself as independent approval.
 
 ## Credit
 

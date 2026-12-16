@@ -71,15 +71,36 @@ def terminate_group(process, grace_seconds=2):
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
-        return
-    try:
-        process.wait(timeout=grace_seconds)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         process.wait()
+        return
+
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        process.poll()  # reap the group leader before checking for descendants
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            process.wait()
+            return
+        time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+
+    # The leader may exit on SIGTERM while a descendant ignores it. Keep the
+    # lease until the whole process group is gone, then escalate if necessary.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def paths_alias(first, second):
+    """True when two path spellings resolve to the same filesystem object."""
+    if os.path.realpath(first) == os.path.realpath(second):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
 
 
 def run_once(lock_path, state_path, timeout_seconds, command):
@@ -87,6 +108,8 @@ def run_once(lock_path, state_path, timeout_seconds, command):
         raise LeaseError("timeout must be positive")
     if not command:
         raise LeaseError("command is required after --")
+    if paths_alias(lock_path, state_path):
+        raise LeaseError("lease lock and state paths must be different files")
     parent = os.path.dirname(os.path.abspath(lock_path))
     if not os.path.isdir(parent):
         raise LeaseError("lease lock directory does not exist")

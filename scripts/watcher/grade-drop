@@ -80,7 +80,7 @@ def comment_author(c):
     return None
 
 
-def verdict_at_head(comments, head, reviewer_login, reviewer_id):
+def verdict_at_head(comments, head, reviewer_login, reviewer_id, dispatched_at):
     """True only for the assigned independent reviewer at the exact full head."""
     for c in comments or []:
         if not isinstance(c, dict):
@@ -91,8 +91,10 @@ def verdict_at_head(comments, head, reviewer_login, reviewer_id):
         first_line = body.splitlines()[0] if body.splitlines() else ""
         v = PS.parse_verdict(first_line)
         reviewer_marker = re.search(r"^Reviewer-ID:\s*(\S+)\s*$", body, re.MULTILINE | re.IGNORECASE)
+        created_at = PS.parse_time(c.get("createdAt"))
         if (v and v[1] and FULL_SHA.fullmatch(v[1]) and v[1].lower() == head.lower()
-                and reviewer_marker and reviewer_marker.group(1).casefold() == reviewer_id.casefold()):
+                and reviewer_marker and reviewer_marker.group(1).casefold() == reviewer_id.casefold()
+                and created_at is not None and created_at >= dispatched_at):
             return True
     return False
 
@@ -103,31 +105,18 @@ def judge(rec, pr, now, minutes):
     if not isinstance(head, str) or not FULL_SHA.fullmatch(head):
         raise ValueError("record head must be a full 40-character SHA")
     head = head.lower()
-    identity_fields = ("author_id", "proposer_id", "reviewer_id", "author_login",
-                       "proposer_login", "reviewer_login")
-    if any(not isinstance(rec.get(field), str) or not rec[field].strip() for field in identity_fields):
-        raise ValueError("record is missing author/proposer/reviewer identity")
-    for field in identity_fields:
-        rec[field] = rec[field].strip()
-        if rec[field].casefold() in {"unknown", "unmeasured", "none", "null", "n/a"}:
-            raise ValueError("record has unknown author/proposer/reviewer identity")
-    if rec["reviewer_id"].casefold() in {rec["author_id"].casefold(), rec["proposer_id"].casefold()}:
-        raise ValueError("reviewer session is not independent from author and proposer")
-    if rec["reviewer_login"].casefold() in {rec["author_login"].casefold(), rec["proposer_login"].casefold()}:
-        raise ValueError("reviewer account is the PR author's or proposer's account")
-    at = PS.parse_time(rec.get("dispatched_at"))
-    if at is None:
-        raise ValueError("record has no usable dispatched_at")
+    rec_head, at = PS.validate_dispatch(rec, pr)
     cur = pr.get("headRefOid")
     if not isinstance(cur, str) or not FULL_SHA.fullmatch(cur):
         raise ValueError("PR head is not a full 40-character SHA")
     pr_author = pr.get("author")
     pr_author_login = pr_author.get("login") if isinstance(pr_author, dict) else None
-    if not isinstance(pr_author_login, str) or pr_author_login.casefold() != rec["author_login"].casefold():
+    if not isinstance(pr_author_login, str) or pr_author_login.casefold() != rec["author_login"].strip().casefold():
         raise ValueError("recorded author does not match current PR author")
-    if str(pr.get("state", "OPEN")).upper() != "OPEN" or cur.lower() != head:
+    if str(pr.get("state", "OPEN")).upper() != "OPEN" or cur.lower() != rec_head:
         return "superseded", 0
-    if verdict_at_head(pr.get("comments"), cur.lower(), rec["reviewer_login"], rec["reviewer_id"]):
+    if verdict_at_head(pr.get("comments"), cur.lower(), rec["reviewer_login"].strip(),
+                       rec["reviewer_id"].strip(), at):
         return "answered", 0
     age = (now - at).total_seconds() / 60.0
     return ("DROPPED" if age > minutes else "young"), int(age)
@@ -146,6 +135,7 @@ def fetch(rec, run):
     data = json.loads(out)
     if not isinstance(data, dict):
         raise ValueError("pr view unreadable")
+    data["repo"], data["number"] = rec["repo"], rec["number"]
     return data
 
 

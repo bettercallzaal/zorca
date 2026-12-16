@@ -16,8 +16,11 @@ changed; the PR has not been merged.
   distinct reviewer account, matching reviewer comment author, exact HEAD and
   `Reviewer-ID` marker. Older/incomplete dispatch records become unreadable,
   not successful.
-- `scripts/watcher/pr-stall` rejects short PR heads and short verdict SHAs, and
-  ignores verdict comments by the PR author.
+- `scripts/watcher/pr-stall` requires a valid reviewer dispatch bound to the
+  exact full head, distinct author/proposer/reviewer session identities, a
+  reviewer account distinct from author and proposer, an assigned reviewer
+  comment with the matching `Reviewer-ID`, and a comment timestamp at or after
+  dispatch. Without a matching dispatch it remains `WAITING_ON_GRADE`.
 - Added `scripts/coordination/lease.py` for a local exclusive lock, incrementing
   generation, atomic state, child lock inheritance, explicit timeout and
   generation check. It is not integrated into a schedule.
@@ -27,22 +30,26 @@ changed; the PR has not been merged.
 
 ## Tests and evidence
 
-- Synthetic test suites: 96 tests passed across precheck, grade-drop, pr-stall
-  and lease helper.
-- Negative controls ran the updated tests against the pre-change source copies:
-  precheck failed 4 tests, grade-drop failed 8, pr-stall failed 5; a mutant with
-  the lease lock removed failed 2 tests. These confirm the tests distinguish
-  the unsafe behaviors from the corrected implementations.
+- Synthetic suite: 104 tests passed across precheck, lease, grade-drop and
+  pr-stall after the reviewer-dispatch and timeout fixes.
+- Negative controls against saved pre-change sources in
+  `/private/tmp/zorca-pr75-redcontrol` reproduce four malformed Notion result
+  rows, an unassigned reviewer comment, a pre-dispatch verdict and a timeout
+  descendant surviving its leader, and a same-path lease/state alias when the
+  prior state is valid JSON. These controls fail against saved old sources and
+  pass against the updated implementation.
 - Lease tests cover lock contention (no command starts), interrupted runner
   with a surviving child (next run remains blocked), monotonic generation and
   stale-generation rejection, corrupt-state fail-closed behavior, and timeout
   termination.
 - Tests made no external calls. No model inference, protected-resource access
-  or real Agent Orders/Notion request occurred. Outside tests, the only remote
-  actions were checking for a duplicate PR, pushing this branch and opening
-  draft PR #75.
-- Independent reviewer sign-off is still pending; the automated tests do not
-  count as an independent code review.
+  or real Agent Orders/Notion request occurred. The fixes are ready to commit
+  to the existing PR branch; schedules remain disabled and no merge occurred.
+- A read-only Codex session reviewed PR #75 at full head
+  `e92cbc4d8ef02020b59be83e6ce018d5ab6e0efa` and reported seven findings. It
+  shared the PR author's GitHub login, so it does not satisfy the independent
+  account gate. Review of the final pushed head by a distinct existing reviewer
+  identity is pending.
 
 ## Skills, lessons and usage
 
@@ -52,7 +59,7 @@ changed; the PR has not been merged.
   short-prefix acceptance. The fixtures were updated to make those cases
   negative controls, then the suite passed against the new implementation and
   failed against the pre-change copy.
-- Usage: 96 local synthetic tests; 0 model invocations. No inference token or
+- Usage: 104 local synthetic tests; 0 model invocations. No inference token or
   cloud model cost was incurred. Timing/cost receipts were not added for these
   test runs.
 

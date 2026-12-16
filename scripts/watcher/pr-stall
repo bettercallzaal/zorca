@@ -137,22 +137,59 @@ def parse_verdict(body):
     return None
 
 
-def latest_verdict(comments, pr_author_login):
-    """Newest verdict by a commenter distinct from the PR author."""
+def validate_dispatch(record, pr):
+    """Validate and return (full head, dispatch time) for one PR dispatch."""
+    head = record.get("head")
+    if not isinstance(head, str) or not FULL_SHA.fullmatch(head):
+        raise ValueError("dispatch head must be a full 40-character SHA")
+    fields = ("author_id", "proposer_id", "reviewer_id", "author_login",
+              "proposer_login", "reviewer_login")
+    if any(not isinstance(record.get(field), str) or not record[field].strip() for field in fields):
+        raise ValueError("dispatch is missing reviewer identity")
+    values = {field: record[field].strip() for field in fields}
+    if any(value.casefold() in {"unknown", "unmeasured", "none", "null", "n/a"}
+           for value in values.values()):
+        raise ValueError("dispatch has unknown reviewer identity")
+    if len({values[field].casefold() for field in ("author_id", "proposer_id", "reviewer_id")}) != 3:
+        raise ValueError("author, proposer and reviewer session IDs must be distinct")
+    if values["reviewer_login"].casefold() in {
+            values["author_login"].casefold(), values["proposer_login"].casefold()}:
+        raise ValueError("reviewer account is not independent")
+    if record.get("repo") != repo_of(pr) or record.get("number") != pr.get("number"):
+        raise ValueError("dispatch does not match PR identity")
+    author = pr.get("author")
+    author_login = author.get("login") if isinstance(author, dict) else None
+    if not isinstance(author_login, str) or author_login.casefold() != values["author_login"].casefold():
+        raise ValueError("dispatch author does not match PR author")
+    dispatched_at = parse_time(record.get("dispatched_at"))
+    if dispatched_at is None:
+        raise ValueError("dispatch has no usable dispatched_at")
+    return head.lower(), dispatched_at
+
+
+def latest_verdict(comments, dispatch, dispatched_at):
+    """Newest exact-head verdict from the assigned reviewer after dispatch."""
     best = None
     for idx, c in enumerate(comments or []):
         if not isinstance(c, dict):
             continue
         author = c.get("author")
         login = author.get("login") if isinstance(author, dict) else None
-        if not isinstance(login, str) or not login or login.casefold() == pr_author_login.casefold():
+        if not isinstance(login, str) or login.casefold() != dispatch["reviewer_login"].strip().casefold():
             continue
         body = c.get("body") or ""
         first_line = body.splitlines()[0] if body.splitlines() else ""
         v = parse_verdict(first_line)
         if v is None:
             continue
+        if not v[1] or not FULL_SHA.fullmatch(v[1]) or v[1].lower() != dispatch["head"].lower():
+            continue
+        marker = re.search(r"^Reviewer-ID:\s*(\S+)\s*$", body, re.MULTILINE | re.IGNORECASE)
+        if not marker or marker.group(1).casefold() != dispatch["reviewer_id"].strip().casefold():
+            continue
         t = parse_time(c.get("createdAt"))
+        if t is None or t < dispatched_at:
+            continue
         key = (t.timestamp() if t else float("-inf"), idx)
         if best is None or key >= best[0]:
             best = (key, v, t)
@@ -206,8 +243,18 @@ def classify(pr, now, minutes, clean_minutes=DEFAULT_CLEAN_MINUTES):
     author_login = author.get("login") if isinstance(author, dict) else None
     if not isinstance(author_login, str) or not author_login:
         raise ValueError("no PR author for independent-review check")
-    verdict = latest_verdict(pr.get("comments"), author_login)
-    if verdict is None:
+    dispatch = pr.get("_dispatch")
+    dispatched_head = None
+    dispatched_at = None
+    if dispatch is not None:
+        dispatched_head, dispatched_at = validate_dispatch(dispatch, pr)
+        verdict = latest_verdict(pr.get("comments"), dispatch, dispatched_at)
+    else:
+        verdict = None
+    if dispatch is not None and dispatched_head != head:
+        state = NEEDS_REGRADE
+        vtime = None
+    elif verdict is None:
         state = WAITING_ON_GRADE
     else:
         v, sha, vtime = verdict
@@ -231,7 +278,7 @@ def classify(pr, now, minutes, clean_minutes=DEFAULT_CLEAN_MINUTES):
     if not age > limit:
         return None
     return {"title": title[:TITLE_MAX], "state": state, "age_minutes": int(age),
-            "head": head[:8], "age_source": source, "owner": OWNERS[state]}
+            "head": head, "age_source": source, "owner": OWNERS[state]}
 
 
 def repo_of(obj):
@@ -325,6 +372,8 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
     ap.add_argument("--clean-minutes", type=float, default=DEFAULT_CLEAN_MINUTES,
                     help="flag a CLEAN PR waiting on Zaal past this age (default %d)" % DEFAULT_CLEAN_MINUTES)
     ap.add_argument("--from-json", default=None, help="read a list of PR objects from this file instead of running gh")
+    ap.add_argument("--dispatches", default=None,
+                    help="JSON list of reviewer dispatch records; without a matching record no comment qualifies")
     ap.add_argument("--now", default=None, help="ISO time to use as the clock (for tests)")
     args = ap.parse_args(argv)
     try:
@@ -344,6 +393,16 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
                 raise CannotRun("--from-json must hold a list of PR objects")
         else:
             prs = gather(args.owner or DEFAULT_OWNERS, run, which)
+        if args.dispatches:
+            try:
+                with open(args.dispatches, encoding="utf-8") as f:
+                    dispatches = json.load(f)
+            except (OSError, ValueError) as e:
+                raise CannotRun("cannot read --dispatches: %s" % type(e).__name__)
+            if not isinstance(dispatches, list) or not all(isinstance(d, dict) for d in dispatches):
+                raise CannotRun("--dispatches must hold a list of dispatch records")
+        else:
+            dispatches = []
         if not prs:
             raise CannotRun("no open pull requests found; an empty result is not a clean bill")
         flagged, unreadable = [], []
@@ -353,6 +412,13 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
                 unreadable.append({"repo": repo, "number": num, "reason": pr.get("_error") or "no repo or number"})
                 continue
             try:
+                matches = [d for d in dispatches if d.get("repo") == repo and d.get("number") == num]
+                if matches:
+                    validated = [(validate_dispatch(d, pr)[1], d) for d in matches]
+                    validated.sort(key=lambda pair: pair[0])
+                    if len(validated) > 1 and validated[-1][0] == validated[-2][0]:
+                        raise ValueError("ambiguous dispatches at the same time")
+                    pr["_dispatch"] = validated[-1][1]
                 res = classify(pr, clock, args.minutes, args.clean_minutes)
             except ValueError as e:
                 unreadable.append({"repo": repo, "number": num, "reason": str(e)})

@@ -47,15 +47,16 @@ class LeaseTests(unittest.TestCase):
             holder.wait()
 
     def test_child_holds_lock_if_runner_is_interrupted(self):
+        ready = os.path.join(self.temp.name, "child-ready")
         runner = subprocess.Popen([sys.executable, TARGET,
                                    "--lock-file", self.lock, "--state-file", self.state,
                                    "--timeout-seconds", "10", "--", sys.executable,
-                                   "-c", "import time; time.sleep(1.2)"])
+                                   "-c", "import os,sys,time; open(sys.argv[1],'w').write(os.environ['ZORCA_RUN_ID']); time.sleep(1.2)", ready])
         try:
             deadline = time.time() + 2
-            while not os.path.exists(self.state) and time.time() < deadline:
+            while not os.path.exists(ready) and time.time() < deadline:
                 time.sleep(0.02)
-            self.assertTrue(os.path.exists(self.state))
+            self.assertTrue(os.path.exists(ready), "child did not reach its readiness marker")
             runner.terminate()
             runner.wait()
             code = LEASE.run_once(self.lock, self.state, 1, [sys.executable, "-c", "pass"])
@@ -73,6 +74,41 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(code, LEASE.TIMED_OUT)
         with open(self.state, encoding="utf-8") as stream:
             self.assertEqual(json.load(stream)["generation"], 1)
+
+    def test_timeout_kills_descendant_when_group_leader_exits_on_term(self):
+        ready = os.path.join(self.temp.name, "descendant-ready")
+        alive = os.path.join(self.temp.name, "descendant-survived")
+        child = (
+            "import signal,sys,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "open(sys.argv[1],'w').close(); time.sleep(0.25); open(sys.argv[2],'w').close()"
+        )
+        parent = (
+            "import os,subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c',sys.argv[1],"
+            "sys.argv[2],sys.argv[3]]); "
+            "limit=time.time()+2; "
+            "\nwhile not os.path.exists(sys.argv[2]) and time.time()<limit: time.sleep(0.01)"
+            "\nopen(sys.argv[4],'w').write(str(p.pid)); time.sleep(5)"
+        )
+        original = LEASE.terminate_group
+        try:
+            LEASE.terminate_group = lambda process: original(process, grace_seconds=0.05)
+            code = LEASE.run_once(self.lock, self.state, 0.1,
+                                  [sys.executable, "-c", parent, child, ready, alive,
+                                   os.path.join(self.temp.name, "descendant.pid")])
+        finally:
+            LEASE.terminate_group = original
+        self.assertEqual(code, LEASE.TIMED_OUT)
+        time.sleep(0.35)
+        self.assertFalse(os.path.exists(alive), "a descendant outlived timeout cleanup")
+
+    def test_identical_lock_and_state_paths_are_rejected_before_command(self):
+        marker = os.path.join(self.temp.name, "ran")
+        with open(self.lock, "w", encoding="utf-8") as stream:
+            json.dump({"generation": 0}, stream)
+        with self.assertRaises(LEASE.LeaseError):
+            LEASE.run_once(self.lock, self.lock, 1,
+                           [sys.executable, "-c", "open(sys.argv[1],'w').close()", marker])
+        self.assertFalse(os.path.exists(marker))
 
     def test_corrupt_state_fails_closed_without_starting_command(self):
         marker = os.path.join(self.temp.name, "ran")

@@ -117,7 +117,12 @@ def has_rows(mode, agent, token, post=http_post, now=None):
         code, data = post(token, body)
         last = code
         if code == 200 and isinstance(data, dict) and isinstance(data.get("results"), list):
-            return len(data["results"]) > 0
+            results = data["results"]
+            if any(not isinstance(row, dict)
+                   or not isinstance(row.get("id"), str)
+                   or not row["id"].strip() for row in results):
+                raise RuntimeError("Notion query returned malformed results")
+            return bool(results)
         if code != 400:
             break
     raise RuntimeError("Notion query failed, HTTP %s" % last)

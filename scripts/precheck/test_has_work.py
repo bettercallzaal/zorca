@@ -56,7 +56,7 @@ class Filters(unittest.TestCase):
 
 class HasRows(unittest.TestCase):
     def test_rows_found(self):
-        self.assertTrue(hw.has_rows("tick", "A", "t", post=poster([(200, {"results": [{}]})]), now=NOW))
+        self.assertTrue(hw.has_rows("tick", "A", "t", post=poster([(200, {"results": [{"id": "page-1"}]})]), now=NOW))
 
     def test_no_rows(self):
         self.assertFalse(hw.has_rows("tick", "A", "t", post=poster([(200, {"results": []})]), now=NOW))
@@ -64,7 +64,7 @@ class HasRows(unittest.TestCase):
     def test_400_retries_with_select(self):
         seen = []
         got = hw.has_rows("cleanup", "A", "t",
-                          post=poster([(400, None), (200, {"results": [{}]})], seen), now=NOW)
+                          post=poster([(400, None), (200, {"results": [{"id": "page-1"}]})], seen), now=NOW)
         self.assertTrue(got)
         self.assertIn("status", seen[0]["filter"]["and"][0])
         self.assertIn("select", seen[1]["filter"]["and"][0])
@@ -76,6 +76,12 @@ class HasRows(unittest.TestCase):
     def test_malformed_200_raises(self):
         with self.assertRaises(RuntimeError):
             hw.has_rows("tick", "A", "t", post=poster([(200, {"oops": 1})]), now=NOW)
+
+    def test_malformed_result_rows_fail_closed(self):
+        for row in (None, {}, {"id": ""}, {"id": 42}):
+            with self.subTest(row=row), self.assertRaises(RuntimeError):
+                hw.has_rows("tick", "A", "t",
+                            post=poster([(200, {"results": [row]})]), now=NOW)
 
 
 class Main(unittest.TestCase):
@@ -90,7 +96,7 @@ class Main(unittest.TestCase):
         os.environ.pop("ZORCA_PRECHECK_ENV", None)
 
     def test_work_found_exits_0(self):
-        self.assertEqual(hw.main(["x", "tick"], post=poster([(200, {"results": [{}]})])), 0)
+        self.assertEqual(hw.main(["x", "tick"], post=poster([(200, {"results": [{"id": "page-1"}]})])), 0)
 
     def test_no_work_exits_1(self):
         self.assertEqual(hw.main(["x", "urgent"], post=poster([(200, {"results": []})])), 1)

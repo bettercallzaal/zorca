@@ -81,6 +81,13 @@ class GradeDropTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(res["answered"], 1)
 
+    def test_verdict_from_before_dispatch_does_not_answer(self):
+        old = verdict()
+        old["createdAt"] = ago(3 * 24 * 60)
+        rc, res, _ = run_main([rec(60)], [pr(comments=[old])])
+        self.assertEqual(rc, 1)
+        self.assertEqual(res["flagged"][0]["number"], 1)
+
     def test_needs_work_verdict_also_answers(self):
         rc, res, _ = run_main([rec(60)], [pr(comments=[verdict(v="NEEDS_WORK")])])
         self.assertEqual(res["answered"], 1)
@@ -139,6 +146,12 @@ class GradeDropTests(unittest.TestCase):
         r = rec(60)
         r["reviewer_id"] = r["proposer_id"]
         rc, res, _ = run_main([r], [pr()])
+        self.assertEqual(rc, 2)
+
+    def test_author_and_proposer_session_must_be_distinct(self):
+        r = rec(60)
+        r["author_id"] = r["proposer_id"]
+        rc, _, _ = run_main([r], [pr()])
         self.assertEqual(rc, 2)
 
     def test_reviewer_account_same_as_pr_author_is_unreadable(self):

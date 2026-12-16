@@ -53,24 +53,42 @@ def pr(number=1, title="fix thing", draft=False, head=HEAD, comments=None, push_
 
 
 def cm(body, age=10):
-    return {"body": body, "createdAt": ago(age), "author": {"login": "seat"}}
+    return {"body": body + "\nReviewer-ID: reviewer-session", "createdAt": ago(age),
+            "author": {"login": "grader"}}
 
 
-def run_main(prs, *extra):
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(prs, f)
-        path = f.name
+def dispatch(p, age=300, head=None):
+    return {"repo": p["repo"], "number": p["number"], "head": head or p["headRefOid"],
+            "dispatched_at": ago(age), "pane": "grader",
+            "author_id": "builder-session", "proposer_id": "proposer-session",
+            "reviewer_id": "reviewer-session", "author_login": "builder",
+            "proposer_login": "proposer", "reviewer_login": "grader"}
+
+
+def run_main(prs, *extra, dispatches=None):
+    if dispatches is None:
+        dispatches = [dispatch(p) for p in prs
+                      if isinstance(p, dict) and isinstance(p.get("repo"), str)
+                      and isinstance(p.get("number"), int)
+                      and isinstance(p.get("headRefOid"), str)]
+    paths = []
+    for data in (prs, dispatches):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(data, f)
+            path = f.name
+        paths.append(path)
     try:
         out, err = io.StringIO(), io.StringIO()
-        code = P.main(["--from-json", path, "--now", NOW] + list(extra), out=out, err=err)
+        code = P.main(["--from-json", paths[0], "--dispatches", paths[1], "--now", NOW] + list(extra), out=out, err=err)
     finally:
-        os.unlink(path)
+        for path in paths:
+            os.unlink(path)
     text = out.getvalue()
     return code, (json.loads(text) if text.strip() else None), err.getvalue()
 
 
-def one_state(p, *extra):
-    code, res, _ = run_main([p], *extra)
+def one_state(p, *extra, dispatch_age=300):
+    code, res, _ = run_main([p], *extra, dispatches=[dispatch(p, age=dispatch_age)])
     return code, res
 
 
@@ -80,20 +98,21 @@ class States(unittest.TestCase):
         self.assertEqual(code, 1)
         f = res["flagged"][0]
         self.assertEqual(f["state"], "WAITING_ON_GRADE")
-        self.assertEqual(f["head"], HEAD[:8])
+        self.assertEqual(f["head"], HEAD)
         self.assertEqual(f["age_source"], "updatedAt")
         self.assertEqual(f["age_minutes"], 120)
         self.assertEqual(res["checked"], 1)
 
     def test_needs_regrade_other_sha(self):
-        code, res = one_state(pr(comments=[cm("VERDICT: CLEAN at %s (checks ok)" % OLD[:12])]))
+        p = pr()
+        code, res, _ = run_main([p], dispatches=[dispatch(p, head=OLD)])
         self.assertEqual(code, 1)
         self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
 
     def test_matching_prefix_is_not_a_full_head_verdict(self):
         code, res = one_state(pr(comments=[cm("VERDICT: CLEAN at %s" % HEAD[:12])]))
         self.assertEqual(code, 1)
-        self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
+        self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
 
     def test_pr_author_verdict_does_not_count(self):
         comment = cm("VERDICT: CLEAN at %s" % HEAD)
@@ -108,12 +127,30 @@ class States(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
 
+    def test_no_dispatch_means_comment_cannot_clear_review(self):
+        p = pr(comments=[cm("VERDICT: CLEAN at %s" % HEAD)])
+        code, res, _ = run_main([p], dispatches=[])
+        self.assertEqual(code, 1)
+        self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
+
+    def test_unassigned_commenter_cannot_clear_review(self):
+        p = pr(comments=[cm("VERDICT: NEEDS_WORK at %s" % HEAD, age=90)])
+        result = P.classify(p, P.parse_time(NOW), 60)
+        self.assertEqual(result["state"], "WAITING_ON_GRADE")
+
+    def test_wrong_reviewer_session_marker_does_not_count(self):
+        comment = cm("VERDICT: CLEAN at %s" % HEAD).copy()
+        comment["body"] = "VERDICT: CLEAN at %s\nReviewer-ID: other-session" % HEAD
+        code, res = one_state(pr(comments=[comment]))
+        self.assertEqual(code, 1)
+        self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
+
     def test_short_pr_head_is_unreadable(self):
         self.assertEqual(one_state(pr(head=HEAD[:12]))[0], 2)
 
     def test_needs_regrade_no_sha(self):
         code, res = one_state(pr(comments=[cm("VERDICT: CLEAN")]))
-        self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
+        self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
 
     def test_needs_work_no_move_uses_comment_age(self):
         p = pr(push_age=500, comments=[cm("Verdict: NEEDS_WORK at %s" % HEAD, age=90)])
@@ -174,7 +211,7 @@ class Owners(unittest.TestCase):
 
     def test_clean_sitting_a_day_wakes_zaal(self):
         cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
-        code, res = one_state(pr(comments=cs))
+        code, res = one_state(pr(comments=cs), dispatch_age=2000)
         f = res["flagged"][0]
         self.assertEqual((code, f["state"], f["owner"]), (1, "CLEAN_WAITING_ON_ZAAL", "zaal"))
 
@@ -182,34 +219,34 @@ class Owners(unittest.TestCase):
         cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
         p = pr(comments=cs, statusCheckRollup=[{"conclusion": "SUCCESS", "status": "COMPLETED"},
                                               {"conclusion": "FAILURE", "status": "COMPLETED"}])
-        code, res = one_state(p)
+        code, res = one_state(p, dispatch_age=2000)
         f = res["flagged"][0]
         self.assertEqual((code, f["state"], f["owner"]), (1, "CLEAN_CI_RED", "builder"))
 
     def test_clean_with_pending_check_not_flagged(self):
         cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
         p = pr(comments=cs, statusCheckRollup=[{"status": "IN_PROGRESS", "conclusion": ""}])
-        self.assertEqual(one_state(p)[0], 0)
+        self.assertEqual(one_state(p, dispatch_age=2000)[0], 0)
 
     def test_clean_with_green_checks_still_wakes_zaal(self):
         cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
         p = pr(comments=cs, statusCheckRollup=[{"conclusion": "SUCCESS", "status": "COMPLETED"}])
-        self.assertEqual(one_state(p)[1]["flagged"][0]["state"], "CLEAN_WAITING_ON_ZAAL")
+        self.assertEqual(one_state(p, dispatch_age=2000)[1]["flagged"][0]["state"], "CLEAN_WAITING_ON_ZAAL")
 
     def test_clean_without_check_status_is_unreadable_not_zaals(self):
         cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
         p = pr(comments=cs)
         del p["statusCheckRollup"]
-        self.assertEqual(one_state(p)[0], 2)
+        self.assertEqual(one_state(p, dispatch_age=2000)[0], 2)
 
     def test_clean_with_empty_check_list_is_unreadable_not_zaals(self):
         cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
         p = pr(comments=cs, statusCheckRollup=[])
-        self.assertEqual(one_state(p)[0], 2)
+        self.assertEqual(one_state(p, dispatch_age=2000)[0], 2)
 
     def test_clean_under_a_day_not_flagged(self):
         cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1400)]
-        self.assertEqual(one_state(pr(comments=cs))[0], 0)
+        self.assertEqual(one_state(pr(comments=cs), dispatch_age=2000)[0], 0)
 
     def test_clean_minutes_flag(self):
         cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=200)]
@@ -254,11 +291,11 @@ class VerdictFormats(unittest.TestCase):
     def test_short_sha_prefix_does_not_count(self):
         code, res = one_state(pr(comments=[cm("CLEAN %s" % HEAD[:7])]))
         self.assertEqual(code, 1)
-        self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
+        self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
         # same length, one character different: not the head
         wrong = HEAD[:6] + "0"
         code, res = one_state(pr(comments=[cm("CLEAN %s" % wrong)]))
-        self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
+        self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
 
 
 class Threshold(unittest.TestCase):
