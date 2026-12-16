@@ -12,7 +12,8 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-_loader = importlib.machinery.SourceFileLoader("has_work", os.path.join(HERE, "has-work"))
+TARGET = os.environ.get("HAS_WORK_TARGET", os.path.join(HERE, "has-work"))
+_loader = importlib.machinery.SourceFileLoader("has_work", TARGET)
 _spec = importlib.util.spec_from_loader("has_work", _loader)
 hw = importlib.util.module_from_spec(_spec)
 _loader.exec_module(hw)
@@ -94,14 +95,29 @@ class Main(unittest.TestCase):
     def test_no_work_exits_1(self):
         self.assertEqual(hw.main(["x", "urgent"], post=poster([(200, {"results": []})])), 1)
 
-    def test_api_error_fails_open(self):
-        self.assertEqual(hw.main(["x", "tick"], post=poster([(500, None)])), 0)
+    def test_api_error_fails_closed(self):
+        self.assertEqual(hw.main(["x", "tick"], post=poster([(500, None)])), 2)
 
-    def test_missing_token_fails_open(self):
+    def test_missing_token_fails_closed(self):
         os.environ["ZORCA_PRECHECK_ENV"] = self.tmp.name + ".missing"
         called = []
-        self.assertEqual(hw.main(["x", "tick"], post=poster([], called)), 0)
+        self.assertEqual(hw.main(["x", "tick"], post=poster([], called)), 2)
         self.assertEqual(called, [])
+
+    def test_network_exception_fails_closed(self):
+        def broken_post(token, body):
+            raise OSError("fixture network unavailable")
+        self.assertEqual(hw.main(["x", "tick"], post=broken_post), 2)
+
+    def test_failure_output_does_not_say_run_anyway(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            hw.main(["x", "tick"], post=poster([(500, None)]))
+        self.assertIn("PRECHECK BLOCKED", buf.getvalue())
+        self.assertIn("skipping run", buf.getvalue())
+        self.assertNotIn("running anyway", buf.getvalue())
 
     def test_bad_mode_exits_2(self):
         self.assertEqual(hw.main(["x", "nope"]), 2)

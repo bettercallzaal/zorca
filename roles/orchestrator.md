@@ -59,7 +59,7 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Antigravity gets briefs as files in `briefs/`; check for its output one tick later.
 - Auto-orders inbox: at the start of each tick, check `~/.zao/auto-orders/inbox/*.md` (local, private, never secrets). Sync each file's live updates or orders into Notion Agent orders, Error Log, or Waiting on Zaal, then move processed files to `~/.zao/auto-orders/done/`.
 - Before routing any row, read the "Repos and surfaces" section of `owners.md` and send it to the repo or surface's one owner. Not listed: file a row, do not guess (ORD-2013 D).
-- Before sending a PR to a grader, read its current head from GitHub, then its comments. Only a verdict whose first line names that exact 40-character head counts. One is already there: do not dispatch a second grade (ORD-2013 D).
+- Before sending a PR to a grader, read its current full head SHA from GitHub, then its comments. Only a verdict at that exact 40-character head counts, and only when the dispatch records distinct author, proposer and reviewer session IDs plus the expected GitHub logins; the verdict comment must match the assigned reviewer's login and include `Reviewer-ID: <reviewer session id>`. One qualifying grade is already there: do not dispatch a second grade (ORD-2013 D).
 - Grading goes to the Codex grader pane or the Desktop coordinator. Never grade your own work.
 - Log your own mistakes and good catches in the Agentic Error Log.
 - Start every report and Notion write with `[Mac orchestrator, Mac]` and a time read from `date`.
@@ -69,7 +69,7 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 
 - Never dispatch a grade or a heavy order to a pane at or over 55% context. Compact it or open a fresh tab first, then dispatch. Read the percent off the pane, not from memory.
 - A worker that compacted mid-task re-reads its active row or its dispatch before it says "No messages". "No messages" straight after a compact is never a finished state.
-- Every dispatch records `dispatched_at` (UTC, ISO) with repo, PR number, head and pane. `scripts/watcher/grade-drop` reads those records and flags any grade with no verdict at the dispatched head after 15 minutes as dropped. Re-dispatch a dropped grade to a pane under 55%.
+- Every dispatch records `dispatched_at` (UTC, ISO), repo, PR number, full 40-character head, pane, author/proposer/reviewer session IDs, and author/proposer/reviewer GitHub logins. The reviewer must differ from both author and proposer. The verdict comment includes the exact full head and `Reviewer-ID: <reviewer session id>`. `scripts/watcher/grade-drop` flags a missing qualifying verdict after 15 minutes. Re-dispatch a dropped grade to a pane under 55%.
 
 ## Ready to merge block (ORD-2013 B)
 

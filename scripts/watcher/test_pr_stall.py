@@ -43,7 +43,8 @@ def ago(minutes):
 
 def pr(number=1, title="fix thing", draft=False, head=HEAD, comments=None, push_age=120, commits=True, **extra):
     d = {"repo": "acme/widgets", "number": number, "title": title, "isDraft": draft,
-         "headRefOid": head, "updatedAt": ago(push_age), "comments": comments or []}
+         "headRefOid": head, "updatedAt": ago(push_age), "comments": comments or [],
+         "author": {"login": "builder"}}
     if commits:
         d["commits"] = [{"committedDate": ago(push_age + 500)}, {"committedDate": ago(push_age)}]
         d["statusCheckRollup"] = [{"startedAt": ago(push_age)}, {"startedAt": ago(push_age - 1)}]
@@ -89,12 +90,33 @@ class States(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
 
+    def test_matching_prefix_is_not_a_full_head_verdict(self):
+        code, res = one_state(pr(comments=[cm("VERDICT: CLEAN at %s" % HEAD[:12])]))
+        self.assertEqual(code, 1)
+        self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
+
+    def test_pr_author_verdict_does_not_count(self):
+        comment = cm("VERDICT: CLEAN at %s" % HEAD)
+        comment["author"]["login"] = "builder"
+        code, res = one_state(pr(comments=[comment]))
+        self.assertEqual(code, 1)
+        self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
+
+    def test_verdict_after_first_line_does_not_count(self):
+        body = "Summary first\nVERDICT: CLEAN at %s" % HEAD
+        code, res = one_state(pr(comments=[cm(body)]))
+        self.assertEqual(code, 1)
+        self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
+
+    def test_short_pr_head_is_unreadable(self):
+        self.assertEqual(one_state(pr(head=HEAD[:12]))[0], 2)
+
     def test_needs_regrade_no_sha(self):
         code, res = one_state(pr(comments=[cm("VERDICT: CLEAN")]))
         self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
 
     def test_needs_work_no_move_uses_comment_age(self):
-        p = pr(push_age=500, comments=[cm("Verdict: NEEDS_WORK at %s" % HEAD[:10], age=90)])
+        p = pr(push_age=500, comments=[cm("Verdict: NEEDS_WORK at %s" % HEAD, age=90)])
         code, res = one_state(p)
         f = res["flagged"][0]
         self.assertEqual(f["state"], "NEEDS_WORK_NO_MOVE")
@@ -102,13 +124,13 @@ class States(unittest.TestCase):
         self.assertEqual(f["age_source"], "verdict")
 
     def test_needs_work_recent_comment_not_flagged(self):
-        p = pr(push_age=500, comments=[cm("Verdict: NEEDS_WORK at %s" % HEAD[:10], age=10)])
+        p = pr(push_age=500, comments=[cm("Verdict: NEEDS_WORK at %s" % HEAD, age=10)])
         self.assertEqual(one_state(p)[0], 0)
 
     def test_latest_verdict_wins(self):
-        cs = [cm("VERDICT: NEEDS_WORK at %s" % HEAD[:10], age=200), cm("VERDICT: CLEAN at %s" % HEAD[:10], age=100)]
+        cs = [cm("VERDICT: NEEDS_WORK at %s" % HEAD, age=200), cm("VERDICT: CLEAN at %s" % HEAD, age=100)]
         self.assertEqual(one_state(pr(comments=cs))[0], 0)
-        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=200), cm("VERDICT: NEEDS_WORK at %s" % HEAD[:10], age=100)]
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=200), cm("VERDICT: NEEDS_WORK at %s" % HEAD, age=100)]
         self.assertEqual(one_state(pr(comments=cs))[1]["flagged"][0]["state"], "NEEDS_WORK_NO_MOVE")
 
     def test_updated_at_fallback(self):
@@ -147,17 +169,17 @@ class Owners(unittest.TestCase):
         self.assertEqual(one_state(pr())[1]["flagged"][0]["owner"], "grader")
         cs = [cm("VERDICT: CLEAN at %s" % OLD[:12])]
         self.assertEqual(one_state(pr(comments=cs))[1]["flagged"][0]["owner"], "grader")
-        cs = [cm("Verdict: NEEDS_WORK at %s" % HEAD[:10], age=90)]
+        cs = [cm("Verdict: NEEDS_WORK at %s" % HEAD, age=90)]
         self.assertEqual(one_state(pr(comments=cs))[1]["flagged"][0]["owner"], "builder")
 
     def test_clean_sitting_a_day_wakes_zaal(self):
-        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
         code, res = one_state(pr(comments=cs))
         f = res["flagged"][0]
         self.assertEqual((code, f["state"], f["owner"]), (1, "CLEAN_WAITING_ON_ZAAL", "zaal"))
 
     def test_clean_with_failed_check_goes_to_builder_not_zaal(self):
-        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
         p = pr(comments=cs, statusCheckRollup=[{"conclusion": "SUCCESS", "status": "COMPLETED"},
                                               {"conclusion": "FAILURE", "status": "COMPLETED"}])
         code, res = one_state(p)
@@ -165,36 +187,36 @@ class Owners(unittest.TestCase):
         self.assertEqual((code, f["state"], f["owner"]), (1, "CLEAN_CI_RED", "builder"))
 
     def test_clean_with_pending_check_not_flagged(self):
-        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
         p = pr(comments=cs, statusCheckRollup=[{"status": "IN_PROGRESS", "conclusion": ""}])
         self.assertEqual(one_state(p)[0], 0)
 
     def test_clean_with_green_checks_still_wakes_zaal(self):
-        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
         p = pr(comments=cs, statusCheckRollup=[{"conclusion": "SUCCESS", "status": "COMPLETED"}])
         self.assertEqual(one_state(p)[1]["flagged"][0]["state"], "CLEAN_WAITING_ON_ZAAL")
 
     def test_clean_without_check_status_is_unreadable_not_zaals(self):
-        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
         p = pr(comments=cs)
         del p["statusCheckRollup"]
         self.assertEqual(one_state(p)[0], 2)
 
     def test_clean_with_empty_check_list_is_unreadable_not_zaals(self):
-        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1500)]
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1500)]
         p = pr(comments=cs, statusCheckRollup=[])
         self.assertEqual(one_state(p)[0], 2)
 
     def test_clean_under_a_day_not_flagged(self):
-        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=1400)]
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=1400)]
         self.assertEqual(one_state(pr(comments=cs))[0], 0)
 
     def test_clean_minutes_flag(self):
-        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=200)]
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=200)]
         self.assertEqual(one_state(pr(comments=cs), "--clean-minutes", "100")[0], 1)
 
     def test_hold_clean_never_flagged(self):
-        cs = [cm("VERDICT: CLEAN at %s" % HEAD[:10], age=5000)]
+        cs = [cm("VERDICT: CLEAN at %s" % HEAD, age=5000)]
         self.assertEqual(one_state(pr(title="HOLD x", comments=cs))[0], 0)
 
 
@@ -229,8 +251,10 @@ class VerdictFormats(unittest.TestCase):
         code, res = one_state(pr(comments=[cm("this is not CLEAN yet")]))
         self.assertEqual(res["flagged"][0]["state"], "WAITING_ON_GRADE")
 
-    def test_short_sha_prefix_match(self):
-        self.assertEqual(one_state(pr(comments=[cm("CLEAN %s" % HEAD[:7])]))[0], 0)
+    def test_short_sha_prefix_does_not_count(self):
+        code, res = one_state(pr(comments=[cm("CLEAN %s" % HEAD[:7])]))
+        self.assertEqual(code, 1)
+        self.assertEqual(res["flagged"][0]["state"], "NEEDS_REGRADE")
         # same length, one character different: not the head
         wrong = HEAD[:6] + "0"
         code, res = one_state(pr(comments=[cm("CLEAN %s" % wrong)]))
@@ -276,7 +300,7 @@ class Exits(unittest.TestCase):
 
     def test_never_prints_comment_body(self):
         secret = "SECRET-BODY-TEXT"
-        code, res, err = run_main([pr(comments=[cm("VERDICT: NEEDS_WORK at %s\n%s" % (HEAD[:8], secret), age=300)])])
+        code, res, err = run_main([pr(comments=[cm("VERDICT: NEEDS_WORK at %s\n%s" % (HEAD, secret), age=300)])])
         self.assertNotIn(secret, json.dumps(res) + err)
 
     def test_parses_seat_evaluator_re_verdict(self):

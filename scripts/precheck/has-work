@@ -17,10 +17,9 @@ Usage: has-work MODE [--agent NAME]
            checker writes on it, so it is not work for the bot.
 
 Exit codes:
-  0  work found, or the check could not run (fail open: a broken
-     precheck must not silently stop a heartbeat; the reason is printed)
+  0  work found: the run may start
   1  the query ran and returned no rows: skip this run
-  2  bad arguments
+  2  bad arguments or the check could not run: fail closed and skip
 
 The Notion token is read from the Mac secret store file
 ~/.zao/private/notion-precheck.env (key NOTION_TOKEN), which Zaal adds
@@ -143,13 +142,14 @@ def main(argv, post=http_post):
                           os.path.expanduser("~/.zao/private/notion-precheck.env"))
     token = read_token(path)
     if not token:
-        print("PRECHECK COULD NOT RUN (%s): no NOTION_TOKEN in %s; running anyway" % (mode, path))
-        return 0
+        print("PRECHECK BLOCKED (%s): no NOTION_TOKEN; skipping run" % mode)
+        return 2
     try:
         found = has_rows(mode, agent, token, post=post)
-    except Exception as err:  # fail open on anything: network, parse, API
-        print("PRECHECK COULD NOT RUN (%s): %s; running anyway" % (mode, err))
-        return 0
+    except Exception as err:  # fail closed on network, parse, or API errors
+        reason = str(err) if isinstance(err, RuntimeError) and str(err).startswith("Notion query failed, HTTP ") else type(err).__name__
+        print("PRECHECK BLOCKED (%s): %s; skipping run" % (mode, reason))
+        return 2
     if found:
         print("PRECHECK %s: work found, run" % mode)
         return 0

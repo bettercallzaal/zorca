@@ -52,7 +52,7 @@ Input: by default it runs, for each --owner (repeatable; default bettercallzaal
 and ZAODEVZ),
   gh search prs --owner <owner> --state open --json repository,number,title,isDraft,updatedAt --limit 200
 and per PR
-  gh pr view <n> --repo <owner/repo> --json headRefOid,isDraft,title,updatedAt,comments
+  gh pr view <n> --repo <owner/repo> --json headRefOid,isDraft,title,updatedAt,comments,author
 Every call has a timeout. --from-json FILE reads a list of PR objects instead
 (each with repo or repository, number, and the pr view fields); no network is
 touched. --now ISO_TIME overrides the clock.
@@ -91,6 +91,7 @@ OWNERS = {WAITING_ON_GRADE: "grader", NEEDS_REGRADE: "grader",
 
 _V = r"(CLEAN|NEEDS_WORK)"
 _SHA = r"([0-9a-fA-F]{7,40})"
+FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 VERDICT_PATTERNS = [
     # Seat evaluator verdict / re-verdict (read-only code review), head <sha>: **CLEAN**
     re.compile(r"^\s*Seat evaluator (?:re-)?verdict\b[^\n]*?\bhead\s+" + _SHA + r"\s*:\s*\**\s*" + _V + r"\b",
@@ -136,13 +137,19 @@ def parse_verdict(body):
     return None
 
 
-def latest_verdict(comments):
-    """The newest verdict comment as (verdict, sha, time), or None."""
+def latest_verdict(comments, pr_author_login):
+    """Newest verdict by a commenter distinct from the PR author."""
     best = None
     for idx, c in enumerate(comments or []):
         if not isinstance(c, dict):
             continue
-        v = parse_verdict(c.get("body"))
+        author = c.get("author")
+        login = author.get("login") if isinstance(author, dict) else None
+        if not isinstance(login, str) or not login or login.casefold() == pr_author_login.casefold():
+            continue
+        body = c.get("body") or ""
+        first_line = body.splitlines()[0] if body.splitlines() else ""
+        v = parse_verdict(first_line)
         if v is None:
             continue
         t = parse_time(c.get("createdAt"))
@@ -192,15 +199,19 @@ def classify(pr, now, minutes, clean_minutes=DEFAULT_CLEAN_MINUTES):
     if re.search(r"\bHOLD\b", title):
         return None
     head = pr.get("headRefOid")
-    if not isinstance(head, str) or not head:
-        raise ValueError("no head sha")
+    if not isinstance(head, str) or not FULL_SHA.fullmatch(head):
+        raise ValueError("PR head is not a full 40-character SHA")
     head = head.lower()
-    verdict = latest_verdict(pr.get("comments"))
+    author = pr.get("author")
+    author_login = author.get("login") if isinstance(author, dict) else None
+    if not isinstance(author_login, str) or not author_login:
+        raise ValueError("no PR author for independent-review check")
+    verdict = latest_verdict(pr.get("comments"), author_login)
     if verdict is None:
         state = WAITING_ON_GRADE
     else:
         v, sha, vtime = verdict
-        if sha is None or not head.startswith(sha):
+        if sha is None or not FULL_SHA.fullmatch(sha) or head != sha.lower():
             state = NEEDS_REGRADE
         elif v == "CLEAN":
             ci = ci_state(pr)
@@ -275,7 +286,7 @@ def gather(owners, run, which):
             prs.append({"repo": repo, "number": num, "_error": "search row has no repo or number"})
             continue
         cmd = ["gh", "pr", "view", str(num), "--repo", repo, "--json",
-               "headRefOid,isDraft,title,updatedAt,comments,statusCheckRollup"]
+               "headRefOid,isDraft,title,updatedAt,comments,statusCheckRollup,author"]
         try:
             rc, out = run(cmd, VIEW_TIMEOUT)
             if rc != 0:
