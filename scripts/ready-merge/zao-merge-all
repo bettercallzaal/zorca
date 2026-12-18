@@ -22,6 +22,10 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import merge_freeze  # noqa: E402
+
 HOLD_FILE = os.path.expanduser("~/.zao/ready-hold.txt")
 
 
@@ -91,6 +95,11 @@ def main(argv=None, go=None, agent=None):
     if (agent() if agent else in_agent_session()):
         print("zao-merge-all: REFUSED, this is an agent session. Run it in your own terminal.", file=sys.stderr)
         return 2
+    if not args.dry_run:
+        frozen, why = merge_freeze.freeze_state()
+        if frozen:
+            print("zao-merge-all: REFUSED, %s. Nothing was merged." % why, file=sys.stderr)
+            return 2
     go = go or load_go()
     if args.file:
         entries = []

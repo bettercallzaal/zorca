@@ -1,0 +1,403 @@
+"""Tests for zm. Run: python3 test_zm.py
+Synthetic PRs only: GitHub and every zao-merge call are faked, so nothing is read or merged.
+The verdict readers (zao-merge, zao-merge-ready) and the batch runner (zao-merge-go) are the real ones.
+ZM_PATH points the suite at another zm (the red controls use this)."""
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import os
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(name, path):
+    ld = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, ld))
+    ld.exec_module(mod)
+    return mod
+
+
+import sys  # noqa: E402
+sys.path.insert(0, HERE)
+ZM = load("zm", os.environ.get("ZM_PATH") or os.path.join(HERE, "zm"))
+GATE = load("zao_merge", ZM.find_tool("zao-merge"))
+READY = load("zao_merge_ready", ZM.find_tool("zao-merge-ready"))
+ME = GATE.VERDICT_LOGIN
+H, H2 = "a1b2c3d4e5" * 4, "f0e1d2c3b4" * 4
+
+
+def verdict(word="CLEAN", head=H, who="Codex, fresh context", lane="codex-w1"):
+    return (ME, "Seat evaluator verdict (%s), head %s: **%s**\n\nGrading lane: %s\n" % (who, head, word, lane))
+
+
+def check(name="test", conclusion="SUCCESS", status="COMPLETED"):
+    return {"name": name, "status": status, "conclusion": conclusion}
+
+
+def pr(**kw):
+    p = {"number": 1, "title": "Docs: tidy the readme", "state": "OPEN", "isDraft": False, "headRefOid": H,
+         "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "labels": [], "body": "Author lane: desktop\n",
+         "statusCheckRollup": [check()], "files": [{"path": "README.md"}], "changedFiles": 1}
+    p.update(kw)
+    return p
+
+
+class FakeGitHub:
+    def __init__(self, prs, comments=None, workflows=True, diff="+hello\n"):
+        self.prs = {("o/r", p["number"]): p for p in prs}
+        self.notes = comments if comments is not None else {n: [verdict()] for _r, n in self.prs}
+        self.workflows, self.text, self.reads = workflows, diff, 0
+
+    def open_prs(self, repos=()):
+        return sorted(self.prs)
+
+    def pr(self, repo, number):
+        self.reads += 1
+        return self.prs[(repo, number)]
+
+    def comments(self, repo, number):
+        got = self.notes.get(number, [])
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+    def has_workflows(self, repo):
+        return self.workflows
+
+    def diff(self, repo, number):
+        return self.text
+
+
+class Runner:
+    """Stands in for every zao-merge and gh call the batch runner makes."""
+
+    def __init__(self, refuse=()):
+        self.calls, self.refuse = [], refuse
+
+    def __call__(self, cmd, timeout=360):
+        self.calls.append(list(cmd))
+        if cmd[0] == "gh":
+            return 0, '{"mergeCommit": {"oid": "%s"}, "body": ""}' % H2, ""
+        if "--verify-main-only" in cmd:
+            return 0, "MAIN-GREEN: main at %s" % H2, ""
+        if "--dry-run" in cmd:
+            return (2, "REFUSED: base is red", "") if int(cmd[2]) in self.refuse else \
+                (0, "DRY RUN: every pre-merge gate passed", "")
+        return 0, "merged", ""
+
+    def merges(self):
+        return [c for c in self.calls if c[0] == "zao-merge" and "--dry-run" not in c and "--verify-main-only" not in c]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.batch = load("zao_merge_all", os.path.join(HERE, "zao-merge-all"))
+        self.batch.HOLD_FILE = os.path.join(tmp, "hold.txt")
+        self.freeze_file = os.path.join(tmp, "freeze.txt")
+        self.write(self.batch.HOLD_FILE, "# none\n")
+        self.write(self.freeze_file, "OFF 2026-12-18 test lift\n")
+        self.asked = []
+
+    @staticmethod
+    def write(path, text):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def zm(self, gh, *flags, answer="y", agent=False, tty=True, runner=None, on_ask=None):
+        self.runner = runner or Runner()
+
+        def ask(q):
+            self.asked.append(q)
+            if on_ask:
+                on_ask()
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        deps = {"batch": self.batch, "gate": GATE, "ready": READY, "gh": gh, "runner": self.runner, "ask": ask,
+                "agent": lambda: agent, "tty": lambda: tty,
+                "freeze": lambda: ZM.merge_freeze.freeze_state(self.freeze_file)}
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = ZM.main(["merge", *flags], deps)
+        return rc, out.getvalue() + err.getvalue()
+
+    def skipped(self, gh, reason, **kw):
+        """The PR is skipped with this reason, nobody is asked and nothing merges."""
+        rc, out = self.zm(gh, **kw)
+        self.assertIn("SKIP   o/r#1", out)
+        self.assertIn(reason, out)
+        self.assertEqual((self.runner.merges(), self.asked), ([], []), out)
+        return rc, out
+
+
+class Merging(Base):
+    def test_control_a_ready_pr_merges_once_at_its_exact_head_after_one_question(self):
+        rc, out = self.zm(FakeGitHub([pr()]))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.runner.merges(), [["zao-merge", "o/r", "1", "--head", H, "--no-wait-main"]])
+        self.assertEqual(self.asked, ["\nMerge these 1? y/n "])
+        self.assertIn("TOTAL: 1 merged", out)
+
+    def test_three_ready_prs_ask_only_once(self):
+        rc, _ = self.zm(FakeGitHub([pr(number=n) for n in (1, 2, 3)]))
+        self.assertEqual((rc, len(self.runner.merges()), len(self.asked)), (0, 3, 1))
+
+    def test_anything_but_yes_merges_nothing(self):
+        for answer in ("n", "", "yep", "Y please", EOFError(), KeyboardInterrupt()):
+            with self.subTest(answer=repr(answer)):
+                _, out = self.zm(FakeGitHub([pr()]), answer=answer)
+                self.assertEqual(self.runner.merges(), [])
+                self.assertIn("Nothing was merged", out)
+
+    def test_dry_run_lists_without_asking_or_merging(self):
+        rc, out = self.zm(FakeGitHub([pr(), pr(number=2, isDraft=True)]), "--dry-run")
+        self.assertEqual((rc, self.runner.merges(), self.asked), (0, [], []))
+        self.assertIn("READY  o/r#1", out)
+        self.assertIn(H, out)
+        self.assertIn("SKIP   o/r#2  draft", out)
+
+    def test_agent_session_and_missing_terminal_are_refused_before_any_read(self):
+        for kw in ({"agent": True}, {"tty": False}):
+            with self.subTest(**kw):
+                gh = FakeGitHub([pr()])
+                rc, _ = self.zm(gh, **kw)
+                self.assertEqual((rc, gh.reads, self.runner.calls, self.asked), (2, 0, [], []))
+
+    def test_a_pr_zao_merge_itself_refuses_is_skipped_with_its_reason(self):
+        rc, out = self.zm(FakeGitHub([pr(), pr(number=2)]), runner=Runner(refuse=(1,)))
+        self.assertIn("SKIP   o/r#1  zao-merge: REFUSED: base is red", out)
+        self.assertEqual([c[2] for c in self.runner.merges()], ["2"])
+
+    def test_unreadable_pr_list_refuses(self):
+        gh = FakeGitHub([pr()])
+        gh.open_prs = lambda repos=(): (_ for _ in ()).throw(ZM.ReadError("search failed"))
+        rc, out = self.zm(gh)
+        self.assertEqual((rc, self.runner.calls), (2, []))
+        self.assertIn("search failed", out)
+
+
+class Freeze(Base):
+    def test_every_state_but_a_dated_lift_is_frozen(self):
+        for text in (None, "", "# OFF 2026-12-18 x\n", "ON\n", "OFF\n", "OFF 2026-12-18\n", "off 2026-12-18 x\n",
+                     "ON again\nOFF 2026-12-18 older\n"):
+            with self.subTest(text=text):
+                self.asked.clear()
+                if text is None:
+                    os.remove(self.freeze_file)
+                else:
+                    self.write(self.freeze_file, text)
+                rc, out = self.zm(FakeGitHub([pr()]))
+                self.assertEqual((rc, self.runner.merges(), self.asked), (2, [], []))
+                self.assertIn("FROZEN", out)
+                self.assertIn("READY  o/r#1", out)
+
+    def test_unreadable_freeze_file_is_frozen(self):
+        self.assertTrue(ZM.merge_freeze.freeze_state(tempfile.mkdtemp())[0])
+
+    def test_the_sibling_merge_tools_refuse_to_execute_while_frozen(self):
+        for name in ("zao-merge-go", "tier1-auto-merge"):
+            with self.subTest(tool=name):
+                tool = load(name.replace("-", "_"), os.path.join(HERE, name))
+                tool.run_batch = tool.run_tier1_sweep = lambda *a, **k: self.fail("ran while frozen")
+                old, tool.merge_freeze.FREEZE_FILE = tool.merge_freeze.FREEZE_FILE, self.freeze_file + ".none"
+                err = io.StringIO()
+                try:
+                    with contextlib.redirect_stderr(err):
+                        self.assertEqual(tool.main(["--execute"]), 2)
+                finally:
+                    tool.merge_freeze.FREEZE_FILE = old
+                self.assertIn("freeze is on", err.getvalue())
+
+    def test_freeze_put_back_after_the_yes_stops_the_merge(self):
+        rc, out = self.zm(FakeGitHub([pr()]), on_ask=lambda: self.write(self.freeze_file, "ON\n"))
+        self.assertEqual((rc, self.runner.merges()), (1, []))
+        self.assertIn("merge freeze is on", out)
+
+
+class AfterTheYes(Base):
+    def change(self, reason, **kw):
+        gh = FakeGitHub([pr()])
+
+        def act():
+            if "comments" in kw:
+                gh.notes[1] = kw["comments"]
+            if "hold" in kw:
+                self.write(self.batch.HOLD_FILE, kw["hold"])
+            gh.prs[("o/r", 1)] = pr(**kw.get("pr", {}))
+        rc, out = self.zm(gh, on_ask=act)
+        self.assertEqual((rc, self.runner.merges()), (1, []), out)
+        self.assertIn(reason, out)
+
+    def test_moved_head_even_one_already_graded(self):
+        self.change("the head moved", pr={"headRefOid": H2}, comments=[verdict(), verdict(head=H2)])
+
+    def test_new_needs_work(self):
+        self.change("NEEDS_WORK", comments=[verdict(), verdict("NEEDS_WORK")])
+
+    def test_new_hold(self):
+        self.change("on the hold list", hold="o/r#1\n")
+
+    def test_check_turned_red(self):
+        self.change("checks not green", pr={"statusCheckRollup": [check(conclusion="FAILURE")]})
+
+
+class Holds(Base):
+    def test_drafts_titles_labels_and_waits(self):
+        for kw, reason in (({"isDraft": True}, "draft"), ({"isDraft": None}, "draft"),
+                           ({"title": "HOLD: x"}, "held by its title"), ({"title": "[HOLD] x"}, "held by its title"),
+                           ({"title": "WIP x"}, "held by its title"), ({"title": "x (do not merge)"}, "held by its title"),
+                           ({"labels": [{"name": "Hold"}]}, "held by a label"),
+                           ({"labels": [{"name": "do-not-merge"}]}, "held by a label"),
+                           ({"body": "Author lane: desktop\nWaits on: #12\n"}, "waits on #12"),
+                           ({"state": "CLOSED"}, "not open")):
+            with self.subTest(**kw):
+                self.skipped(FakeGitHub([pr(**kw)]), reason)
+
+    def test_control_words_that_are_not_holds(self):
+        for kw in ({"title": "Household page"}, {"body": "Author lane: desktop\nWaits on: none\n"}):
+            with self.subTest(**kw):
+                self.zm(FakeGitHub([pr(**kw)]))
+                self.assertEqual(len(self.runner.merges()), 1)
+
+    def test_hold_file_and_flag(self):
+        self.write(self.batch.HOLD_FILE, "O/R#1\n")
+        self.skipped(FakeGitHub([pr()]), "on the hold list")
+        self.write(self.batch.HOLD_FILE, "")
+        rc, out = self.zm(FakeGitHub([pr()]), "--hold", "o/r#1")
+        self.assertIn("on the hold list", out)
+        self.assertEqual(self.runner.merges(), [])
+
+    def test_missing_or_malformed_hold_list_stops_everything(self):
+        self.write(self.batch.HOLD_FILE, "o/r#9 waiting on art\n")
+        rc, out = self.zm(FakeGitHub([pr()]))
+        self.assertEqual((rc, self.runner.calls), (2, []))
+        self.assertIn("is not OWNER/REPO#N", out)
+        os.remove(self.batch.HOLD_FILE)
+        rc, out = self.zm(FakeGitHub([pr()]))
+        self.assertEqual((rc, self.runner.calls), (2, []))
+        self.assertIn("no hold list", out)
+
+
+class Verdicts(Base):
+    def verdicts(self, comments, reason, **kw):
+        self.skipped(FakeGitHub([pr(**kw)], {1: comments}), reason)
+
+    def test_missing_stale_short_and_off_form(self):
+        for comments, reason in (
+                ([], "UNGRADED"), ([verdict(head=H2)], "HEAD-MOVED"), ([verdict(head=H[:8])], "MALFORMED"),
+                ([verdict(head=H[:39])], "MALFORMED"), ([(ME, "VERDICT: CLEAN at " + H)], "OFF-FORM"),
+                ([(ME, verdict()[1].replace("**CLEAN**", "CLEAN"))], "OFF-FORM"),
+                ([("stranger", verdict()[1])], "UNGRADED"), ([verdict("NEEDS_WORK")], "NEEDS_WORK")):
+            with self.subTest(reason=reason, first=(comments or [("", "")])[0][1][:60]):
+                self.verdicts(comments, reason)
+
+    def test_needs_work_beats_a_clean_in_any_order_and_form(self):
+        for bad in (verdict("NEEDS_WORK"), (ME, "VERDICT: NEEDS_WORK at " + H[:8]),
+                    ("ZAODEVZ", "BUS/1 REVIEW verdict=changes_needed ref=github:o/r#1@" + H)):
+            for comments in ([bad, verdict()], [verdict(), bad]):
+                with self.subTest(bad=bad[1][:40], first=comments[0] is bad):
+                    self.verdicts(comments, "NEEDS_WORK at this head")
+
+    def test_control_old_head_needs_work_and_a_clean_that_mentions_it_do_not_block(self):
+        self.zm(FakeGitHub([pr()], {1: [verdict("NEEDS_WORK", head=H2),
+                                        verdict(who="Codex, re-check after NEEDS_WORK at %s" % H[:8])]}))
+        self.assertEqual(len(self.runner.merges()), 1)
+
+    def test_independence(self):
+        self.verdicts([verdict(lane="Desktop")], "graded by its own author lane")
+        self.verdicts([verdict()], "no 'Author lane:' line", body="")
+        self.verdicts([(ME, verdict()[1].split("\n")[0])], "no 'Grading lane:' line")
+
+    def test_unreadable_comments_skip_only_that_pr(self):
+        gh = FakeGitHub([pr(), pr(number=2)], {1: ZM.ReadError("gh failed"), 2: [verdict()]})
+        _, out = self.zm(gh)
+        self.assertIn("SKIP   o/r#1  could not be read: gh failed", out)
+        self.assertEqual([c[2] for c in self.runner.merges()], ["2"])
+
+    def test_sensitive_changes_need_two_models(self):
+        one, two = [verdict()], [verdict(), verdict(who="Claude Opus", lane="w2")]
+        same = [verdict(), verdict(who="Codex second run", lane="w2")]
+        vague = [verdict(who="Claude Opus"), verdict(who="Codex and Claude", lane="w2")]
+        files = {"files": [{"path": "src/lib/WalletButton.tsx"}]}
+        for comments in (one, same, vague):
+            self.verdicts(comments, "needs CLEAN from two models", **files)
+        self.verdicts(one, "needs CLEAN from two models", title="Respect: new rank page")
+        self.verdicts(one, "the file list is incomplete", changedFiles=140)
+        self.skipped(FakeGitHub([pr(files=[{"path": "index.html"}])], diff="+ await sendTransaction(x)\n"), "code: sendTransaction")
+        self.skipped(FakeGitHub([pr()], diff=None), "the diff could not be read")
+        self.zm(FakeGitHub([pr(**files)], {1: two}))
+        self.assertEqual(len(self.runner.merges()), 1)
+
+
+class Checks(Base):
+    def test_anything_not_passed(self):
+        for rows, reason in (([check(), check("lint", "FAILURE")], "lint failure"),
+                             ([check("build", "", "IN_PROGRESS")], "build in_progress"),
+                             ([check("x", "CANCELLED")], "x cancelled"), ([check("x", None)], "x unknown"),
+                             ([{"context": "Vercel", "state": "PENDING"}], "Vercel pending"),
+                             ([check("x", "SKIPPED")], "all were skipped"), ([], "no check has reported yet"),
+                             (None, "checks could not be read")):
+            with self.subTest(reason=reason):
+                self.skipped(FakeGitHub([pr(statusCheckRollup=rows)]), reason)
+
+    def test_repo_without_ci_is_allowed_and_said_plainly(self):
+        _, out = self.zm(FakeGitHub([pr(statusCheckRollup=[])], workflows=False))
+        self.assertIn("NO CI", out)
+        self.assertEqual(len(self.runner.merges()), 1)
+
+    def test_github_state(self):
+        for kw in ({"mergeable": "CONFLICTING"}, {"mergeable": "UNKNOWN"}, {"mergeStateStatus": "BLOCKED"},
+                   {"mergeStateStatus": "BEHIND"}, {"mergeStateStatus": "UNSTABLE"}, {"mergeStateStatus": None}):
+            with self.subTest(**kw):
+                self.skipped(FakeGitHub([pr(**kw)]), "GitHub says")
+
+
+class Checker(Base):
+    BODY = "Author lane: desktop\nChecker: Orca orchestrator\n"
+
+    def accept(self, word="ACCEPTED", head=H, who="Orca orchestrator", login=ME):
+        return (login, "Checker acceptance (%s), head %s: **%s**" % (who, head, word))
+
+    def test_missing_stale_wrong_rejected_and_malformed(self):
+        for extra, reason in (([], "no acceptance from checker"), ([self.accept(head=H2)], "no acceptance"),
+                              ([self.accept(who="Muse ZAO")], "no acceptance"), ([self.accept(login="x")], "no acceptance"),
+                              ([self.accept(), self.accept("REJECTED")], "rejected this head"),
+                              ([self.accept(), (ME, "Checker acceptance: no, please wait")], "malformed")):
+            with self.subTest(reason=reason):
+                self.skipped(FakeGitHub([pr(body=self.BODY)], {1: [verdict()] + extra}), reason)
+
+    def test_order_without_a_named_checker(self):
+        self.skipped(FakeGitHub([pr(title="Tidy (ORD-12)")]), "no 'Checker:' line")
+        self.skipped(FakeGitHub([pr(title="Tidy (ORD-12)", body="Author lane: desktop\nChecker: none\n")]), "names nobody")
+
+    def test_accepted_and_zaal(self):
+        self.zm(FakeGitHub([pr(body=self.BODY)], {1: [verdict(), self.accept()]}))
+        self.assertEqual(len(self.runner.merges()), 1)
+        _, out = self.zm(FakeGitHub([pr(title="x (ORD-12)", body="Author lane: desktop\nChecker: Zaal\n")]))
+        self.assertIn("checker Zaal (your y)", out)
+        self.assertEqual(len(self.runner.merges()), 1)
+
+
+class Reads(unittest.TestCase):
+    def gh(self, *answers):
+        left = list(answers)
+        return ZM.GitHub(GATE, runner=lambda cmd, timeout=0: left.pop(0), sleep=lambda s: None)
+
+    def test_failed_broken_and_cut_short_reads_raise(self):
+        import json
+        full = json.dumps([{"repository": {"nameWithOwner": "o/r"}, "number": n} for n in range(ZM.SEARCH_LIMIT)])
+        for answer in ((1, "", "rate limit"), (0, "not json", ""), (0, full, "")):
+            with self.assertRaises(ZM.ReadError):
+                self.gh(answer).open_prs(["o/r"])
+
+    def test_unknown_mergeable_is_read_once_more(self):
+        a = '{"state": "OPEN", "isDraft": false, "mergeable": "%s"}'
+        self.assertEqual(self.gh((0, a % "UNKNOWN", ""), (0, a % "MERGEABLE", "")).pr("o/r", 1)["mergeable"], "MERGEABLE")
+
+
+if __name__ == "__main__":
+    unittest.main()
