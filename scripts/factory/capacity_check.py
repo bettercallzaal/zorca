@@ -11,7 +11,7 @@ An entry, inside zao-factory-telemetry/0 under "capacity":
   {"subscription": "codex", "window": "seven_day",
    "used_pct": 93, "remaining_pct": 7,
    "resets_at": "2026-12-22T16:10:00Z",
-   "source": "codex pane status line", "observed_at": "2026-12-18T15:35:00Z",
+   "source": "codex pane status line", "observedAt": "2026-12-18T15:35:00Z",
    "state": "measured"}
 
 state is "measured" or "UNCHECKED". An UNCHECKED entry carries no percentages.
@@ -27,7 +27,10 @@ import sys
 
 STATES = ("measured", "UNCHECKED")
 WINDOWS = ("five_hour", "seven_day", "monthly", "other")
-REQUIRED = ("subscription", "window", "source", "observed_at", "state")
+REQUIRED = ("subscription", "window", "source", "observedAt", "state")
+OPTIONAL = ("used_pct", "remaining_pct", "resets_at")
+# Same logical-name rule as the agreed contract (ORD-2465 contract.py).
+LOGICAL = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
 
 # Raw readings a collector may see. Each pattern names what its number means.
 _RAW = [
@@ -71,12 +74,21 @@ def validate(entry):
     for key in REQUIRED:
         if entry.get(key) in (None, ""):
             problems.append(f"missing {key}")
+    for key in entry:
+        if key not in REQUIRED and key not in OPTIONAL:
+            problems.append(f"field not allowed: {key}")
+    sub = entry.get("subscription")
+    if sub not in (None, "") and not (isinstance(sub, str) and LOGICAL.match(sub)):
+        problems.append("subscription must be a logical name")
+    src = entry.get("source")
+    if src not in (None, "") and not (isinstance(src, str) and len(src) <= 120):
+        problems.append("source must be 1 to 120 characters")
     state = entry.get("state")
     if state is not None and state not in STATES:
         problems.append(f"state must be one of {STATES}")
     if entry.get("window") is not None and entry["window"] not in WINDOWS:
         problems.append(f"window must be one of {WINDOWS}")
-    for key in ("observed_at", "resets_at"):
+    for key in ("observedAt", "resets_at"):
         if entry.get(key) is not None:
             try:
                 _iso(entry[key], key)
@@ -105,7 +117,7 @@ def label(entry):
     text = f"{entry['subscription']}: {entry['used_pct']}% used, {entry['remaining_pct']}% remaining"
     if entry.get("resets_at"):
         text += f", resets {entry['resets_at']}"
-    return text + f" (read {entry['observed_at']}, {entry['source']})"
+    return text + f" (read {entry['observedAt']}, {entry['source']})"
 
 
 def main(argv):

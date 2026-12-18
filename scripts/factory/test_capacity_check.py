@@ -17,7 +17,7 @@ import capacity_check as cc  # noqa: E402
 GOOD = {
     "subscription": "codex", "window": "seven_day", "used_pct": 93, "remaining_pct": 7,
     "resets_at": "2026-12-22T16:10:00Z", "source": "codex pane status line",
-    "observed_at": "2026-12-18T15:35:00Z", "state": "measured",
+    "observedAt": "2026-12-18T15:35:00Z", "state": "measured",
 }
 
 
@@ -55,18 +55,18 @@ class Validate(unittest.TestCase):
 
     def test_unchecked_carries_no_numbers(self):
         e = {"subscription": "gemini", "window": "other", "source": "not read",
-             "observed_at": "2026-12-18T15:35:00Z", "state": "UNCHECKED", "used_pct": 10}
+             "observedAt": "2026-12-18T15:35:00Z", "state": "UNCHECKED", "used_pct": 10}
         self.assertIn("UNCHECKED entry must not carry percentages", cc.validate(e))
 
     def test_unchecked_without_numbers_is_valid(self):
         e = {"subscription": "gemini", "window": "other", "source": "not read",
-             "observed_at": "2026-12-18T15:35:00Z", "state": "UNCHECKED"}
+             "observedAt": "2026-12-18T15:35:00Z", "state": "UNCHECKED"}
         self.assertEqual(cc.validate(e), [])
 
     def test_bad_state_and_time(self):
-        problems = cc.validate(dict(GOOD, state="green", observed_at="yesterday"))
+        problems = cc.validate(dict(GOOD, state="green", observedAt="yesterday"))
         self.assertTrue(any("state must be" in p for p in problems))
-        self.assertTrue(any("observed_at is not ISO-8601" in p for p in problems))
+        self.assertTrue(any("observedAt is not ISO-8601" in p for p in problems))
 
     def test_bool_is_not_a_percentage(self):
         self.assertTrue(cc.validate(dict(GOOD, used_pct=True, remaining_pct=False)))
@@ -101,6 +101,26 @@ class Cli(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("FAIL codex", r.stdout)
 
+
+
+class ContractAlignment(unittest.TestCase):
+    """Matches the agreed contract (ORD-2465): camelCase time, no extra fields."""
+
+    def test_snake_case_time_is_refused(self):
+        entry = dict(GOOD)
+        entry["observed_at"] = entry.pop("observedAt")
+        problems = cc.validate(entry)
+        self.assertIn("missing observedAt", problems)
+        self.assertIn("field not allowed: observed_at", problems)
+
+    def test_unknown_field_is_refused(self):
+        self.assertIn("field not allowed: note", cc.validate(dict(GOOD, note="x")))
+
+    def test_subscription_must_be_logical(self):
+        self.assertIn("subscription must be a logical name", cc.validate(dict(GOOD, subscription="Codex Pro")))
+
+    def test_source_length_cap(self):
+        self.assertIn("source must be 1 to 120 characters", cc.validate(dict(GOOD, source="x" * 121)))
 
 if __name__ == "__main__":
     unittest.main()

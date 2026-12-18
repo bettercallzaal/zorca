@@ -1,5 +1,7 @@
 # ORD-2466 Factory Mode integration: builder brief and status contract
 
+Status, 2026-12-18: superseded in part. Zaal transferred the implementation to Desktop Claude, and it was built in ZAODEVZ/zao-command-center PR #2 against the agreed telemetry contract (ORD-2465). This brief is kept as the record of the package receipt and the gaps found. The capacity checker in this PR now follows that contract: `observedAt`, no extra fields, logical subscription names, a source of at most 120 characters.
+
 Owner of the implementation: the existing Desktop Codex builder (the ORD-2443 builder in zao-command-center). Coordination: Desktop Claude. Telemetry and status contract: Mac Claude. This brief changes no ownership, and it is not a dispatch.
 
 Holds that stay in force: the Command Center security hold (ORD-2443 / ORD-2452):
@@ -41,7 +43,7 @@ The Factory reads `zao-factory-snapshot/0` and `zao-factory-telemetry/0` and nev
 - **`capacity`:** a list of entries checked by `scripts/factory/capacity_check.py`. Each entry has:
   - subscription and window (five_hour, seven_day, monthly, other);
   - `used_pct` and `remaining_pct` (both required when measured, and they sum to 100);
-  - resets_at, source and observed_at;
+  - resets_at, source and observedAt;
   - state (`measured` or `UNCHECKED`).
 
   `from_raw()` turns "7% left" into 93 used / 7 remaining and "week 6%" (zao-statusline's `used_percentage`) into 6 used / 94 remaining. It refuses a bare "7%".
