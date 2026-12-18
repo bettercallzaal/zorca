@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Tests for scripts/factory/capacity_check.py. No network.
+
+Run: python3 scripts/factory/test_capacity_check.py
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import capacity_check as cc  # noqa: E402
+
+GOOD = {
+    "subscription": "codex", "window": "seven_day", "used_pct": 93, "remaining_pct": 7,
+    "resets_at": "2026-12-22T16:10:00Z", "source": "codex pane status line",
+    "observed_at": "2026-12-18T15:35:00Z", "state": "measured",
+}
+
+
+class FromRaw(unittest.TestCase):
+    def test_left_means_remaining(self):
+        self.assertEqual(cc.from_raw("weekly limit: 7% left"), (93, 7))
+
+    def test_statusline_week_means_used(self):
+        self.assertEqual(cc.from_raw("week 6%"), (6, 94))
+
+    def test_explicit_used(self):
+        self.assertEqual(cc.from_raw("6% used"), (6, 94))
+
+    def test_bare_number_is_refused(self):
+        with self.assertRaises(ValueError):
+            cc.from_raw("7%")
+
+    def test_out_of_range_is_refused(self):
+        with self.assertRaises(ValueError):
+            cc.from_raw("140% left")
+
+
+class Validate(unittest.TestCase):
+    def test_good_entry(self):
+        self.assertEqual(cc.validate(GOOD), [])
+
+    def test_sum_must_be_100(self):
+        self.assertIn("used_pct plus remaining_pct must be 100",
+                      cc.validate(dict(GOOD, remaining_pct=93)))
+
+    def test_measured_needs_both(self):
+        e = dict(GOOD)
+        del e["remaining_pct"]
+        self.assertIn("measured entry needs both used_pct and remaining_pct", cc.validate(e))
+
+    def test_unchecked_carries_no_numbers(self):
+        e = {"subscription": "gemini", "window": "other", "source": "not read",
+             "observed_at": "2026-12-18T15:35:00Z", "state": "UNCHECKED", "used_pct": 10}
+        self.assertIn("UNCHECKED entry must not carry percentages", cc.validate(e))
+
+    def test_unchecked_without_numbers_is_valid(self):
+        e = {"subscription": "gemini", "window": "other", "source": "not read",
+             "observed_at": "2026-12-18T15:35:00Z", "state": "UNCHECKED"}
+        self.assertEqual(cc.validate(e), [])
+
+    def test_bad_state_and_time(self):
+        problems = cc.validate(dict(GOOD, state="green", observed_at="yesterday"))
+        self.assertTrue(any("state must be" in p for p in problems))
+        self.assertTrue(any("observed_at is not ISO-8601" in p for p in problems))
+
+    def test_bool_is_not_a_percentage(self):
+        self.assertTrue(cc.validate(dict(GOOD, used_pct=True, remaining_pct=False)))
+
+
+class Label(unittest.TestCase):
+    def test_label_says_both(self):
+        text = cc.label(GOOD)
+        self.assertIn("93% used, 7% remaining", text)
+
+    def test_unchecked_label(self):
+        self.assertEqual(cc.label({"subscription": "gemini", "state": "UNCHECKED"}), "gemini: UNCHECKED")
+
+
+class Cli(unittest.TestCase):
+    def run_cli(self, payload):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        try:
+            return subprocess.run([sys.executable, os.path.join(HERE, "capacity_check.py"), fh.name],
+                                  capture_output=True, text=True)
+        finally:
+            os.unlink(fh.name)
+
+    def test_example_file_passes(self):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "capacity_check.py"),
+                            os.path.join(HERE, "capacity.example.json")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_bad_entry_fails(self):
+        r = self.run_cli({"capacity": [dict(GOOD, remaining_pct=50)]})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FAIL codex", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

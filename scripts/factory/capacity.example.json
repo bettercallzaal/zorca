@@ -1,0 +1,13 @@
+{
+  "_note": "ILLUSTRATIVE example for the validator and the Factory fixture. Not a live reading.",
+  "capacity": [
+    {"subscription": "example-claude", "window": "seven_day", "used_pct": 6, "remaining_pct": 94,
+     "resets_at": null, "source": "zao-statusline rate_limits.seven_day.used_percentage",
+     "observed_at": "2000-01-01T00:00:00Z", "state": "measured"},
+    {"subscription": "example-codex", "window": "seven_day", "used_pct": 93, "remaining_pct": 7,
+     "resets_at": "2000-01-05T00:00:00Z", "source": "codex pane status line",
+     "observed_at": "2000-01-01T00:00:00Z", "state": "measured"},
+    {"subscription": "example-other", "window": "other", "source": "not read",
+     "observed_at": "2000-01-01T00:00:00Z", "state": "UNCHECKED"}
+  ]
+}
