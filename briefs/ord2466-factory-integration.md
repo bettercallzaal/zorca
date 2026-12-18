@@ -20,7 +20,7 @@ Also: no deploy, no merge, no new repository, no second copy of the Factory, no 
 - `node scripts/verify.mjs` (Node 24.1.0) exits 0 with 86 PASS lines and 0 failures. The tests run in Node's sandbox (vm) and spawn only the package's own build scripts. No server and no network.
 - The standalone `standalone/factory.html` has no external script or stylesheet, and no fetch, XHR or WebSocket.
 - Headless Edge render: 1280 px is good. The 375 px shot is only the left edge of a 500 px layout, because of the Windows minimum window width, so a true 375 px check is still open (gap G5).
-- The extracted copy, log and screenshots stay on the Desktop disk only (not in this repo): `D:/Orca/lanes-work/ord2466-factory-rc/`.
+- The extracted copy, log and screenshots stay on local disk only, outside this repo.
 
 ## 2. Gaps the builder closes, all inside ORD-2466 scope
 

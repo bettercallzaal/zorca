@@ -122,5 +122,25 @@ class ContractAlignment(unittest.TestCase):
     def test_source_length_cap(self):
         self.assertIn("source must be 1 to 120 characters", cc.validate(dict(GOOD, source="x" * 121)))
 
+
+class ReviewFixes(unittest.TestCase):
+    """Neon review of 64c93589 (ORD-2466)."""
+
+    def test_trailing_newline_in_subscription_is_refused(self):
+        self.assertIn("subscription must be a logical name", cc.validate(dict(GOOD, subscription="codex\n")))
+
+    def test_date_without_time_is_refused(self):
+        for v in ("2000-01-01", "20000101"):
+            self.assertTrue(any("observedAt is not ISO-8601" in p for p in cc.validate(dict(GOOD, observedAt=v))), v)
+
+    def test_sum_error_shows_beside_other_errors(self):
+        problems = cc.validate(dict(GOOD, used_pct=50, remaining_pct=10, window="daily"))
+        self.assertIn("used_pct plus remaining_pct must be 100", problems)
+
+    def test_raw_numbers_need_a_clean_start(self):
+        for text in ("1000% left", "-5% used", "1.5% used"):
+            with self.assertRaises(ValueError, msg=text):
+                cc.from_raw(text)
+
 if __name__ == "__main__":
     unittest.main()

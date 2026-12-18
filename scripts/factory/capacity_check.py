@@ -19,6 +19,10 @@ state is "measured" or "UNCHECKED". An UNCHECKED entry carries no percentages.
 Run as a script on a JSON file holding a list of entries (or an object with a
 "capacity" list) to validate it and print one line per subscription.
 No network, no dependencies.
+
+This is a shape helper only. Privacy screening of values (paths, secrets,
+emails, IPs and the rest) is enforced by the feed contract checker
+(ORD-2465 contract.py, and Factory Mode's reader), not here.
 """
 import datetime
 import json
@@ -34,8 +38,8 @@ LOGICAL = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
 
 # Raw readings a collector may see. Each pattern names what its number means.
 _RAW = [
-    (re.compile(r"(\d{1,3})\s*%\s*(left|remaining)\b", re.I), "remaining"),
-    (re.compile(r"(\d{1,3})\s*%\s*used\b", re.I), "used"),
+    (re.compile(r"(?<![\d.-])(\d{1,3})\s*%\s*(left|remaining)\b", re.I), "remaining"),
+    (re.compile(r"(?<![\d.-])(\d{1,3})\s*%\s*used\b", re.I), "used"),
     # zao-statusline prints Claude's rate_limits.*.used_percentage as "week N%".
     (re.compile(r"^\s*(?:week|5h)\s+(\d{1,3})\s*%", re.I), "used"),
 ]
@@ -64,6 +68,9 @@ def _iso(value, field):
         datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
         raise ValueError(f"{field} is not ISO-8601: {value!r}") from exc
+    if "T" not in value:
+        # Same rule as the contract: a date alone is not a time.
+        raise ValueError(f"{field} is not ISO-8601: {value!r}")
 
 
 def validate(entry):
@@ -78,7 +85,7 @@ def validate(entry):
         if key not in REQUIRED and key not in OPTIONAL:
             problems.append(f"field not allowed: {key}")
     sub = entry.get("subscription")
-    if sub not in (None, "") and not (isinstance(sub, str) and LOGICAL.match(sub)):
+    if sub not in (None, "") and not (isinstance(sub, str) and LOGICAL.fullmatch(sub)):
         problems.append("subscription must be a logical name")
     src = entry.get("source")
     if src not in (None, "") and not (isinstance(src, str) and len(src) <= 120):
@@ -102,10 +109,12 @@ def validate(entry):
         if used is None or left is None:
             problems.append("measured entry needs both used_pct and remaining_pct")
         else:
+            bad = False
             for name, v in (("used_pct", used), ("remaining_pct", left)):
                 if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 100:
                     problems.append(f"{name} must be a whole number 0 to 100")
-            if not problems and used + left != 100:
+                    bad = True
+            if not bad and used + left != 100:
                 problems.append("used_pct plus remaining_pct must be 100")
     return problems
 
