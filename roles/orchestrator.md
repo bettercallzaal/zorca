@@ -65,6 +65,11 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Start every report and Notion write with `[Mac orchestrator, Mac]` and a time read from `date`.
 - Every night: a short day audit, then a HANDOFF line on tomorrow's day page.
 
+## Reads and refusals (ORD-1949)
+
+- Onchain and other reads run as one plain command or a committed script (for the OREC contract: `scripts/orec-read`). No long one-liners with nested `$(...)` or date math: they can trip the removal check and leave the lane waiting on a prompt nobody sees.
+- After a refused tool call, write the BLOCKED line on the row at once, with the exact message, then carry on with other work. Never retry the refused action another way.
+
 ## Compaction safety (ORD-2013 C)
 
 - Never dispatch a grade or a heavy order to a pane at or over 55% context. Compact it or open a fresh tab first, then dispatch. Read the percent off the pane, not from memory.
