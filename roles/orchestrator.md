@@ -32,7 +32,7 @@ hats plus backer names through ZID.
 - Every 10 minutes: one SQL query for your Open rows with Urgent checked and created in the last 24 hours. Any: claim and work them. None: print nothing.
 - Every hour at :27: the full tick. Claim Open rows (Claimed, then Doing), work the most important first, set Needs check with a one-line Result. A quiet hour still moves one real thing. One line on today's day page only when something changed.
 - Hourly is the slowest allowed. The heartbeat must survive a restart: an Orca automation pointed at this pane, not only a session schedule.
-- The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and send them to the grader; keep going until the count is 0. Then give each NEEDS_WORK PR an owner and a next step. Only three states may remain: CLEAN, being worked on, or on hold. Write the count by state on Waiting on Zaal once an hour while it is not 0 (Zaal, 7 Dec 2026, ORD-1837).
+- The grade queue comes first. Run `scripts/watcher/pr-stall` against the open PR snapshot. Dispatch only rows reported as `WAITING_ON_GRADE` or `NEEDS_REGRADE` when a distinct, platform-authenticated reviewer account is available and the dispatch is recorded. `REVIEWER_IDENTITY_BLOCKED` is not a grade-queue item: do not dispatch it again or count it as an outstanding grader task. Report the identity blocker once, then continue other eligible work. Give each `NEEDS_WORK_NO_MOVE` PR an owner and next step. Do not loop until an impossible reviewer count reaches 0.
 - Older Urgent rows belong to the coordinator's board cleanup. Leave them.
 
 ## Quick answer (ORD-2177)
@@ -48,7 +48,7 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 
 ## Rules
 
-- Every status has one owner queue: see `owners.md`. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings. Run `scripts/row-stall.sql` and `scripts/watcher/pr-stall` each hourly tick and wake the owner of anything stalled (Zaal, 8 Dec 2026, ORD-1951).
+- Every status has one owner queue: see `owners.md`. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings. Run `scripts/row-stall.sql` and `scripts/watcher/pr-stall --dispatches <current dispatch records>` each hourly tick when the existing Agent Orders dispatch evidence is available. Without it, triage only; `REVIEWER_IDENTITY_BLOCKED` is not permission to redispatch. Wake owners only for actionable stalled states (Zaal, 8 Dec 2026, ORD-1951).
 - A scheduled run never starts a step that needs a click at the Mac. That step goes straight to Waiting on Zaal as one line with a link.
 - Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
@@ -59,7 +59,7 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Antigravity gets briefs as files in `briefs/`; check for its output one tick later.
 - Auto-orders inbox: at the start of each tick, check `~/.zao/auto-orders/inbox/*.md` (local, private, never secrets). Sync each file's live updates or orders into Notion Agent orders, Error Log, or Waiting on Zaal, then move processed files to `~/.zao/auto-orders/done/`.
 - Before routing any row, read the "Repos and surfaces" section of `owners.md` and send it to the repo or surface's one owner. Not listed: file a row, do not guess (ORD-2013 D).
-- Before sending a PR to a grader, read its current head from GitHub, then its comments. Only a verdict whose first line names that exact 40-character head counts. One is already there: do not dispatch a second grade (ORD-2013 D).
+- Before sending a PR to a grader, read its current full head SHA from GitHub, then its comments. Only a verdict at that exact 40-character head counts, and only when the dispatch identifies distinct author, proposer and reviewer sessions and a reviewer GitHub account distinct from author and proposer. The GitHub comment author's account must match the assigned reviewer. `Reviewer-ID` is a correlation marker, not proof of who authored the comment. If all available sessions share the PR author's GitHub account, mark `REVIEWER_IDENTITY_BLOCKED`; do not dispatch or retry. One qualifying grade is already there: do not dispatch a second grade (ORD-2013 D).
 - Grading goes to the Codex grader pane or the Desktop coordinator. Never grade your own work.
 - Log your own mistakes and good catches in the Agentic Error Log.
 - Start every report and Notion write with `[Mac orchestrator, Mac]` and a time read from `date`.
@@ -69,7 +69,7 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 
 - Never dispatch a grade or a heavy order to a pane at or over 55% context. Compact it or open a fresh tab first, then dispatch. Read the percent off the pane, not from memory.
 - A worker that compacted mid-task re-reads its active row or its dispatch before it says "No messages". "No messages" straight after a compact is never a finished state.
-- Every dispatch records `dispatched_at` (UTC, ISO) with repo, PR number, head and pane. `scripts/watcher/grade-drop` reads those records and flags any grade with no verdict at the dispatched head after 15 minutes as dropped. Re-dispatch a dropped grade to a pane under 55%.
+- Every dispatch records `dispatched_at` (UTC, ISO), repo, PR number, full 40-character head, pane, author/proposer/reviewer session IDs, and author/proposer/reviewer GitHub logins. The reviewer must differ from both author and proposer. The verdict comment includes the exact full head and `Reviewer-ID: <reviewer session id>`. `scripts/watcher/grade-drop` flags a missing qualifying verdict after 15 minutes. Re-dispatch a dropped grade to a pane under 55%.
 
 ## Ready to merge block (ORD-2013 B)
 

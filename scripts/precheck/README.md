@@ -6,7 +6,7 @@ run start; any other exit skips it with no model call and no new tab.
 | Script | What it does | Exit |
 |---|---|---|
 | `pane-reset` | Resets the automation's reused pane at 55% context or on the nightly hour, with no /clear: an idle pane is closed so the run starts a new session in a new tab; a working pane is sent /compact. | Always 0 |
-| `has-work` | Asks Notion whether there is a row to work. | 0 run, 1 skip |
+| `has-work` | Asks Notion whether there is a row to work. | 0 run, 1 no rows, 2 blocked/error (skip) |
 | `reap-stale-tabs` | Closes finished stale panes left behind by fresh-session automations (`reuseSession: false`) whose titles match an explicit `--title` or `--title-prefix` allow-list. Never touches working panes, interactive prompts, or unmatched panes. | Always 0 |
 
 One precheck line runs both, reset first:
@@ -42,7 +42,10 @@ seconds: the old pane closes first, then Orca opens the new tab. And when
 `has-work` then skips the run, no new tab opens until a run has work. Check
 the first attached run by eye before relying on it.
 
-`has-work` needs a Notion token in the Mac secret store (see the top of the
-script). Without it the check prints why and lets the run start.
+`has-work` needs an approved Notion access path. Missing credentials, API
+errors, malformed responses and transport failures return 2, so Orca skips the
+run. An unavailable check is not evidence that there are zero rows. Tests use
+synthetic token fixtures and injected HTTP responses; they never read the
+machine's secret store or contact Notion.
 
 Attaching a precheck is a settings change: `orca automations edit <id> --precheck "<line>"`, on Zaal's go.

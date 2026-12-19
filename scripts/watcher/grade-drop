@@ -11,11 +11,17 @@ nothing.
 
 Dispatch records: a JSON list, one object per dispatch, kept by whoever
 dispatches (the orchestrator or coordinator, on the dispatch row):
-  {"repo": "owner/name", "number": 12, "head": "<sha, 7 to 40 hex>",
-   "dispatched_at": "2026-12-09T10:00:00Z", "pane": "grader, Codex (Mac)"}
+  {"repo": "owner/name", "number": 12, "head": "<full 40-hex sha>",
+   "dispatched_at": "2026-12-09T10:00:00Z", "pane": "grader, Codex (Mac)",
+   "author_id": "builder session id", "proposer_id": "proposal session id",
+   "reviewer_id": "independent grader session id",
+   "author_login": "github author", "proposer_login": "github proposer",
+   "reviewer_login": "github reviewer"}
 
 Per record:
-  answered    a verdict comment (CLEAN or NEEDS_WORK) names the dispatched head.
+  answered    the assigned reviewer comment names the exact dispatched head and
+              carries `Reviewer-ID: <reviewer_id>`; author, proposer and reviewer
+              session identities are distinct.
   young       no verdict yet, but not older than --minutes. Not flagged.
   DROPPED     no verdict at the dispatched head and older than --minutes.
               Strictly greater: exactly 15 minutes is not flagged, 16 is.
@@ -41,6 +47,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -48,6 +55,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MINUTES = 15.0
 VIEW_TIMEOUT = 45
+FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 def _load_pr_stall():
@@ -65,11 +73,6 @@ class CannotRun(Exception):
     pass
 
 
-# Only the account that posts every seat verdict counts. On a public repo anyone
-# can comment, so a verdict-shaped comment from any other author is ignored.
-VERDICT_AUTHORS = {"bettercallzaal"}
-
-
 def comment_author(c):
     a = c.get("author")
     if isinstance(a, dict):
@@ -77,15 +80,22 @@ def comment_author(c):
     return None
 
 
-def verdict_at_head(comments, head):
-    """True if a comment by a verdict author is a verdict whose sha is a prefix of head."""
+def verdict_at_head(comments, head, reviewer_login, reviewer_id, dispatched_at):
+    """True only for the assigned independent reviewer at the exact full head."""
     for c in comments or []:
         if not isinstance(c, dict):
             continue
-        if comment_author(c) not in VERDICT_AUTHORS:
+        if (comment_author(c) or "").casefold() != reviewer_login.casefold():
             continue
-        v = PS.parse_verdict(c.get("body"))
-        if v and v[1] and head.startswith(v[1]):
+        body = c.get("body") or ""
+        first_line = body.splitlines()[0] if body.splitlines() else ""
+        v = PS.parse_verdict(first_line)
+        reviewer_marker = re.search(r"^Reviewer-ID:\s*(\S+)\s*$", body, re.MULTILINE | re.IGNORECASE)
+        created_at = PS.parse_time(c.get("createdAt"))
+        if (v and v[1] and FULL_SHA.fullmatch(v[1]) and v[1].lower() == head.lower()
+                and reviewer_marker and reviewer_marker.group(1).casefold() == reviewer_id.casefold()
+                and created_at is not None
+                and (created_at >= dispatched_at or v[0] == "NEEDS_WORK")):
             return True
     return False
 
@@ -93,18 +103,21 @@ def verdict_at_head(comments, head):
 def judge(rec, pr, now, minutes):
     """Return (state, age_minutes). Raises ValueError on a bad record."""
     head = rec.get("head")
-    if not isinstance(head, str) or len(head) < 7:
-        raise ValueError("record has no head sha")
+    if not isinstance(head, str) or not FULL_SHA.fullmatch(head):
+        raise ValueError("record head must be a full 40-character SHA")
     head = head.lower()
-    at = PS.parse_time(rec.get("dispatched_at"))
-    if at is None:
-        raise ValueError("record has no usable dispatched_at")
+    rec_head, at = PS.validate_dispatch(rec, pr)
     cur = pr.get("headRefOid")
-    if not isinstance(cur, str) or not cur:
-        raise ValueError("no head sha on the PR")
-    if str(pr.get("state", "OPEN")).upper() != "OPEN" or not cur.lower().startswith(head):
+    if not isinstance(cur, str) or not FULL_SHA.fullmatch(cur):
+        raise ValueError("PR head is not a full 40-character SHA")
+    pr_author = pr.get("author")
+    pr_author_login = pr_author.get("login") if isinstance(pr_author, dict) else None
+    if not isinstance(pr_author_login, str) or pr_author_login.casefold() != rec["author_login"].strip().casefold():
+        raise ValueError("recorded author does not match current PR author")
+    if str(pr.get("state", "OPEN")).upper() != "OPEN" or cur.lower() != rec_head:
         return "superseded", 0
-    if verdict_at_head(pr.get("comments"), cur.lower()):
+    if verdict_at_head(pr.get("comments"), cur.lower(), rec["reviewer_login"].strip(),
+                       rec["reviewer_id"].strip(), at):
         return "answered", 0
     age = (now - at).total_seconds() / 60.0
     return ("DROPPED" if age > minutes else "young"), int(age)
@@ -116,13 +129,14 @@ def real_run(cmd, timeout):
 
 
 def fetch(rec, run):
-    cmd = ["gh", "pr", "view", str(rec["number"]), "--repo", rec["repo"], "--json", "headRefOid,state,comments"]
+    cmd = ["gh", "pr", "view", str(rec["number"]), "--repo", rec["repo"], "--json", "headRefOid,state,comments,author"]
     rc, out = run(cmd, VIEW_TIMEOUT)
     if rc != 0:
         raise ValueError("pr view failed (exit %s)" % rc)
     data = json.loads(out)
     if not isinstance(data, dict):
         raise ValueError("pr view unreadable")
+    data["repo"], data["number"] = rec["repo"], rec["number"]
     return data
 
 
@@ -163,7 +177,38 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
                 prs[(PS.repo_of(p), p.get("number"))] = p
         elif which("gh") is None:
             raise CannotRun("gh not found")
-        flagged, unreadable = [], []
+        # Only the latest dispatch per PR is active. A malformed older record
+        # must not poison a newer valid dispatch, but equal timestamps are
+        # ambiguous and any unrankable record remains visible as unreadable.
+        newest = {}
+        unreadable = []
+        ambiguous = set()
+        for rec in recs:
+            repo, num = rec.get("repo"), rec.get("number")
+            at = PS.parse_time(rec.get("dispatched_at"))
+            if not isinstance(repo, str) or not repo or not isinstance(num, int):
+                unreadable.append({"repo": repo if isinstance(repo, str) else None,
+                                   "number": num, "reason": "record has no repo or number"})
+                continue
+            if at is None:
+                unreadable.append({"repo": repo, "number": num,
+                                   "reason": "record has no usable dispatched_at"})
+                continue
+            key = (repo, num)
+            previous = newest.get(key)
+            if previous is None or at > previous[0]:
+                newest[key] = (at, rec)
+                ambiguous.discard(key)
+            elif at == previous[0]:
+                ambiguous.add(key)
+        for key in ambiguous:
+            unreadable.append({"repo": key[0], "number": key[1],
+                               "reason": "ambiguous dispatches at the same time"})
+            newest.pop(key, None)
+        recs = [row[1] for key, row in newest.items() if key not in ambiguous]
+        if not recs:
+            raise CannotRun("no rankable dispatch records; skipping review retries")
+        flagged = []
         counts = {"answered": 0, "young": 0, "superseded": 0}
         for rec in recs:
             repo, num = rec.get("repo"), rec.get("number")
@@ -186,11 +231,11 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
                 unreadable.append({"repo": repo, "number": num, "reason": str(e) or type(e).__name__})
                 continue
             if state == "DROPPED":
-                flagged.append({"repo": repo, "number": num, "head": rec["head"].lower()[:8],
+                flagged.append({"repo": repo, "number": num, "head": rec["head"].lower(),
                                 "pane": rec.get("pane"), "age_minutes": age})
             else:
                 counts[state] += 1
-        if len(unreadable) == len(recs):
+        if not any(counts.values()) and not flagged:
             raise CannotRun("every dispatch record was unreadable")
     except CannotRun as e:
         err.write("grade-drop: %s\n" % e)

@@ -350,7 +350,9 @@ still exits 2.
 
 ## Dropped grades (ORD-2013 C)
 
-`scripts/watcher/grade-drop --dispatches FILE` flags a grade dispatch with no verdict at the dispatched head after more than 15 minutes. It is read only, makes no model call, and reuses the verdict parser in `pr-stall`. Records are `{repo, number, head, dispatched_at, pane}`. A moved head or a closed PR is `superseded`, never flagged. Tests: `python3 scripts/watcher/test_grade_drop.py`.
+`scripts/watcher/grade-drop --dispatches FILE` flags a grade dispatch with no qualifying verdict at the dispatched head after more than 15 minutes. It is read only, makes no model call, and reuses the verdict parser in `pr-stall`. Each record binds `{repo, number, head, dispatched_at, pane}` plus distinct author, proposer and reviewer session IDs and GitHub logins. The head is the full 40-character SHA. A qualifying comment must come from the assigned reviewer account, name the exact head and carry the matching `Reviewer-ID` correlation marker. The GitHub author is the platform-authenticated identity; the marker and session IDs are not independent proof by themselves. A same-head `NEEDS_WORK` remains actionable across a later redispatch. A moved head or a closed PR is `superseded`, never flagged. Tests: `python3 -m unittest scripts.watcher.test_grade_drop scripts.watcher.test_pr_stall`.
+
+`scripts/watcher/pr-stall` accepts the same records through `--dispatches FILE`. Without a matching, valid reviewer-dispatch record, it returns `REVIEWER_IDENTITY_BLOCKED` in `blocked`, never in the grader queue. A reviewer account that matches the author or proposer is also blocked; it must not trigger repeat dispatches. Older malformed dispatch rows are ignored only when a newer, timestamped row exists; unrankable or newest malformed rows remain unreadable. A same-head `NEEDS_WORK` remains actionable across a later redispatch. The current role files tell coordinators not to re-dispatch blocked rows. The dispatch producer and durable record source are still not implemented, so this gate is fail-closed and not yet operationally complete.
 
 ## Credit
 

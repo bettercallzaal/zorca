@@ -9,7 +9,8 @@ writes no file, sends nothing, comments on nothing and never prints a comment
 body.
 
 Non-allowed states (flagged when older than --minutes, default 60):
-  WAITING_ON_GRADE     not a draft, and no verdict comment on the PR.
+  WAITING_ON_GRADE     a valid independent reviewer dispatch exists, but no
+                       qualifying verdict is recorded.
   NEEDS_REGRADE        the latest verdict names a head sha that is not the PR's
                        current head, or names no sha at all.
   NEEDS_WORK_NO_MOVE   the latest verdict is NEEDS_WORK at the current head and
@@ -22,6 +23,10 @@ Non-allowed states (flagged when older than --minutes, default 60):
                        verdict, owner builder. A CLEAN with checks still pending
                        is not flagged yet, and a CLEAN is only ever handed to
                        Zaal with CI green.
+Blocked (never dispatched): REVIEWER_IDENTITY_BLOCKED when no authenticated,
+independent reviewer dispatch exists. This is returned in `blocked`, not in
+the grader's `flagged` queue. A self-declared Reviewer-ID marker is not proof
+of the commenter's identity.
 Allowed (never flagged): a draft; a title containing the word HOLD; a latest
 verdict of CLEAN at the current head, until it passes --clean-minutes.
 
@@ -52,14 +57,14 @@ Input: by default it runs, for each --owner (repeatable; default bettercallzaal
 and ZAODEVZ),
   gh search prs --owner <owner> --state open --json repository,number,title,isDraft,updatedAt --limit 200
 and per PR
-  gh pr view <n> --repo <owner/repo> --json headRefOid,isDraft,title,updatedAt,comments
+  gh pr view <n> --repo <owner/repo> --json headRefOid,isDraft,title,updatedAt,comments,author
 Every call has a timeout. --from-json FILE reads a list of PR objects instead
 (each with repo or repository, number, and the pr view fields); no network is
 touched. --now ISO_TIME overrides the clock.
 
 Output, JSON on stdout:
-  {"checked": N, "flagged": [{repo, number, title, state, age_minutes, head,
-   age_source, owner}], "unreadable": [{repo, number, reason}]}
+  {"checked": N, "flagged": [...], "blocked": [{repo, number, head, reason}],
+   "unreadable": [{repo, number, reason}]}
 
 Exit codes: 0 = nothing flagged. 1 = at least one flagged. 2 = could not run
 (gh missing, search failed, bad input), or every PR was unreadable, or no PR
@@ -84,13 +89,16 @@ NEEDS_REGRADE = "NEEDS_REGRADE"
 NEEDS_WORK_NO_MOVE = "NEEDS_WORK_NO_MOVE"
 CLEAN_WAITING_ON_ZAAL = "CLEAN_WAITING_ON_ZAAL"
 CLEAN_CI_RED = "CLEAN_CI_RED"
+REVIEWER_IDENTITY_BLOCKED = "REVIEWER_IDENTITY_BLOCKED"
 DEFAULT_CLEAN_MINUTES = 1440.0
 OWNERS = {WAITING_ON_GRADE: "grader", NEEDS_REGRADE: "grader",
           NEEDS_WORK_NO_MOVE: "builder", CLEAN_WAITING_ON_ZAAL: "zaal",
           CLEAN_CI_RED: "builder"}
+OWNERS[REVIEWER_IDENTITY_BLOCKED] = "blocked"
 
 _V = r"(CLEAN|NEEDS_WORK)"
 _SHA = r"([0-9a-fA-F]{7,40})"
+FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 VERDICT_PATTERNS = [
     # Seat evaluator verdict / re-verdict (read-only code review), head <sha>: **CLEAN**
     re.compile(r"^\s*Seat evaluator (?:re-)?verdict\b[^\n]*?\bhead\s+" + _SHA + r"\s*:\s*\**\s*" + _V + r"\b",
@@ -105,6 +113,10 @@ VERDICT_PATTERNS = [
 
 class CannotRun(Exception):
     """The run cannot give a trustworthy answer."""
+
+
+class ReviewerIdentityBlocked(ValueError):
+    """No platform-authenticated independent reviewer identity is available."""
 
 
 def parse_time(text):
@@ -136,16 +148,59 @@ def parse_verdict(body):
     return None
 
 
-def latest_verdict(comments):
-    """The newest verdict comment as (verdict, sha, time), or None."""
+def validate_dispatch(record, pr):
+    """Validate and return (full head, dispatch time) for one PR dispatch."""
+    head = record.get("head")
+    if not isinstance(head, str) or not FULL_SHA.fullmatch(head):
+        raise ValueError("dispatch head must be a full 40-character SHA")
+    fields = ("author_id", "proposer_id", "reviewer_id", "author_login",
+              "proposer_login", "reviewer_login")
+    if any(not isinstance(record.get(field), str) or not record[field].strip() for field in fields):
+        raise ReviewerIdentityBlocked("dispatch is missing reviewer identity evidence")
+    values = {field: record[field].strip() for field in fields}
+    if any(value.casefold() in {"unknown", "unmeasured", "none", "null", "n/a"}
+           for value in values.values()):
+        raise ReviewerIdentityBlocked("dispatch has unknown reviewer identity evidence")
+    if len({values[field].casefold() for field in ("author_id", "proposer_id", "reviewer_id")}) != 3:
+        raise ReviewerIdentityBlocked("author, proposer and reviewer session IDs are not distinct")
+    if values["reviewer_login"].casefold() in {
+            values["author_login"].casefold(), values["proposer_login"].casefold()}:
+        raise ReviewerIdentityBlocked("reviewer GitHub account matches author or proposer")
+    if record.get("repo") != repo_of(pr) or record.get("number") != pr.get("number"):
+        raise ValueError("dispatch does not match PR identity")
+    author = pr.get("author")
+    author_login = author.get("login") if isinstance(author, dict) else None
+    if not isinstance(author_login, str) or author_login.casefold() != values["author_login"].casefold():
+        raise ValueError("dispatch author does not match PR author")
+    dispatched_at = parse_time(record.get("dispatched_at"))
+    if dispatched_at is None:
+        raise ValueError("dispatch has no usable dispatched_at")
+    return head.lower(), dispatched_at
+
+
+def latest_verdict(comments, dispatch, dispatched_at):
+    """Newest exact-head verdict from the assigned reviewer after dispatch."""
     best = None
     for idx, c in enumerate(comments or []):
         if not isinstance(c, dict):
             continue
-        v = parse_verdict(c.get("body"))
+        author = c.get("author")
+        login = author.get("login") if isinstance(author, dict) else None
+        if not isinstance(login, str) or login.casefold() != dispatch["reviewer_login"].strip().casefold():
+            continue
+        body = c.get("body") or ""
+        first_line = body.splitlines()[0] if body.splitlines() else ""
+        v = parse_verdict(first_line)
         if v is None:
             continue
+        if not v[1] or not FULL_SHA.fullmatch(v[1]) or v[1].lower() != dispatch["head"].lower():
+            continue
+        marker = re.search(r"^Reviewer-ID:\s*(\S+)\s*$", body, re.MULTILINE | re.IGNORECASE)
+        if not marker or marker.group(1).casefold() != dispatch["reviewer_id"].strip().casefold():
+            continue
         t = parse_time(c.get("createdAt"))
+        if t is None or (t < dispatched_at and v[0] != "NEEDS_WORK"):
+            continue
         key = (t.timestamp() if t else float("-inf"), idx)
         if best is None or key >= best[0]:
             best = (key, v, t)
@@ -192,15 +247,33 @@ def classify(pr, now, minutes, clean_minutes=DEFAULT_CLEAN_MINUTES):
     if re.search(r"\bHOLD\b", title):
         return None
     head = pr.get("headRefOid")
-    if not isinstance(head, str) or not head:
-        raise ValueError("no head sha")
+    if not isinstance(head, str) or not FULL_SHA.fullmatch(head):
+        raise ValueError("PR head is not a full 40-character SHA")
     head = head.lower()
-    verdict = latest_verdict(pr.get("comments"))
-    if verdict is None:
+    author = pr.get("author")
+    author_login = author.get("login") if isinstance(author, dict) else None
+    if not isinstance(author_login, str) or not author_login:
+        raise ValueError("no PR author for independent-review check")
+    dispatch = pr.get("_dispatch")
+    dispatched_head = None
+    dispatched_at = None
+    if dispatch is not None:
+        dispatched_head, dispatched_at = validate_dispatch(dispatch, pr)
+        verdict = latest_verdict(pr.get("comments"), dispatch, dispatched_at)
+    else:
+        pushed, _ = head_pushed(pr)
+        age = int((now - pushed).total_seconds() / 60.0) if pushed else 0
+        return {"title": title[:TITLE_MAX], "state": REVIEWER_IDENTITY_BLOCKED,
+                "age_minutes": age, "head": head, "age_source": "updatedAt",
+                "owner": "blocked", "reason": "no authenticated reviewer dispatch for this head"}
+    if dispatch is not None and dispatched_head != head:
+        state = NEEDS_REGRADE
+        vtime = None
+    elif verdict is None:
         state = WAITING_ON_GRADE
     else:
         v, sha, vtime = verdict
-        if sha is None or not head.startswith(sha):
+        if sha is None or not FULL_SHA.fullmatch(sha) or head != sha.lower():
             state = NEEDS_REGRADE
         elif v == "CLEAN":
             ci = ci_state(pr)
@@ -220,7 +293,7 @@ def classify(pr, now, minutes, clean_minutes=DEFAULT_CLEAN_MINUTES):
     if not age > limit:
         return None
     return {"title": title[:TITLE_MAX], "state": state, "age_minutes": int(age),
-            "head": head[:8], "age_source": source, "owner": OWNERS[state]}
+            "head": head, "age_source": source, "owner": OWNERS[state]}
 
 
 def repo_of(obj):
@@ -275,7 +348,7 @@ def gather(owners, run, which):
             prs.append({"repo": repo, "number": num, "_error": "search row has no repo or number"})
             continue
         cmd = ["gh", "pr", "view", str(num), "--repo", repo, "--json",
-               "headRefOid,isDraft,title,updatedAt,comments,statusCheckRollup"]
+               "headRefOid,isDraft,title,updatedAt,comments,statusCheckRollup,author"]
         try:
             rc, out = run(cmd, VIEW_TIMEOUT)
             if rc != 0:
@@ -314,6 +387,8 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
     ap.add_argument("--clean-minutes", type=float, default=DEFAULT_CLEAN_MINUTES,
                     help="flag a CLEAN PR waiting on Zaal past this age (default %d)" % DEFAULT_CLEAN_MINUTES)
     ap.add_argument("--from-json", default=None, help="read a list of PR objects from this file instead of running gh")
+    ap.add_argument("--dispatches", default=None,
+                    help="JSON list of reviewer dispatch records; without a matching record no comment qualifies")
     ap.add_argument("--now", default=None, help="ISO time to use as the clock (for tests)")
     args = ap.parse_args(argv)
     try:
@@ -333,31 +408,61 @@ def main(argv=None, run=None, which=None, now=None, out=None, err=None):
                 raise CannotRun("--from-json must hold a list of PR objects")
         else:
             prs = gather(args.owner or DEFAULT_OWNERS, run, which)
+        if args.dispatches:
+            try:
+                with open(args.dispatches, encoding="utf-8") as f:
+                    dispatches = json.load(f)
+            except (OSError, ValueError) as e:
+                raise CannotRun("cannot read --dispatches: %s" % type(e).__name__)
+            if not isinstance(dispatches, list) or not all(isinstance(d, dict) for d in dispatches):
+                raise CannotRun("--dispatches must hold a list of dispatch records")
+        else:
+            dispatches = []
         if not prs:
             raise CannotRun("no open pull requests found; an empty result is not a clean bill")
-        flagged, unreadable = [], []
+        flagged, unreadable, blocked = [], [], []
         for pr in prs:
             repo, num = repo_of(pr), pr.get("number")
             if pr.get("_error") or not repo or not isinstance(num, int):
                 unreadable.append({"repo": repo, "number": num, "reason": pr.get("_error") or "no repo or number"})
                 continue
             try:
+                matches = [d for d in dispatches if d.get("repo") == repo and d.get("number") == num]
+                if matches:
+                    timed = [(parse_time(d.get("dispatched_at")), d) for d in matches]
+                    if any(t is None for t, _ in timed):
+                        raise ValueError("dispatch record has no usable dispatched_at")
+                    latest_time = max(t for t, _ in timed)
+                    latest = [d for t, d in timed if t == latest_time]
+                    if len(latest) > 1:
+                        raise ValueError("ambiguous dispatches at the same time")
+                    pr["_dispatch"] = latest[0]
                 res = classify(pr, clock, args.minutes, args.clean_minutes)
+            except ReviewerIdentityBlocked as e:
+                blocked.append({"repo": repo, "number": num, "head": pr.get("headRefOid"),
+                                "reason": str(e)})
+                continue
             except ValueError as e:
                 unreadable.append({"repo": repo, "number": num, "reason": str(e)})
                 continue
             if res:
                 res.update({"repo": repo, "number": num})
-                flagged.append({k: res[k] for k in ("repo", "number", "title", "state", "age_minutes",
-                                                    "head", "age_source", "owner")})
+                fields = ("repo", "number", "title", "state", "age_minutes", "head",
+                          "age_source", "owner", "reason")
+                row = {k: res[k] for k in fields if k in res}
+                if res["state"] == REVIEWER_IDENTITY_BLOCKED:
+                    blocked.append(row)
+                else:
+                    flagged.append(row)
         if len(unreadable) == len(prs):
             raise CannotRun("every pull request was unreadable")
     except CannotRun as e:
         err.write("pr-stall: %s\n" % e)
         return 2
-    json.dump({"checked": len(prs), "flagged": flagged, "unreadable": unreadable}, out)
+    json.dump({"checked": len(prs), "flagged": flagged, "blocked": blocked,
+               "unreadable": unreadable}, out)
     out.write("\n")
-    return 1 if flagged else 0
+    return 1 if flagged or blocked else 0
 
 
 if __name__ == "__main__":
