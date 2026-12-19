@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""merge-claim-check - when a Done row says a PR merged, did it merge, at the head it names?
+
+    merge-claim-check PAGE1.json [PAGE2.json ...] [--json] [--timeout 30] [--workers 4]
+
+WHY (ORD-2394, round 2). In the Agent orders Error Log, merge state is the most
+logged basic check done by hand (158 titles on Dec 14): "PR N merged" written
+before it merged, merged at a different head than the graded one, or never
+merged at all. Round 1 (done-proof-check, zorca PR 68) showed that most Done
+proofs are GitHub links; this reads the ones that claim a merge and asks GitHub.
+Its row reader and fail-closed rules are copied from done-proof-check.
+
+INPUT. Every page of a ROWS-MODE Agent orders query ({"results": [...],
+"has_more", "next_cursor"}), in order. Page 1 has no start_cursor; every later
+page carries the start_cursor it was asked with, equal to the page before's
+next_cursor. A partial set exits 2. LIMIT: a lone page carries no marker that it
+is page 1, so a later page saved alone with no start_cursor and has_more false
+reads as a whole one-page set. Save every page the query returns. SQL mode drops
+link targets, so it is not accepted as complete proof of anything.
+
+WHAT IS A MERGE CLAIM. A github.com pull link (owner/repo/pull/N) whose own
+stretch of its line says "merged". A PR's stretch is the text after its link up
+to the next link to a different PR or the next bare PR number ("#69", "PR 69"),
+at most 120 characters; the first state word
+there (merged, open, closed, draft) decides. Text before the link counts only
+when no other PR link and no other bare PR number comes earlier on the line.
+A "merged" that sits past another PR number ("pull/68; #69 merged", "#69
+merged; pull/68") is not credited to the link: that claim is AMBIGUOUS.
+A "merged" is ignored if negated ("not merged", "unmerged", "nothing merged", "never merged",
+"not yet merged", "before it merged", "until it merges", "merge is Zaal's").
+If the stretch names a sha after "at" or "head" (7 to 40 hex), that sha must
+be a prefix of the PR's head sha or its merge commit sha.
+
+VERDICT PER CLAIM (read only, through `gh api repos/O/R/pulls/N`):
+  CONFIRMED     GitHub says merged, and the named sha (if any) matches
+  NOT-MERGED    GitHub says the PR is open or closed without a merge
+  SHA-MISMATCH  merged, but at neither the head nor the merge commit named
+  AMBIGUOUS     the only "merged" near the link belongs past another PR number
+  UNKNOWN       gh could not read it (auth, rate limit, timeout): never CONFIRMED
+
+ROW VERDICT. The worst of its claims, in the order NOT-MERGED, SHA-MISMATCH,
+AMBIGUOUS, UNKNOWN, CONFIRMED. A row with no merge claim is NO-CLAIM and is not flagged.
+
+EXIT. 0 every claim CONFIRMED (or no claims). 1 at least one claim is NOT-MERGED,
+SHA-MISMATCH, AMBIGUOUS or UNKNOWN. 2 could not run: bad input, no rows, a partial row set.
+Report only: it changes no row and posts nothing.
+"""
+import argparse
+import concurrent.futures
+import json
+import re
+import subprocess
+import sys
+
+# the link ends at the PR number, a path (/files) or a fragment led by a letter
+# (#issuecomment-1), so "pull/68;#69" ends before ";#69"
+PULL = re.compile(r"https?://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)\b(?:/[\w./-]*)?(?:#[A-Za-z][\w-]*)?")
+MERGED = re.compile(r"\bmerged\b", re.I)
+NEGATION = re.compile(
+    r"(\bnot\s+(?:yet\s+)?|\bun|\bnothing\s+(?:was\s+|is\s+)?|\bnever\s+|\bbefore\s+(?:it\s+|they\s+)?|\bno\s+)$",
+    re.I)
+NOT_MERGED_LATER = re.compile(r"\bmerged\s+nothing\b", re.I)
+SHA_NEAR = re.compile(r"\b(?:at|head)\s+(?:sha\s+)?`?([0-9a-f]{7,40})\b")
+WINDOW = 120
+LINE_SPLIT = re.compile(r"<br\s*/?>|\n")
+ORDER = {"NOT-MERGED": 0, "SHA-MISMATCH": 1, "AMBIGUOUS": 2, "UNKNOWN": 3, "CONFIRMED": 4}
+# a bare PR number in text: "#69", "PR 69", "PR #69", or with its repo, "owner/repo#69"
+BARE_REF = re.compile(r"(?:(?<![\w./-])([\w.-]+/[\w.-]+)#|(?<![\w/])#|\bPR\s*#?\s*)(\d+)\b", re.I)
+TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})")
+
+
+def lines_of(result):
+    return [ln for ln in LINE_SPLIT.split(result or "") if ln.strip()]
+
+
+def merged_said(text):
+    """True if text says merged and the nearest 'merged' is not negated."""
+    for m in MERGED.finditer(text):
+        before = text[max(0, m.start() - 20):m.start()]
+        if NEGATION.search(before):
+            continue
+        if NOT_MERGED_LATER.match(text[m.start():]):
+            continue
+        return True
+    return False
+
+
+STATE_WORD = re.compile(r"\b(merged|open|opened|closed|draft)\b", re.I)
+
+
+def other_refs(text, repo, number):
+    """Bare PR references in text that are not this PR: another number, or the
+    same number in another repo ("other/repo#68" is not o/r#68)."""
+    return [m for m in BARE_REF.finditer(text)
+            if int(m.group(2)) != number or (m.group(1) and m.group(1).lower() != repo.lower())]
+
+
+def claims_in(result):
+    """[(repo, number, sha or None, the line, ambiguous)] for every merge claim in a Result.
+
+    Each PR owns the text after its link up to the next link to a different PR.
+    The text before its link counts only when no other PR link comes earlier on
+    the line, so "#496 MERGED, #497 OPEN" never makes #497 a merge claim.
+    The first state word after the link (merged, open, closed, draft) decides.
+    A bare PR number ("#69", "PR 69") also ends a PR's stretch. When the only
+    "merged" near a link sits past such a number, as in "pull/68; #69 merged", it
+    is not credited to the link: the claim is AMBIGUOUS, which is flagged.
+    """
+    out = []
+    for ln in lines_of(result):
+        ms = list(PULL.finditer(ln))
+        # group back-to-back matches of the same PR ([url](url) markdown gives two)
+        groups = []
+        for m in ms:
+            pr = (f"{m.group(1)}/{m.group(2)}", int(m.group(3)))
+            if groups and groups[-1][0] == pr and not ln[groups[-1][2]:m.start()].strip(" []()"):
+                groups[-1][2] = m.end()
+            else:
+                groups.append([pr, m.start(), m.end()])
+        for i, (pr, start, end) in enumerate(groups):
+            stop = groups[i + 1][1] if i + 1 < len(groups) else len(ln)
+            window = ln[end:min(stop, end + WINDOW)]
+            cut = other_refs(window, *pr)
+            after = window[:cut[0].start()] if cut else window
+            whole_before = ln[max(0, start - WINDOW):start] if i == 0 else ""
+            back = other_refs(whole_before, *pr)
+            before = "" if back else whole_before  # after "#69", the text is #69's
+            ambiguous = False
+            first = STATE_WORD.search(after)
+            if first:
+                said = first.group(1).lower() == "merged" and merged_said(after[:first.end() + 20])
+            else:
+                said = merged_said(before)
+                if not said and ((cut and merged_said(window)) or (back and merged_said(whole_before))):
+                    said = ambiguous = True
+            if not said:
+                continue
+            sha = None if ambiguous else (SHA_NEAR.search(after) or SHA_NEAR.search(before))
+            key = (pr[0], pr[1], sha.group(1) if sha else None, ln.strip(), ambiguous)
+            same = [c for c in out if c[:2] == key[:2]]
+            if any(c[2] and key[2] and (c[2].startswith(key[2]) or key[2].startswith(c[2])) for c in same) \
+                    or any(c[2] == key[2] for c in same):
+                continue
+            out.append(key)
+    return out
+
+
+def gh_pr(repo, number, timeout):
+    """(state dict or None, how). None means UNKNOWN: gh could not tell."""
+    try:
+        p = subprocess.run(
+            ["gh", "api", f"repos/{repo}/pulls/{number}", "--jq",
+             "{merged: .merged, state: .state, head: .head.sha, merge_commit: .merge_commit_sha, merged_at: .merged_at}"],
+            capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"gh could not run: {e.__class__.__name__}"
+    if p.returncode != 0:
+        err = (p.stderr or "").strip().splitlines()
+        how = "gh: " + (TOKEN.sub("[token]", err[0])[:120] if err else f"rc {p.returncode}")
+        if re.search(r"HTTP (404|410)\b", p.stderr or ""):
+            return {"missing": True}, how
+        return None, how
+    try:
+        return json.loads(p.stdout), "gh 200"
+    except ValueError:
+        return None, "gh: unreadable answer"
+
+
+def judge(sha, state):
+    """Claim verdict from the named sha (or None) and the gh state (or None)."""
+    if state is None:
+        return "UNKNOWN"
+    if state.get("missing") or not state.get("merged"):
+        return "NOT-MERGED"
+    if sha:
+        known = [s for s in (state.get("head"), state.get("merge_commit")) if s]
+        if not any(s.startswith(sha) for s in known):
+            return "SHA-MISMATCH"
+    return "CONFIRMED"
+
+
+PAGE_HINT = "pass every page of the query, in order, ending with the page that has no next_cursor"
+
+
+def load_rows(pages):
+    """Rows from one or more query pages, checked before anything is read (copied from
+    done-proof-check). Refuses a partial, out-of-order or overlapping page set and any
+    malformed row (ValueError)."""
+    if not pages:
+        raise ValueError("no pages")
+    rows, keys, cursors, prev = [], set(), set(), None
+    last = len(pages) - 1
+    for i, data in enumerate(pages):
+        if isinstance(data, list):
+            if last:
+                raise ValueError("a bare list of rows can only be the one page")
+            part, more, cur, start = data, False, None, None
+        elif isinstance(data, dict):
+            part = data.get("results")
+            more, cur, start = data.get("has_more"), data.get("next_cursor"), data.get("start_cursor")
+        else:
+            raise ValueError(f"page {i + 1} is not a JSON object")
+        if not isinstance(part, list):
+            raise ValueError(f"page {i + 1} has no 'results' list")
+        if i < last:
+            if more is not True or not isinstance(cur, str) or not cur:
+                raise ValueError(f"partial input: page {i + 1} of {len(pages)} does not say has_more "
+                                 f"with a next_cursor; {PAGE_HINT}")
+            if cur in cursors:
+                raise ValueError(f"partial input: page {i + 1} repeats cursor {cur!r}; {PAGE_HINT}")
+            cursors.add(cur)
+        elif more or cur:
+            raise ValueError(f"partial input: the last page says has_more or next_cursor; {PAGE_HINT}")
+        if i == 0 and start is not None:
+            raise ValueError(f"partial input: page 1 starts at {start!r}, so the first page is missing; {PAGE_HINT}")
+        if i > 0 and not isinstance(start, str):
+            raise ValueError(f"partial input: page {i + 1} has no start_cursor, so it cannot be shown to follow "
+                             f"page {i}; save each later page with the start_cursor it was asked with")
+        if start is not None and start != prev:
+            raise ValueError(f"partial input: page {i + 1} starts at {start!r}, "
+                             f"but the page before it stopped at {prev!r}; {PAGE_HINT}")
+        prev = cur
+        for j, r in enumerate(part):
+            where = f"page {i + 1} row {j + 1}"
+            if not isinstance(r, dict):
+                raise ValueError(f"{where} is not a row object")
+            if r.get("Result") is not None and not isinstance(r.get("Result"), str):
+                raise ValueError(f"{where}: Result is not text")
+            key = r.get("Order ID")
+            key = r.get("url") if key in (None, "") else key
+            if key in (None, "") or isinstance(key, (dict, list)):
+                raise ValueError(f"{where} has no Order ID or url")
+            key = str(key)
+            if key in keys:
+                raise ValueError(f"{where}: row {key} appears twice, so the pages overlap or repeat")
+            keys.add(key)
+            rows.append(r)
+    return rows
+
+
+def check(rows, reader=None, workers=4, timeout=30):
+    reader = reader or gh_pr  # looked up at call time, so tests can swap it
+    per_row = [(r, claims_in(r.get("Result"))) for r in rows]
+    prs = sorted({(c[0], c[1]) for _, cs in per_row for c in cs if not c[4]})
+    states = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = {ex.submit(reader, repo, n, timeout): (repo, n) for repo, n in prs}
+        for f in concurrent.futures.as_completed(futs):
+            states[futs[f]] = f.result()
+    out = []
+    for r, cs in per_row:
+        items = []
+        for repo, n, sha, line, ambiguous in cs:
+            if ambiguous:
+                state, how = None, "the 'merged' sits past another PR number, so it is not credited here"
+                verdict = "AMBIGUOUS"
+            else:
+                state, how = states[(repo, n)]
+                verdict = judge(sha, state)
+            items.append({"pr": f"{repo}#{n}", "sha": sha, "verdict": verdict, "how": how,
+                          "merged_at": (state or {}).get("merged_at"), "head": (state or {}).get("head")})
+        verdict = min((i["verdict"] for i in items), key=ORDER.get) if items else "NO-CLAIM"
+        out.append({"order": str(r.get("Order ID") or r.get("url") or "?"), "verdict": verdict, "claims": items})
+    return out
+
+
+def report(results):
+    rank = {**ORDER, "NO-CLAIM": 4}
+    counts = {k: 0 for k in rank}
+    lines = []
+    for x in sorted(results, key=lambda x: (rank[x["verdict"]], x["order"])):
+        counts[x["verdict"]] += 1
+        if x["verdict"] == "NO-CLAIM":
+            continue
+        detail = "; ".join(
+            f"{c['pr']} {c['verdict']}" + (f" (named {c['sha']}, head {(c['head'] or '?')[:12]})" if c["sha"] else "")
+            + ("" if c["verdict"] == "CONFIRMED" else f" [{c['how']}]")
+            for c in x["claims"])
+        lines.append(f"{x['verdict']:<13} ORD-{x['order']}  {detail}")
+    n_claims = sum(len(x["claims"]) for x in results)
+    lines.append("TOTAL: " + ", ".join(f"{counts[k]} {k}" for k in rank)
+                 + f" of {len(results)} rows ({n_claims} merge claims)")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("rows", nargs="+", help="JSON page(s) from a rows-mode Agent orders query, in order, or - for stdin")
+    ap.add_argument("--json", action="store_true", help="print the per-row results as JSON")
+    ap.add_argument("--timeout", type=float, default=30)
+    ap.add_argument("--workers", type=int, default=4)
+    a = ap.parse_args(argv)
+    try:
+        pages = []
+        for f in a.rows:
+            if f == "-":
+                pages.append(json.loads(sys.stdin.read()))
+            else:
+                with open(f, encoding="utf-8") as fh:
+                    pages.append(json.loads(fh.read()))
+        rows = load_rows(pages)
+    except (OSError, ValueError) as e:
+        print(f"merge-claim-check: could not read rows: {e}", file=sys.stderr)
+        return 2
+    if not rows:
+        print("merge-claim-check: UNKNOWN: 0 rows in the input, nothing was checked", file=sys.stderr)
+        return 2
+    results = check(rows, workers=a.workers, timeout=a.timeout)
+    print(json.dumps(results, indent=1) if a.json else report(results))
+    bad = any(c["verdict"] != "CONFIRMED" for x in results for c in x["claims"])
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
