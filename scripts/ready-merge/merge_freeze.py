@@ -19,12 +19,18 @@ FREEZE_FILE = os.path.expanduser("~/.zao/merge-freeze.txt")
 _OFF = re.compile(r"^OFF (\d{4}-\d{2}-\d{2}) (\S.*)$")
 
 
+def read_text(path):
+    """A small text file however Windows saved it: Notepad adds a BOM and PowerShell 5 writes UTF-16."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    return raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+
+
 def freeze_state(path=None):
     """(frozen, why). Fails closed."""
     path = path or FREEZE_FILE
     try:
-        with open(path, encoding="utf-8") as f:
-            lines = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+        lines = [ln.strip() for ln in read_text(path).splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
     except FileNotFoundError:
         return True, "merge freeze is on (no lift recorded in %s)" % path
     except (OSError, UnicodeDecodeError) as e:

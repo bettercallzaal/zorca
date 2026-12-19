@@ -18,6 +18,7 @@ import argparse
 import importlib.machinery
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 
@@ -65,16 +66,20 @@ class HoldReadError(Exception):
 
 def read_holds(cli, path=None):
     """Holds from --hold plus the optional hold file. A MISSING file is fine; any other read
-    problem raises HoldReadError so a hold is never silently dropped."""
+    problem, or an entry that is not OWNER/REPO#N and so would match no PR, raises
+    HoldReadError so a hold is never silently dropped."""
     path = path or HOLD_FILE
     holds = {h.strip().lower() for h in cli}
     try:
-        with open(path, encoding="utf-8") as f:
-            holds |= {ln.strip().lower() for ln in f if ln.strip() and not ln.startswith("#")}
+        holds |= {ln.strip().lower() for ln in merge_freeze.read_text(path).splitlines()
+                  if ln.strip() and not ln.lstrip().startswith("#")}
     except FileNotFoundError:
         pass
     except (OSError, UnicodeDecodeError) as e:
         raise HoldReadError("cannot read hold file %s: %s" % (path, e))
+    bad = sorted(h for h in holds if not re.match(r"[\w.-]+/[\w.-]+#[1-9][0-9]*$", h, re.A))
+    if bad:
+        raise HoldReadError("hold entry %a is not OWNER/REPO#N" % bad[0][:60])
     return holds
 
 

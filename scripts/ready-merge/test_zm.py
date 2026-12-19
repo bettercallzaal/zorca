@@ -253,12 +253,29 @@ class Holds(Base):
                            ({"labels": [{"name": "Hold"}]}, "held by a label"),
                            ({"labels": [{"name": "do-not-merge"}]}, "held by a label"),
                            ({"body": "Author lane: desktop\nWaits on: #12\n"}, "waits on #12"),
+                           ({"latestReviews": [{"state": "CHANGES_REQUESTED"}]}, "review asks for changes"),
                            ({"state": "CLOSED"}, "not open")):
             with self.subTest(**kw):
                 self.skipped(FakeGitHub([pr(**kw)]), reason)
 
+    def test_holds_written_other_ways(self):
+        for title in ("feat: x [HOLD]", "fix: thing (WIP)", "feat: x - on hold", "[do-not-merge] x", "DO-NOT-MERGE x",
+                      "feat: HOLD until Monday", "x (hold for art)", "x - hold"):
+            with self.subTest(title=title):
+                self.skipped(FakeGitHub([pr(title=title)]), "held by its title")
+        for label in ("status: hold", "needs-hold", "do_not_merge", "on_hold", "status/blocked"):
+            with self.subTest(label=label):
+                self.skipped(FakeGitHub([pr(labels=[{"name": label}])]), "held by a label")
+        for line in ("Waits on: None yet, #5 merging", "Waits on: nothing but #5", "Waits on #5", "- Depends on #5",
+                     "**Waits on:** Zaal", "Blocked by: o/r#5", "This one depends on #5 first.",
+                     "Waits on: none\nDepends on #5"):
+            with self.subTest(line=line):
+                self.skipped(FakeGitHub([pr(body="Author lane: desktop\n" + line + "\n")]), "waits on ")
+
     def test_control_words_that_are_not_holds(self):
-        for kw in ({"title": "Household page"}, {"body": "Author lane: desktop\nWaits on: none\n"}):
+        for kw in ({"title": "Household page"}, {"title": "Docs: hold music notes"}, {"labels": [{"name": "unblocked"}]},
+                   {"latestReviews": [{"state": "APPROVED"}]},
+                   {"body": "Author lane: desktop\nWaits on: none\n"}, {"body": "Author lane: desktop\n**Waits on:** Nothing.\n"}):
             with self.subTest(**kw):
                 self.zm(FakeGitHub([pr(**kw)]))
                 self.assertEqual(len(self.runner.merges()), 1)
@@ -271,11 +288,22 @@ class Holds(Base):
         self.assertIn("on the hold list", out)
         self.assertEqual(self.runner.merges(), [])
 
+    def test_hold_and_freeze_files_saved_by_windows_tools(self):
+        for enc in ("utf-8-sig", "utf-16"):
+            with self.subTest(enc=enc):
+                for path, text in ((self.batch.HOLD_FILE, "  # held\r\no/r#1\r\n"), (self.freeze_file, "OFF 2026-12-18 ok\r\n")):
+                    with open(path, "wb") as f:
+                        f.write(text.encode(enc))
+                _, out = self.zm(FakeGitHub([pr(), pr(number=2)]))
+                self.assertIn("SKIP   o/r#1  on the hold list", out)
+                self.assertEqual([c[2] for c in self.runner.merges()], ["2"])
+
     def test_missing_or_malformed_hold_list_stops_everything(self):
-        self.write(self.batch.HOLD_FILE, "o/r#9 waiting on art\n")
-        rc, out = self.zm(FakeGitHub([pr()]))
-        self.assertEqual((rc, self.runner.calls), (2, []))
-        self.assertIn("is not OWNER/REPO#N", out)
+        for entry in ("o/r#9 waiting on art\n", "o/r#01\n"):
+            self.write(self.batch.HOLD_FILE, entry)
+            rc, out = self.zm(FakeGitHub([pr()]))
+            self.assertEqual((rc, self.runner.calls), (2, []))
+            self.assertIn("is not OWNER/REPO#N", out)
         os.remove(self.batch.HOLD_FILE)
         rc, out = self.zm(FakeGitHub([pr()]))
         self.assertEqual((rc, self.runner.calls), (2, []))
@@ -301,6 +329,15 @@ class Verdicts(Base):
             for comments in ([bad, verdict()], [verdict(), bad]):
                 with self.subTest(bad=bad[1][:40], first=comments[0] is bad):
                     self.verdicts(comments, "NEEDS_WORK at this head")
+
+    def test_needs_work_that_names_no_head_blocks_until_a_newer_clean(self):
+        for bad in (("ZAODEVZ", "Neon review: **NEEDS_WORK** - two blockers"), ("x", "Reviewer: changes needed"),
+                    (ME, "Neon looked at this\n\n**NEEDS_WORK**\n- one"), (ME, "NEEDS_WORK\n\nhead " + H)):
+            with self.subTest(bad=bad[1][:40]):
+                self.verdicts([verdict(), bad], "NEEDS_WORK at this head")
+        self.verdicts([(ME, "NEEDS_WORK\n\nhead " + H), verdict()], "NEEDS_WORK at this head")
+        self.zm(FakeGitHub([pr()], {1: [("x", "Reviewer: changes needed"), verdict()]}))
+        self.assertEqual(len(self.runner.merges()), 1)
 
     def test_control_old_head_needs_work_and_a_clean_that_mentions_it_do_not_block(self):
         self.zm(FakeGitHub([pr()], {1: [verdict("NEEDS_WORK", head=H2),
@@ -372,6 +409,7 @@ class Checker(Base):
 
     def test_order_without_a_named_checker(self):
         self.skipped(FakeGitHub([pr(title="Tidy (ORD-12)")]), "no 'Checker:' line")
+        self.skipped(FakeGitHub([pr(headRefName="desktop/ord12-tidy")]), "no 'Checker:' line")
         self.skipped(FakeGitHub([pr(title="Tidy (ORD-12)", body="Author lane: desktop\nChecker: none\n")]), "names nobody")
 
     def test_accepted_and_zaal(self):

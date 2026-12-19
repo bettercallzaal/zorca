@@ -12,14 +12,15 @@ is read by zao-merge-ready and zao-merge themselves, so the tools cannot disagre
 
 A PR is READY only when every line below is true. Anything missing, malformed or unreadable
 skips it, and every reason is printed.
-  open         not a draft, no HOLD/WIP/DO NOT MERGE title, no hold label, no "Waits on:" line
+  open         not a draft, no HOLD/WIP/DO NOT MERGE title, no hold label, no "Waits on" or
+               "Depends on" line, no GitHub review asking for changes
   hold list    not in ~/.zao/ready-hold.txt. A missing file or a line that is not OWNER/REPO#N
                stops the whole merge, so a hold is never silently dropped
   verdict      newest verdict is the exact form, CLEAN, at the full current head, and no grader
-               has said NEEDS_WORK at that head
+               has said NEEDS_WORK at that head, or after that CLEAN without naming a head
   independent  the PR names "Author lane:", the verdict names "Grading lane:", and they differ
   two grades   auth, money, onchain or Respect changes need CLEAN from two different models
-  checker      a PR that names an order carries "Checker: <name>". Zaal's own acceptance is his y.
+  checker      a PR that names an order (title, body or branch) carries "Checker: <name>". Zaal's own acceptance is his y.
                Any other checker comments: Checker acceptance (<name>), head <40 hex>: **ACCEPTED**
   checks       every check finished and passed. A repo with no workflows shows NO CI
   mergeable    GitHub says MERGEABLE and not BLOCKED, BEHIND, DIRTY or UNSTABLE
@@ -51,15 +52,21 @@ import merge_freeze  # noqa: E402
 OWNERS = ("bettercallzaal", "ZAODEVZ")
 SEARCH_LIMIT = 1000
 PR_FIELDS = ("number,title,url,state,isDraft,headRefOid,mergeable,mergeStateStatus,"
-             "labels,body,statusCheckRollup,files,changedFiles")
+             "labels,body,headRefName,latestReviews,statusCheckRollup,files,changedFiles")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
-_HOLD_KEY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+$")
-_HOLD_TITLE = re.compile(r"^\W*(?:HOLD|WIP|ON HOLD)\b|\bDO NOT MERGE\b", re.I)
-_WAITS = re.compile(r"(?mi)^[ \t>*_]*Waits on[*_]*:[ \t*_]*(?!none\b|nothing\b)(\S[^\n]*)")
-_ORDER = re.compile(r"\bORD-\d+\b", re.I)
+# Holds are read loosely: a false hit costs one skip with its reason, a miss merges a held PR.
+_HOLD_TITLE = re.compile(r"(?:^|[\[({])\W*(?:hold|wip)\b|\b(?:hold|wip)\W*$|\b(?-i:HOLD|WIP)\b|"
+                         r"\bon[ _-]hold\b|\bdo[ _-]?not[ _-]?merge\b", re.I)
+_HOLD_LABEL = re.compile(r"\b(?:hold|wip|blocked)\b|\bdo ?not ?merge\b")
+_WAIT_WORDS = r"(?:waits|waiting|depends|blocked) (?:on|by)\b[*_]*:?"
+_WAITS = re.compile(r"(?mi)^[ \t>*_+-]*" + _WAIT_WORDS + r"[ \t*_]*(\S[^\n]*)")
+_WAITS_REF = re.compile(r"(?i)\b" + _WAIT_WORDS + r"[ \t*_]*((?:PR |[\w./-]*#|https?://)[^\n]*)")
+_NO_WAIT = re.compile(r"(?:none|nothing|n/a)[ \t.*_]*$", re.I)
+_ORDER = re.compile(r"(?<![A-Za-z0-9])ORD-?\d+", re.I)
 _CHECKER = re.compile(r"(?mi)^[ \t>*_]*Checker[*_]*:[ \t*_]*([^\n]*?)[ \t.*_]*$")
 _ACCEPT = re.compile(r"^Checker acceptance \(([^)\n]+)\), head ([0-9a-f]{40}): \*\*(ACCEPTED|REJECTED)\*\*")
 _NEG = re.compile(r"\b(?:NEEDS[_ -]WORK|CHANGES[_ -](?:NEEDED|REQUESTED))\b", re.I)
+_NEG_LINE = re.compile(r"^\W*(?:verdict\W*)?" + _NEG.pattern, re.I)
 _HEX = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 _MODELS = (("codex", re.compile(r"\b(?:codex|gpt)", re.I)),
            ("claude", re.compile(r"\b(?:claude|opus|sonnet|haiku|fable)\b", re.I)),
@@ -151,17 +158,33 @@ def first_line(body):
     return next((ln.strip() for ln in (body or "").splitlines() if ln.strip()), "")
 
 
+def waits_on(body):
+    """What the PR says it waits on, or None. Only a bare "none" or "nothing" clears the line."""
+    found = [m.group(1).strip() for rx in (_WAITS, _WAITS_REF) for m in rx.finditer(body or "")]
+    return next((f for f in found if not _NO_WAIT.match(f)), None)
+
+
 def needs_work_at(gate, head, comments):
-    """The first line of any comment that says NEEDS_WORK at this head, in any form and from anyone.
-    A loose read is safe here: it can only block."""
+    """The line of any comment that says NEEDS_WORK at this head, in any form and from anyone. One that names
+    no head blocks when it is newer than the newest CLEAN. A loose read is safe here: it can only block."""
+    unnamed = None
     for _login, body in comments:
-        line = first_line(body)
         m = gate.VERDICT_LINE.match((body or "").lstrip()[:400])
-        if m and m.group(2) == "CLEAN":
-            continue  # a CLEAN re-verdict may name the earlier NEEDS_WORK
-        if _NEG.search(line) and any(head.startswith(h.lower()) for h in _HEX.findall(line)):
+        if m and m.group(2) == "CLEAN":  # a CLEAN re-verdict may name the earlier NEEDS_WORK
+            if _login == gate.VERDICT_LOGIN and m.group(1) == head:
+                unnamed = None
+            continue
+        line = first_line(body)
+        if not _NEG.search(line):
+            line = next((ln.strip() for ln in (body or "").splitlines() if _NEG_LINE.match(ln)), None)
+        if not line:
+            continue
+        shas = _HEX.findall(line)
+        if any(head.startswith(h.lower()) for h in shas or _HEX.findall(body)):
             return line
-    return None
+        if not shas:
+            unnamed = line
+    return unnamed
 
 
 def clean_models(gate, head, comments):
@@ -201,7 +224,7 @@ def check_checker(gate, pr, head, comments):
     body = pr.get("body") or ""
     named = _CHECKER.findall(body)
     if not named:
-        if _ORDER.search((pr.get("title") or "") + "\n" + body):
+        if _ORDER.search("\n".join((pr.get("title") or "", pr.get("headRefName") or "", body))):
             return False, "names an order but has no 'Checker:' line, so the checker is unknown"
         return True, "no checker"
     if len(named) > 1:
@@ -250,12 +273,14 @@ def evaluate(gh, gate, ready, repo, number, holds):
             why.append("on the hold list")
         if _HOLD_TITLE.search(title):
             why.append("held by its title")
-        labels = [(lb.get("name") or "").strip().lower() for lb in pr.get("labels") or []]
-        if any(re.match(r"(?:on[ -])?hold\b|do[ -]not[ -]merge\b|wip\b|blocked\b", lb) for lb in labels):
+        labels = [re.sub(r"[_-]", " ", lb.get("name") or "").lower() for lb in pr.get("labels") or []]
+        if any(_HOLD_LABEL.search(lb) for lb in labels):
             why.append("held by a label")
-        m = _WAITS.search(pr.get("body") or "")
-        if m:
-            why.append("waits on %s" % m.group(1).strip()[:60])
+        waits = waits_on(pr.get("body"))
+        if waits:
+            why.append("waits on %s" % waits[:60])
+        if any(r.get("state") == "CHANGES_REQUESTED" for r in pr.get("latestReviews") or []):
+            why.append("a GitHub review asks for changes")
 
         comments = gh.comments(repo, number)
         word, detail = ready.judge(gate, head, comments)
@@ -330,15 +355,10 @@ def agent_session(batch):
 
 
 def read_holds(batch, cli, need_file):
-    """Holds, or batch.HoldReadError. Every entry must be OWNER/REPO#N: a line such as 'o/r#3 waiting' would
-    otherwise match no PR and drop the hold without a word."""
+    """Holds, or batch.HoldReadError. A real merge also needs the hold file to exist."""
     if need_file and not os.path.exists(batch.HOLD_FILE):
         raise batch.HoldReadError("there is no hold list at %s; create it, empty if nothing is held" % batch.HOLD_FILE)
-    holds = batch.read_holds(cli)
-    bad = sorted(h for h in holds if not _HOLD_KEY.match(h))
-    if bad:
-        raise batch.HoldReadError("hold entry %r is not OWNER/REPO#N" % bad[0])
-    return holds
+    return batch.read_holds(cli)
 
 
 def merge(args, deps=None):
@@ -362,7 +382,8 @@ def merge(args, deps=None):
                   "--dry-run works here.", file=sys.stderr)
             return 2
         if not (d.get("tty") or sys.stdin.isatty)():
-            print("zm: REFUSED, no real terminal to ask for your y.", file=sys.stderr)
+            print("zm: REFUSED, no real terminal to ask for your y. "
+                  "In Git Bash on Windows, use PowerShell or start the line with winpty.", file=sys.stderr)
             return 2
     try:
         holds = read_holds(batch, args.hold, need_file=not args.dry_run)
@@ -446,7 +467,11 @@ def main(argv=None, deps=None):
     m.add_argument("--dry-run", action="store_true", help="list and explain only")
     m.add_argument("--repo", action="append", default=[], metavar="OWNER/REPO")
     m.add_argument("--hold", action="append", default=[], metavar="OWNER/REPO#N")
-    return merge(ap.parse_args(argv), deps)
+    args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):  # a PR title may hold a character a Windows console cannot print
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    return merge(args, deps)
 
 
 if __name__ == "__main__":
