@@ -39,6 +39,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import merge_freeze  # noqa: E402
 import verdict_parser as vp  # noqa: E402
 
 DEFAULT_DASHBOARD_URL = "http://100.81.77.87:8787/api/state"
@@ -223,7 +224,8 @@ def run_batch(
         emit(f"  [{idx}/{len(passing)}] MERGING        {e['repo']}#{e['number']} [{e['head'][:8]}]...")
         extra = [a for a in e["extra_args"] if a != "--no-wait-main"]
         cmd = [zao_merge_bin, e["repo"], str(e["number"]), "--head", e["head"], *extra, "--no-wait-main"]
-        rc, out, err = runner(cmd, timeout=240)
+        frozen, why = merge_freeze.freeze_state()  # read again each time: the freeze may go back on mid-run
+        rc, out, err = (2, "", f"REFUSED: {why}") if frozen else runner(cmd, timeout=240)
         if rc != 0:
             err_msg = (out + "\n" + err).strip()[:300]
             results["merged"].append({**e, "merged": False, "error": err_msg})
@@ -357,6 +359,12 @@ def main(argv=None):
     ap.add_argument("--max-workers", type=int, default=5)
     ap.add_argument("--json", dest="as_json", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.execute:
+        frozen, why = merge_freeze.freeze_state()
+        if frozen:
+            print(f"zao-merge-go: REFUSED, {why}. Nothing was merged.", file=sys.stderr)
+            return 2
 
     if args.from_dashboard:
         entries = load_entries_from_dashboard(args.url)

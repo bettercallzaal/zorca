@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import os
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -82,6 +83,17 @@ class Tier1AutoMergeTests(unittest.TestCase):
         ok, _, _ = t1.evaluate_candidate("bettercallzaal/zao-vault", make_pr(15), runner=fake_runner)
         self.assertTrue(ok)
 
+    def setUp(self):
+        """A lift for this test only; the real freeze file is never read."""
+        fz = t1.merge_freeze
+        self.addCleanup(setattr, fz, "FREEZE_FILE", fz.FREEZE_FILE)
+        fz.FREEZE_FILE = os.path.join(tempfile.mkdtemp(), "freeze.txt")
+        self.freeze("OFF 2026-12-18 test lift\n")
+
+    def freeze(self, text):
+        with open(t1.merge_freeze.FREEZE_FILE, "w", encoding="utf-8") as f:
+            f.write(text)
+
     def test_never_executes_without_both_execute_flag_and_env_arming(self):
         merge_calls = []
 
@@ -110,6 +122,12 @@ class Tier1AutoMergeTests(unittest.TestCase):
         rep3 = t1.run_tier1_sweep(execute=True, env={"ZAO_MERGE_TIER1": "1"}, list_fn=fake_list, runner=fake_runner)
         self.assertEqual(len(rep3["merged"]), 1)
         self.assertEqual(merge_calls, [["zao-merge", "bettercallzaal/zao-vault", "15", "--head", H1, "--tier1"]])
+
+        # 4. The freeze goes back on mid-run => no further merge call
+        self.freeze("ON\n")
+        rep4 = t1.run_tier1_sweep(execute=True, env={"ZAO_MERGE_TIER1": "1"}, list_fn=fake_list, runner=fake_runner)
+        self.assertEqual((len(merge_calls), rep4["merged"]), (1, []))
+        self.assertIn("merge freeze is on", rep4["refused_by_tier1"][0]["output"])
 
 
 if __name__ == "__main__":

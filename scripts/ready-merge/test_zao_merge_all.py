@@ -55,6 +55,17 @@ def run(argv, go, agent=lambda: False):
 class T(unittest.TestCase):
     def setUp(self):
         MA.HOLD_FILE = os.path.join(tempfile.mkdtemp(), "none.txt")
+        MA.merge_freeze.FREEZE_FILE = os.path.join(tempfile.mkdtemp(), "freeze.txt")
+        with open(MA.merge_freeze.FREEZE_FILE, "w") as f:
+            f.write("OFF 2026-12-18 test lift\n")
+
+    def test_freeze_refuses_a_real_run_and_still_allows_a_dry_run(self):
+        os.remove(MA.merge_freeze.FREEZE_FILE)
+        go = FakeGo([E(1, H1)])
+        rc, _, err = run([], go)
+        self.assertEqual((rc, go.calls), (2, []))
+        self.assertIn("freeze is on", err)
+        self.assertEqual(run(["--dry-run"], go)[0], 0)
 
     def test_agent_session_is_refused_and_touches_nothing(self):
         go = FakeGo([E(1, H1)])
@@ -97,6 +108,8 @@ class T(unittest.TestCase):
 
     def test_in_agent_session_sees_env_marker_and_ancestor(self):
         self.assertTrue(MA.in_agent_session(env={"CLAUDECODE": "1"}))
+        self.assertTrue(MA.in_agent_session(env={"CODEX_THREAD_ID": "x"}, ps=lambda pid: ["1", "login"]))
+        self.assertTrue(MA.in_agent_session(env={}, ps=lambda pid: ["1", "Codex.exe"]))
         chain = {os.getppid(): ["50", "zsh"], 50: ["1", "/x/claude"]}
         self.assertTrue(MA.in_agent_session(env={}, ps=lambda pid: chain[pid]))
         chain2 = {os.getppid(): ["50", "zsh"], 50: ["1", "login"]}

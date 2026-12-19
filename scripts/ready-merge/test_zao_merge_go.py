@@ -35,6 +35,34 @@ zmg = None
 
 
 class ZaoMergeGoTests(unittest.TestCase):
+    def setUp(self):
+        """A lift for this test only; the real freeze file is never read."""
+        fz = zmg.merge_freeze
+        self.addCleanup(setattr, fz, "FREEZE_FILE", fz.FREEZE_FILE)
+        fz.FREEZE_FILE = os.path.join(tempfile.mkdtemp(), "freeze.txt")
+        self.freeze("OFF 2026-12-18 test lift\n")
+
+    def freeze(self, text):
+        with open(zmg.merge_freeze.FREEZE_FILE, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_freeze_put_back_mid_run_stops_the_next_merge(self):
+        merges = []
+
+        def fake_runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if cmd[0] == "zao-merge" and "--verify-main-only" not in cmd:
+                merges.append(cmd[2])
+                self.freeze("ON\n")
+            return 0, "MAIN-GREEN", ""
+        entries = [{"repo": "o/r", "number": n, "head": H1, "extra_args": []} for n in (1, 2)]
+        res = zmg.run_batch(entries, execute=True, runner=fake_runner, meta_fn=lambda *a, **k: (M1, ""))
+        self.assertEqual(merges, ["1"])
+        self.assertEqual([m["merged"] for m in res["merged"]], [True, False])
+        self.assertIn("merge freeze is on", res["merged"][1]["error"])
+        self.assertEqual(res["exit_code"], 1)
+
     def test_parse_batch_lines_all_formats_and_rejects_short_sha(self):
         a = zmg.parse_batch_line(f"bettercallzaal/DJ-ZAO 113 {H1}")
         self.assertEqual(a, {"repo": "bettercallzaal/DJ-ZAO", "number": 113, "head": H1, "extra_args": []})

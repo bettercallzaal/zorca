@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""zm - one command for Zaal to merge every graded, green, ready PR (ORD-2492).
+
+    zm merge                 list every open PR in our repos, ask once, merge the ready ones on y
+    zm merge --dry-run       the same list and reasons; asks nothing, merges nothing
+    zm merge --repo O/R      only this repo (repeatable)
+    zm merge --hold O/R#N    hold this PR for this run (repeatable)
+
+It is a front end, not a second merge tool. It finds and judges PRs; zao-merge-go then runs
+zao-merge for each one (pinned head, every zao-merge gate, MAIN-GREEN afterwards). The verdict
+is read by zao-merge-ready and zao-merge themselves, so the tools cannot disagree.
+
+A PR is READY only when every line below is true. Anything missing, malformed or unreadable
+skips it, and every reason is printed.
+  open         not a draft, no HOLD/WIP/DO NOT MERGE title, no hold label, no hold, "Waits on"
+               or "Depends on" line in the text, no GitHub review asking for changes
+  hold list    not in ~/.zao/ready-hold.txt. A missing file or a line that is not OWNER/REPO#N
+               stops the whole merge, so a hold is never silently dropped
+  verdict      newest verdict is the exact form, CLEAN, at the full current head, and no grader
+               has said NEEDS_WORK at that head, or after that CLEAN without naming a head
+  independent  the PR names "Author lane:", the verdict names "Grading lane:", and they differ
+  two grades   auth, money, onchain or Respect changes need CLEAN from two different models
+  checker      a PR that names an order (title, body or branch) carries "Checker: <name>". Zaal's own acceptance is his y.
+               Any other checker comments: Checker acceptance (<name>), head <40 hex>: **ACCEPTED**
+  checks       every check finished and passed. A repo with no workflows shows NO CI
+  mergeable    GitHub says MERGEABLE and not BLOCKED, BEHIND, DIRTY or UNSTABLE
+
+Nothing merges while the freeze is on (merge_freeze.py), from an agent session, without a real
+terminal, or without one typed y. Right before each merge the PR is read and judged again, so a
+moved head, a new hold or a new NEEDS_WORK stops it.
+
+It cannot prove who wrote a comment: all lanes post from one GitHub account, so lane and checker
+names are what the comment says. A verdict that was never posted on the PR cannot be seen.
+
+Exit 0 done, 1 something was refused or failed while merging, 2 refused to run or could not read."""
+import argparse
+import concurrent.futures
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import merge_freeze  # noqa: E402
+
+OWNERS = ("bettercallzaal", "ZAODEVZ")
+SEARCH_LIMIT = 1000
+PR_FIELDS = ("number,title,url,state,isDraft,headRefOid,mergeable,mergeStateStatus,"
+             "labels,body,headRefName,latestReviews,statusCheckRollup,files,changedFiles")
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+# Holds are read loosely: a false hit costs one skip with its reason, a miss merges a held PR.
+# No pattern knows every wording, so the hold list stays the sure way to hold a PR.
+_STOP = (r"\b(?:do ?not|don'?t|never) ?(?:merge|land)\b|\bnot (?:for|to be) merg(?:e|ed|ing)\b|\bdnm\b|\bon hold\b|\bnot (?:yet )?ready\b|\bnot yet mergeable\b|"
+         r"\bneeds zaal\b|\bbefore (?:the )?merg(?:e|ing)\b|\bmerge (?:after|later)\b|"
+         # at the start of a part only: "flag a pane waiting on Zaal" is a feature, not a hold
+         r"(?:^\W*|[,;:([]\s*|\s{2,})(?:await(?:s|ing)?|(?:hold(?:ing)?|wait(?:s|ing)?|blocked|stacked|paused|pending|depends) (?:on|by|for|until|till))\b")
+_STATE = r"(?:hold(?:ing)?|wip|work in progress|draft(?: pr)?|blocked|paused|parked|postponed|waiting|pending)"
+_HOLD_TITLE = re.compile(_STOP + r"|^\W*(?:hold|wip)\b|^\W*" + _STATE + r"\W*[:\])|]|[\[({]\W*" + _STATE +
+                         r"\b|\b" + _STATE + r"\W*$|\b(?-i:HOLD|WIP)\b", re.I)
+_HOLD_LABEL = re.compile(_STOP + r"|\b" + _STATE + r"\b", re.I)
+_HOLD_BODY = re.compile(r"^\W*(?:status\W+)?" + _STATE + r"\W*(?:[:.]|$)|^\W*(?:please )?(?:hold|paused)\b|"
+                        r"\b(?:do ?not|don'?t|never) ?(?:merge|land)\b|\bnot (?:for|to be) merg(?:e|ed|ing)\b|\bdnm\b|\bnot (?:yet )?ready to merge\b|"
+                        r"^\W*(?:status\W+|this (?:pr )?is )?(?:on hold|not (?:yet )?ready)\b|^\W*needs zaal\b", re.I)
+_WAIT_WORDS = (r"(?:(?:waits?|waiting|depends|depending|dependent|blocked|stacked|hold|holding|pending) "
+               r"(?:on|by|for|until|till)|merges? (?:only )?after)\b[*_]*:?")
+_WAITS = re.compile(r"(?mi)^[ \t>*_+-]*" + _WAIT_WORDS + r"[ \t*_]*(\S[^\n]*)")
+_WAITS_REF = re.compile(r"(?i)\b(?:" + _WAIT_WORDS + r"|(?:needs|requires|not (?:until|before)|rebase (?:on|onto|after)|merges? once)\b[*_]*:?)"
+                        r"[ \t*_]*((?:PR |[\w./-]*#|https?://)[^\n]*)")
+_ZAALS_GO = re.compile(r"\bdo not merge (?:without|before|until) zaal's (?:merge )?(?:go|ok|okay|yes|word|approval)"
+                       r"(?=\s*(?:$|[.,;)\]]))", re.I)
+_NO_WAIT = re.compile(r"(?:none|nothing|n/a)[ \t.*_]*$", re.I)
+_ORDER = re.compile(r"(?<![A-Za-z0-9])ORD-?\d+", re.I)
+_CHECKER = re.compile(r"(?mi)^[ \t>*_]*Checker[*_]*:[ \t*_]*([^\n]*?)[ \t.*_]*$")
+_ACCEPT = re.compile(r"^Checker acceptance \(([^)\n]+)\), head ([0-9a-f]{40}): \*\*(ACCEPTED|REJECTED)\*\*[ .]*$")
+# The whole first line, so "NOT **CLEAN**" or a second word after it is not a CLEAN.
+_CLEAN = re.compile(r"^Seat evaluator (?:re-)?verdict(?: \([^\n]*\))?, head ([0-9a-f]{40}): \*\*CLEAN\*\*[ .]*$")
+_NOBODY = ("", "none", "unknown", "tbd", "n/a", "na", "?")
+_NEG = re.compile(r"\b(?:NEEDS[_ -]WORK|CHANGES[_ -](?:NEEDED|REQUESTED))\b", re.I)
+_NEG_LINE = re.compile(r"^\W*(?:verdict\W*)?" + _NEG.pattern, re.I)
+_HEX = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
+_MODELS = (("codex", re.compile(r"\b(?:codex|gpt)", re.I)),
+           ("claude", re.compile(r"\b(?:claude|opus|sonnet|haiku|fable)\b", re.I)),
+           ("gemini", re.compile(r"\b(?:gemini|antigravity|neon)\b", re.I)))
+# Broad on purpose: a false hit asks for one more grade, a miss lets a money change in on one.
+_SENSITIVE = re.compile(r"auth(?!or(?!i[sz]))|login|session|middleware|permission|siwe|signer|wallet|treasur|payment|payout|money|financ|"
+                        r"escrow|contract|on-?chain|token|respect|\.sol$", re.I)
+_SENSITIVE_CODE = re.compile(r"sendTransaction|writeContract|walletClient|eth_[a-z]+|parseEther|privateKey|"
+                             r"claimFee|\.transfer\(|stripe|sign_?in|password|respect|"
+                             r"auth(?!or(?!i[sz]))|login|session|middleware|cookie|\bjwt|csrf|is_?admin|\b0x[0-9a-f]{40}\b", re.I)
+_GOOD = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+
+
+def load(name, path):
+    ld = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, ld))
+    ld.exec_module(mod)
+    return mod
+
+
+def find_tool(name):
+    """The full path of a tool on PATH or in ~/bin. shutil.which skips a script with no extension on Windows."""
+    for d in os.environ.get("PATH", "").split(os.pathsep) + [os.path.expanduser("~/bin")]:
+        p = os.path.join(d, name)
+        if d and os.path.isfile(p):
+            return p
+    raise FileNotFoundError("%s is not on PATH or in ~/bin" % name)
+
+
+def run_cmd(cmd, timeout=360):
+    if cmd[0] == "zao-merge":  # a python script with no extension: Windows cannot start it by name
+        cmd = [sys.executable, find_tool("zao-merge")] + list(cmd[1:])
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    return p.returncode, p.stdout or "", p.stderr or ""
+
+
+class ReadError(Exception):
+    pass
+
+
+class GitHub:
+    """Every read zm makes. All of them are read-only gh calls."""
+
+    def __init__(self, gate, runner=run_cmd, sleep=time.sleep):
+        self.gate, self.runner, self.sleep = gate, runner, sleep
+
+    def _json(self, args):
+        try:
+            rc, out, err = self.runner(["gh"] + args, timeout=60)
+            if rc != 0:
+                raise ReadError("gh %s failed: %s" % (" ".join(args[:2]), (err or out).strip()[:120]))
+            return json.loads(out)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            raise ReadError("gh %s: %s" % (" ".join(args[:2]), str(e)[:120]))
+
+    def open_prs(self, repos=()):
+        """[(repo, number)], every open PR. Raises when the list could be cut short."""
+        out = []
+        for scope in ([("--repo", r) for r in repos] or [("--owner", o) for o in OWNERS]):
+            rows = self._json(["search", "prs", scope[0], scope[1], "--state", "open", "--limit", str(SEARCH_LIMIT),
+                               "--json", "repository,number"])
+            if len(rows) >= SEARCH_LIMIT:
+                raise ReadError("%s has %d or more open PRs, so the list may be cut short" % (scope[1], SEARCH_LIMIT))
+            out += [(r["repository"]["nameWithOwner"], int(r["number"])) for r in rows]
+        return sorted(set(out), key=lambda x: (x[0].lower(), x[1]))
+
+    def pr(self, repo, number):
+        args = ["pr", "view", str(number), "-R", repo, "--json", PR_FIELDS]
+        pr = self._json(args)
+        if pr.get("state") == "OPEN" and not pr.get("isDraft") and pr.get("mergeable") == "UNKNOWN":
+            self.sleep(3)  # GitHub works this out on the first read
+            pr = self._json(args)
+        return pr
+
+    def comments(self, repo, number):
+        ok, rows = self.gate.pr_comments_read(repo, number)
+        if not ok:
+            raise ReadError("the PR comments could not be read")
+        return rows
+
+    def has_workflows(self, repo):
+        return int(self._json(["api", "repos/%s/actions/workflows" % repo])["total_count"]) > 0
+
+    def diff(self, repo, number):
+        rc, out, err = self.runner(["gh", "pr", "diff", str(number), "-R", repo], timeout=60)
+        return out if rc == 0 else None
+
+
+def first_line(body):
+    return next((ln.strip() for ln in (body or "").splitlines() if ln.strip()), "")
+
+
+def plain(text):
+    """Text with curly quotes, underscores and hyphens evened out, so one pattern reads every spelling.
+    "Do not merge without Zaal's go" is dropped: his y to this list is that go."""
+    return _ZAALS_GO.sub("", re.sub(r"[_-]", " ", (text or "").replace("\u2019", "'")))
+
+
+def waits_on(body):
+    """What the PR says it waits on, or None. Only a bare "none" or "nothing" clears the line."""
+    found = [m.group(1).strip() for rx in (_WAITS, _WAITS_REF) for m in rx.finditer(body or "")]
+    return next((f for f in found if not _NO_WAIT.match(f)), None)
+
+
+def needs_work_at(gate, head, comments):
+    """The line of any comment that says NEEDS_WORK at this head, in any form and from anyone. One that names
+    no head blocks when it is newer than the newest CLEAN. A loose read is safe here: it can only block."""
+    unnamed = None
+    for _login, body in comments:
+        m = gate.VERDICT_LINE.match((body or "").lstrip()[:400])
+        if m and _CLEAN.match(first_line(body)) and not any(_NEG_LINE.match(ln) for ln in body.splitlines()):
+            # a CLEAN re-verdict may name the earlier NEEDS_WORK
+            if _login == gate.VERDICT_LOGIN and m.group(1) == head:
+                unnamed = None
+            continue
+        line = first_line(body)
+        if not _NEG.search(line):
+            line = next((ln.strip() for ln in (body or "").splitlines() if _NEG_LINE.match(ln)), None)
+        if not line:
+            continue
+        shas = _HEX.findall(line)
+        if any(head.startswith(h.lower()) for h in shas or _HEX.findall(body)):
+            return line
+        if not shas:
+            unnamed = line
+    return unnamed
+
+
+def lane(name):
+    """A lane name ready to compare, or None when it names nobody."""
+    name = (name or "").strip().lower()
+    return None if name in _NOBODY else name
+
+
+def newest_is_exact(gate, head, comments):
+    """True when the newest verdict zao-merge reads at this head is a CLEAN in the exact form, with nothing around it."""
+    lines = [first_line(body) for login, body in comments if login == gate.VERDICT_LOGIN
+             for m in [gate.VERDICT_LINE.match((body or "")[:400])] if m and m.group(1) == head]
+    return bool(lines) and bool(_CLEAN.match(lines[-1]))
+
+
+def clean_models(gate, head, comments, author):
+    """The different models with an exact-form, independent CLEAN at this head. A verdict naming no model, or two,
+    counts for none, and so does one with no grading lane or the author's own."""
+    found = set()
+    for login, body in comments:
+        m = _CLEAN.match(first_line(body))
+        if login != gate.VERDICT_LOGIN or not m or m.group(1) != head:
+            continue
+        if lane(gate.verdict_grader(head, [(login, body)])) in (None, author):
+            continue
+        named = [name for name, rx in _MODELS if rx.search(first_line(body))]
+        if len(named) == 1:
+            found.add(named[0])
+    return found
+
+
+def check_checks(pr, has_workflows):
+    """(ok, text). Every check finished and passed, and at least one really ran."""
+    rows = pr.get("statusCheckRollup")
+    if rows is None:
+        return False, "checks could not be read"
+    if not rows:
+        return (False, "no check has reported yet") if has_workflows() else (True, "NO CI")
+    bad, good = [], 0
+    for r in rows:
+        name = r.get("name") or r.get("context") or "?"
+        state = (r.get("conclusion") if r.get("status") == "COMPLETED" else r.get("state") or r.get("status")) or "UNKNOWN"
+        if state.upper() not in _GOOD:
+            bad.append("%s %s" % (name, state.lower()))
+        good += state.upper() == "SUCCESS"
+    if bad:
+        return False, "checks not green: " + ", ".join(sorted(bad)[:4])
+    return (True, "%d green" % good) if good else (False, "no check passed, all were skipped")
+
+
+def check_checker(gate, pr, head, comments):
+    """(ok, text) for the assigned checker's acceptance."""
+    body = pr.get("body") or ""
+    named = _CHECKER.findall(body)
+    if not named:
+        if _ORDER.search("\n".join((pr.get("title") or "", pr.get("headRefName") or "", body))):
+            return False, "names an order but has no 'Checker:' line, so the checker is unknown"
+        return True, "no checker"
+    if len(named) > 1:
+        return False, "more than one 'Checker:' line"
+    who = named[0].strip()
+    if not who or who.lower() in _NOBODY:
+        return False, "'Checker:' line names nobody"
+    if who.lower() == "zaal":
+        return True, "checker Zaal (your y)"
+    state = None
+    for login, text in comments:
+        line = first_line(text)
+        if login != gate.VERDICT_LOGIN or not line.lower().startswith("checker acceptance"):
+            continue
+        m = _ACCEPT.match(line)
+        if not m:
+            state = "MALFORMED"
+        elif m.group(1).strip().lower() == who.lower() and m.group(2) == head:
+            state = m.group(3)
+    if state == "ACCEPTED":
+        return True, "checker %s accepted" % who
+    return False, {"REJECTED": "checker %s rejected this head" % who,
+                   "MALFORMED": "the newest checker acceptance is malformed"}.get(
+                       state, "no acceptance from checker %s at this head" % who)
+
+
+def evaluate(gh, gate, ready, repo, number, holds):
+    """Judge one PR from live reads. Returns a row with 'reasons'; an empty list means READY."""
+    row = {"repo": repo, "number": number, "head": "", "title": "", "grader": "", "checks": "", "checker": "",
+           "reasons": []}
+    why = row["reasons"]
+    try:
+        pr = gh.pr(repo, number)
+        head = row["head"] = (pr.get("headRefOid") or "").lower()
+        title = row["title"] = pr.get("title") or ""
+        if pr.get("state") != "OPEN":
+            why.append("not open (%s)" % (pr.get("state") or "unknown"))
+            return row
+        if pr.get("isDraft") is not False:
+            why.append("draft")
+            return row
+        if not _SHA.match(head):
+            why.append("the live head could not be read")
+            return row
+        if ("%s#%d" % (repo, number)).lower() in holds:
+            why.append("on the hold list")
+        if _HOLD_TITLE.search(plain(title)):
+            why.append("held by its title")
+        label = next((lb["name"] for lb in pr.get("labels") or [] if _HOLD_LABEL.search(plain(lb.get("name")))), None)
+        if label:
+            why.append("held by a label (%s)" % label[:30])
+        line = next((ln.strip() for ln in (pr.get("body") or "").splitlines() if _HOLD_BODY.search(plain(ln))), None)
+        if line:
+            why.append("held by its text: %s" % line[:60])
+        waits = waits_on(pr.get("body"))
+        if waits:
+            why.append("waits on %s" % waits[:60])
+        if any(r.get("state") == "CHANGES_REQUESTED" for r in pr.get("latestReviews") or []):
+            why.append("a GitHub review asks for changes")
+
+        comments = gh.comments(repo, number)
+        word, detail = ready.judge(gate, head, comments)
+        negative = needs_work_at(gate, head, comments)
+        if negative:
+            why.append("NEEDS_WORK at this head: %s" % negative[:90])
+        elif word != "READY":
+            why.append("%s: %s" % (word, detail))
+        elif not newest_is_exact(gate, head, comments):
+            why.append("MALFORMED: the newest verdict line has words around its CLEAN")
+        else:
+            author, grader = lane(gate.author_of(pr.get("body"))), lane(gate.verdict_grader(head, comments))
+            row["grader"] = grader or ""
+            if not author:
+                why.append("no 'Author lane:' line, so the grade cannot be shown to be independent")
+            elif not grader:
+                why.append("the verdict has no 'Grading lane:' that names a lane, so it cannot be shown to be independent")
+            elif author == grader:
+                why.append("graded by its own author lane (%s)" % author)
+            files = [f.get("path") or "" for f in pr.get("files") or []]
+            hit = next((p for p in [title] + files if _SENSITIVE.search(p)), None)
+            if not files or len(files) != pr.get("changedFiles"):
+                hit = hit or "the file list is incomplete"
+            if not hit:
+                diff = gh.diff(repo, number)
+                code = None if diff is None else _SENSITIVE_CODE.search(
+                    "\n".join(ln for ln in diff.splitlines() if ln[:1] in "+-"))
+                hit = "the diff could not be read" if diff is None else code and "code: " + code.group(0)
+            models = clean_models(gate, head, comments, author)
+            if hit and len(models) < 2:
+                why.append("auth, money or Respect change (%s) needs CLEAN from two models, has %s"
+                           % (hit[:50], ", ".join(sorted(models)) or "none named"))
+            row["grader"] += " (%s)" % "+".join(sorted(models)) if models else ""
+
+        ok, row["checker"] = check_checker(gate, pr, head, comments)
+        if not ok:
+            why.append(row["checker"])
+        ok, row["checks"] = check_checks(pr, lambda: gh.has_workflows(repo))
+        if not ok:
+            why.append(row["checks"])
+        if pr.get("mergeable") != "MERGEABLE" or pr.get("mergeStateStatus") not in ("CLEAN", "HAS_HOOKS"):
+            why.append("GitHub says %s/%s" % (pr.get("mergeable"), pr.get("mergeStateStatus")))
+    except Exception as e:  # one PR that cannot be read is skipped, never passed
+        why.append("could not be read: %s" % (str(e)[:140] or type(e).__name__))
+    return row
+
+
+def windows_ps():
+    """ps(pid) for zao-merge-all's in_agent_session, from one Windows process list."""
+    out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                          "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ParentProcessId,$_.ProcessId,$_.Name }"],
+                         capture_output=True, text=True, timeout=60).stdout
+    table = {}
+    for ln in out.splitlines():
+        p = ln.split(None, 2)
+        if len(p) == 3:
+            table[int(p[1])] = (p[0], re.sub(r"\.exe$", "", p[2].strip(), flags=re.I))
+    me = os.getppid()
+
+    def ps(pid):
+        if pid not in table and pid != me:
+            return "0", "gone"  # Windows keeps no parent for a process whose starter has exited
+        return table[pid]
+    return ps
+
+
+def agent_session(batch):
+    """Env marker first, then the process tree. On Windows a Git Bash child can lose its parent, so the tree
+    alone can miss an agent; the real-terminal check in merge() is the backstop there."""
+    try:
+        return batch.in_agent_session(ps=windows_ps() if os.name == "nt" else None)
+    except Exception:
+        return True
+
+
+def read_holds(batch, cli, need_file):
+    """Holds, or batch.HoldReadError. A real merge also needs the hold file to exist."""
+    if need_file and not os.path.exists(batch.HOLD_FILE):
+        raise batch.HoldReadError("there is no hold list at %s; create it, empty if nothing is held" % batch.HOLD_FILE)
+    return batch.read_holds(cli)
+
+
+def merge(args, deps=None):
+    d = deps or {}
+    say = lambda m="": print(m, flush=True)  # noqa: E731
+    try:
+        batch = d.get("batch") or load("zao_merge_all", os.path.join(HERE, "zao-merge-all"))
+        go = d.get("go") or batch.load_go()
+        gate = d.get("gate") or load("zao_merge", find_tool("zao-merge"))
+        ready = d.get("ready") or load("zao_merge_ready", find_tool("zao-merge-ready"))
+    except Exception as e:
+        print("zm: REFUSED, cannot load the merge tools: %s" % e, file=sys.stderr)
+        return 2
+    runner = d.get("runner") or run_cmd
+    gh = d.get("gh") or GitHub(gate, runner)
+    freeze = merge_freeze.freeze_state
+
+    if not args.dry_run:
+        if (d.get("agent") or (lambda: agent_session(batch)))():
+            print("zm: REFUSED, this is an agent session. Only Zaal merges, in his own terminal. "
+                  "--dry-run works here.", file=sys.stderr)
+            return 2
+        if not (d.get("tty") or sys.stdin.isatty)():
+            print("zm: REFUSED, no real terminal to ask for your y. "
+                  "In Git Bash on Windows, use PowerShell or start the line with winpty.", file=sys.stderr)
+            return 2
+    try:
+        holds = read_holds(batch, args.hold, need_file=not args.dry_run)
+        targets = gh.open_prs(args.repo)
+    except (batch.HoldReadError, ReadError) as e:
+        print("zm: REFUSED, %s. Nothing was merged." % e, file=sys.stderr)
+        return 2
+    if args.dry_run and not os.path.exists(batch.HOLD_FILE):
+        say("NOTE: no hold list at %s. A real run refuses until that file exists." % batch.HOLD_FILE)
+
+    say("Reading %d open PRs..." % len(targets))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        rows = list(pool.map(lambda t: evaluate(gh, gate, ready, t[0], t[1], holds), targets))
+    passed = [r for r in rows if not r["reasons"]]
+    if passed:  # zao-merge's own gates, before the question, so the list Zaal answers is the list that can merge
+        entries = [{"repo": r["repo"], "number": r["number"], "head": r["head"], "extra_args": []} for r in passed]
+        res = go.run_batch(entries, execute=False, skip_failed=True, max_workers=5, runner=runner)
+        pre = {(p["repo"], p["number"]): p for p in res["preflight"]}
+        for r in passed:
+            p = pre.get((r["repo"], r["number"])) or {"status": "REFUSED", "reason": "no answer from zao-merge"}
+            if p["status"] != "PASS":
+                r["reasons"].append("zao-merge: %s" % p["reason"])
+        passed = [r for r in passed if not r["reasons"]]
+
+    skipped = [r for r in rows if r["reasons"]]
+    say("\nSKIPPED (%d):" % len(skipped))
+    for r in skipped:
+        say("  SKIP   %s#%d  %s" % (r["repo"], r["number"], "; ".join(r["reasons"])))
+    say("\nREADY (%d):" % len(passed))
+    for r in passed:
+        say("  READY  %s#%d  %s\n         head %s | grader %s | %s | %s"
+            % (r["repo"], r["number"], r["title"][:70], r["head"], r["grader"], r["checks"], r["checker"]))
+
+    frozen, note = freeze()
+    if frozen:
+        say("\nFROZEN: %s. Nothing was merged." % note)
+        return 0 if args.dry_run else 2
+    if args.dry_run:
+        say("\nDry run: %s. Nothing was merged." % note)
+        return 0
+    if not passed:
+        say("\nNothing to merge.")
+        return 0
+    try:
+        answer = (d.get("ask") or input)("\nMerge these %d? y/n " % len(passed))
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        say("Nothing was merged.")
+        return 0
+
+    def guarded(cmd, timeout=360):
+        """Judge the PR again right before its real merge. Reads and dry runs pass straight through."""
+        if cmd[0] != "zao-merge" or "--dry-run" in cmd or "--verify-main-only" in cmd:
+            return runner(cmd, timeout=timeout)
+        repo, number, head = cmd[1], int(cmd[2]), cmd[cmd.index("--head") + 1]
+        stop, why = freeze()
+        if stop:
+            return 2, "", "REFUSED by zm: %s" % why
+        try:
+            now = evaluate(gh, gate, ready, repo, number, read_holds(batch, args.hold, need_file=True))
+        except batch.HoldReadError as e:
+            return 2, "", "REFUSED by zm: %s" % e
+        if now["head"] != head:
+            return 2, "", "REFUSED by zm: the head moved to %s after you answered" % (now["head"] or "unknown")
+        if now["reasons"]:
+            return 2, "", "REFUSED by zm: " + "; ".join(now["reasons"])
+        return runner(cmd, timeout=timeout)
+
+    entries = [{"repo": r["repo"], "number": r["number"], "head": r["head"], "extra_args": []} for r in passed]
+    res = go.run_batch(entries, execute=True, skip_failed=True, max_workers=5, runner=guarded, on_progress=say)
+    done = sum(1 for m in res["merged"] if m.get("merged"))
+    say("TOTAL: %d merged, %d not merged, %d skipped." % (done, len(passed) - done, len(skipped)))
+    return 0 if res["exit_code"] == 0 and done == len(passed) else 1
+
+
+def main(argv=None, deps=None):
+    ap = argparse.ArgumentParser(prog="zm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    m = sub.add_parser("merge", help="merge every graded, green, ready PR after one y")
+    m.add_argument("--dry-run", action="store_true", help="list and explain only")
+    m.add_argument("--repo", action="append", default=[], metavar="OWNER/REPO")
+    m.add_argument("--hold", action="append", default=[], metavar="OWNER/REPO#N")
+    args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):  # a PR title may hold a character a Windows console cannot print
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    return merge(args, deps)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
