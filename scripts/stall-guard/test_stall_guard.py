@@ -1,0 +1,484 @@
+"""Tests for stall-guard (ORD-2400). Standard library only: python -m unittest."""
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_loader = importlib.machinery.SourceFileLoader("stall_guard", os.path.join(HERE, "stall-guard"))
+_spec = importlib.util.spec_from_loader("stall_guard", _loader)
+sg = importlib.util.module_from_spec(_spec)
+_loader.exec_module(sg)
+
+NOW = datetime.datetime(2026, 12, 14, 12, 0, 0, tzinfo=datetime.timezone.utc)
+
+
+def pane(i, agent="claude", connected=True, orphaned=False):
+    return {"handle": "term_%d" % i, "title": "p%d" % i, "agentIdentity": agent,
+            "connected": connected, "orphaned": orphaned}
+
+
+class FakeRun:
+    """Stands in for every subprocess: orca list, orca mail, sender, nudge, reaper."""
+
+    def __init__(self, panes, list_code=0, mail_code=0, sender_out="result=sent", list_raw=None, act=(0, "")):
+        self.act = act
+        self.panes, self.list_code, self.mail_code, self.sender_out = panes, list_code, mail_code, sender_out
+        self.list_raw = list_raw
+        self.calls = []
+
+    def __call__(self, argv, timeout=60, env=None):
+        self.calls.append(list(argv))
+        if argv[1:3] == ["terminal", "list"]:
+            if self.list_raw is not None:
+                return self.list_code, self.list_raw
+            return self.list_code, json.dumps({"ok": True, "result": {"terminals": self.panes}})
+        if argv[1:3] == ["orchestration", "send"]:
+            return self.mail_code, "{}"
+        if argv[0] == "fake-sender":
+            assert env and env.get("NOTIFY_REPORT") == "1"
+            return 0, self.sender_out
+        return self.act
+
+    def kinds(self):
+        out = []
+        for c in self.calls:
+            if c[1:3] == ["terminal", "list"]:
+                out.append("list")
+            elif c[1:3] == ["orchestration", "send"]:
+                out.append("mail")
+            elif c[0] == "fake-sender":
+                out.append("sender")
+            elif any(x.endswith("nudge") for x in c):
+                out.append("nudge")
+            elif any(x.endswith("reap-stale-tabs") for x in c):
+                out.append("reap")
+        return out
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "state.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def go(self, extra, run, minutes_ago=10, now=NOW, post=None):
+        argv = ["--state", self.state, "--alert-to", "term_seat"] + extra
+        if post is None:
+            argv += ["--last-edit", (now - datetime.timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")]
+        return sg.main(argv, run=run, now=now, post=post or sg.http_post)
+
+
+class BoardQuiet(Base):
+    def test_fresh_board_is_all_clear(self):
+        run = FakeRun([pane(1)])
+        self.assertEqual(self.go(["--send"], run, minutes_ago=59), 0)
+        self.assertEqual(run.kinds(), ["list"])
+
+    def test_sixty_minutes_quiet_alerts_and_nudges(self):
+        run = FakeRun([pane(1)])
+        self.assertEqual(self.go(["--send", "--sender", "fake-sender"], run, minutes_ago=60), 1)
+        self.assertEqual(run.kinds(), ["list", "mail", "sender", "nudge"])
+        mail = [c for c in run.calls if c[1:3] == ["orchestration", "send"]][0]
+        self.assertIn("BOARD_QUIET", mail[mail.index("--subject") + 1])
+        sender = [c for c in run.calls if c[0] == "fake-sender"][0]
+        self.assertEqual(sender[2], "rung:3")
+
+    def test_same_quiet_spell_does_not_repeat_within_an_hour(self):
+        self.go(["--send"], FakeRun([pane(1)]), minutes_ago=61)
+        run = FakeRun([pane(1)])
+        later = NOW + datetime.timedelta(minutes=30)
+        last = (NOW - datetime.timedelta(minutes=61)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rc = sg.main(["--state", self.state, "--alert-to", "term_seat", "--send", "--last-edit", last],
+                     run=run, now=later)
+        self.assertEqual(rc, 1)
+        self.assertEqual(run.kinds(), ["list"])  # held: no mail, no nudge
+
+    def test_same_quiet_spell_repeats_after_an_hour(self):
+        self.go(["--send"], FakeRun([pane(1)]), minutes_ago=61)
+        run = FakeRun([pane(1)])
+        later = NOW + datetime.timedelta(minutes=61)
+        last = (NOW - datetime.timedelta(minutes=61)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        sg.main(["--state", self.state, "--alert-to", "term_seat", "--send", "--last-edit", last],
+                run=run, now=later)
+        self.assertEqual(run.kinds(), ["list", "mail", "nudge"])
+
+    def test_dry_run_sends_and_writes_nothing(self):
+        run = FakeRun([pane(1)])
+        self.assertEqual(self.go([], run, minutes_ago=90), 1)
+        self.assertEqual(run.kinds(), ["list"])
+        self.assertFalse(os.path.exists(self.state))
+
+
+class PaneCap(Base):
+    def test_only_live_agent_panes_count(self):
+        panes = [pane(i) for i in range(8)] + [pane(9, agent=None), pane(10, connected=False),
+                                                pane(11, orphaned=True)]
+        run = FakeRun(panes)
+        self.assertEqual(self.go(["--send"], run), 0)
+
+    def test_over_cap_alerts_without_reaper_by_default(self):
+        run = FakeRun([pane(i) for i in range(9)])
+        self.assertEqual(self.go(["--send"], run), 1)
+        self.assertEqual(run.kinds(), ["list", "mail"])
+
+    def test_over_cap_runs_reaper_with_prefix_only(self):
+        run = FakeRun([pane(i) for i in range(9)])
+        self.go(["--send", "--reap-prefix", "Desktop hourly tick"], run)
+        self.assertEqual(run.kinds(), ["list", "mail", "reap"])
+        reap = [c for c in run.calls if any(x.endswith("reap-stale-tabs") for x in c)][0]
+        self.assertEqual(reap[-2:], ["--title-prefix", "Desktop hourly tick"])
+
+
+class CannotRead(Base):
+    def test_no_token_is_exit_2_and_alerts(self):
+        os.environ["ZORCA_PRECHECK_ENV"] = os.path.join(self.tmp.name, "missing.env")
+        try:
+            run = FakeRun([pane(1)])
+            rc = self.go(["--send"], run, post=lambda t, b: (200, {"results": []}))
+        finally:
+            del os.environ["ZORCA_PRECHECK_ENV"]
+        self.assertEqual(rc, 2)
+        self.assertEqual(run.kinds(), ["list", "mail"])  # alert, no nudge on a failed read
+
+    def test_notion_error_is_exit_2(self):
+        env = os.path.join(self.tmp.name, "t.env")
+        with open(env, "w") as fh:
+            fh.write("NOTION_TOKEN=x\n")
+        os.environ["ZORCA_PRECHECK_ENV"] = env
+        try:
+            rc = self.go([], FakeRun([pane(1)]), post=lambda t, b: (500, None))
+        finally:
+            del os.environ["ZORCA_PRECHECK_ENV"]
+        self.assertEqual(rc, 2)
+
+    def test_board_read_uses_machine_filter_and_newest_first(self):
+        env = os.path.join(self.tmp.name, "t.env")
+        with open(env, "w") as fh:
+            fh.write("NOTION_TOKEN=x\n")
+        seen = {}
+
+        def post(token, body):
+            seen.update(body)
+            return 200, {"results": [{"last_edited_time": "2026-12-14T10:30:00.000Z"}]}
+        os.environ["ZORCA_PRECHECK_ENV"] = env
+        try:
+            run = FakeRun([pane(1)])
+            rc = self.go(["--send"], run, post=post)
+        finally:
+            del os.environ["ZORCA_PRECHECK_ENV"]
+        self.assertEqual(rc, 1)  # 90 minutes quiet
+        self.assertEqual(seen["filter"], {"or": [
+            {"property": "Machine", "select": {"equals": "Desktop"}},
+            {"property": "Agent", "select": {"equals": "Desktop coordinator"}}]})
+        self.assertEqual(seen["sorts"][0]["direction"], "descending")
+        self.assertEqual(seen["page_size"], 1)
+
+    def test_unreadable_pane_list_is_exit_2(self):
+        run = FakeRun([pane(1)], list_code=1)
+        self.assertEqual(self.go(["--send"], run), 2)
+
+    def test_failed_mail_is_reported(self):
+        run = FakeRun([pane(1)], mail_code=3)
+        self.assertEqual(self.go(["--send"], run, minutes_ago=70), 1)
+        self.assertIn("nudge", run.kinds())
+
+
+class FailClosed(Base):
+    """Seat review of 14 Dec: a failed read or a TEST run alerts only."""
+
+    def test_failed_board_read_never_reaps(self):
+        os.environ["ZORCA_PRECHECK_ENV"] = os.path.join(self.tmp.name, "missing.env")
+        try:
+            run = FakeRun([pane(i) for i in range(9)])
+            rc = self.go(["--send", "--reap-prefix", "Desktop hourly tick"], run,
+                         post=lambda t, b: (200, {"results": []}))
+        finally:
+            del os.environ["ZORCA_PRECHECK_ENV"]
+        self.assertEqual(rc, 2)
+        self.assertNotIn("reap", run.kinds())
+        self.assertEqual(run.kinds().count("mail"), 2)  # CANNOT_READ and PANES_OVER_CAP, alert only
+
+    def test_failed_pane_read_never_nudges(self):
+        run = FakeRun([pane(1)], list_code=1)
+        self.assertEqual(self.go(["--send"], run, minutes_ago=90), 2)
+        self.assertNotIn("nudge", run.kinds())
+        self.assertEqual(run.kinds().count("mail"), 2)  # CANNOT_READ and BOARD_QUIET
+        # The alert time is kept, so the same fault is held for an hour, not re-sent each run.
+        run2 = FakeRun([pane(1)], list_code=1)
+        self.go(["--send"], run2, minutes_ago=100, now=NOW + datetime.timedelta(minutes=10))  # same last edit
+        self.assertEqual(run2.kinds(), ["list"])
+
+    def test_test_label_alerts_but_never_acts_or_saves(self):
+        run = FakeRun([pane(i) for i in range(9)])
+        rc = self.go(["--send", "--test-label", "TEST", "--reap-prefix", "Desktop hourly tick"], run,
+                     minutes_ago=90)
+        self.assertEqual(rc, 1)
+        self.assertEqual(run.kinds(), ["list", "mail", "mail"])
+        for c in run.calls:
+            if c[1:3] == ["orchestration", "send"]:
+                self.assertTrue(c[c.index("--subject") + 1].startswith("TEST "))
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_non_object_pane_list_is_cannot_read(self):
+        for raw in ("[]", "null", "3", '"x"'):
+            run = FakeRun([], list_raw=raw)
+            self.assertEqual(self.go([], run), 2, raw)
+
+
+class SelectionPath(unittest.TestCase):
+    """stall-guard never picks a pane itself: the reaper gets only --title-prefix
+    values and the nudge gets no pane at all (it reads its own allowlist)."""
+
+    def opts(self, **kw):
+        o = sg.build_parser().parse_args(["--from", "term_seat"] + kw.pop("extra", []))
+        return o
+
+    def test_reaper_argv_is_title_prefixes_only(self):
+        seen = []
+        o = self.opts(extra=["--reap-prefix", "A tick", "--reap-prefix", "B bot"])
+        sg.act("PANES_OVER_CAP", o, run=lambda argv, timeout=60, env=None: (seen.append(argv), (0, ""))[1])
+        argv = seen[0]
+        self.assertTrue(argv[1].endswith("reap-stale-tabs"))
+        self.assertEqual(argv[2:], ["--title-prefix", "A tick", "--title-prefix", "B bot"])
+
+    def test_nudge_argv_names_no_pane(self):
+        seen = []
+        sg.act("BOARD_QUIET:x", self.opts(), run=lambda argv, timeout=60, env=None: (seen.append(argv), (0, ""))[1])
+        argv = seen[0]
+        self.assertTrue(argv[1].endswith("nudge"))
+        self.assertEqual(argv[2:], ["--send", "--from", "term_seat"])
+
+    def test_no_prefix_means_no_reaper_call(self):
+        seen = []
+        note, ran = sg.act("PANES_OVER_CAP", self.opts(), run=lambda *a, **k: (seen.append(a), (0, ""))[1])
+        self.assertEqual(seen, [])
+        self.assertIn("alert only", note)
+        self.assertFalse(ran)
+
+
+class VerdictTwo(Base):
+    """Seat verdict of 14 Dec at b9df264e (comment 7698320337): no crash path,
+    one key per fault source, stamp only a real send."""
+
+    def with_env(self, data_bytes):
+        env = os.path.join(self.tmp.name, "t.env")
+        with open(env, "wb") as fh:
+            fh.write(data_bytes)
+        os.environ["ZORCA_PRECHECK_ENV"] = env
+
+    def tearDown(self):
+        os.environ.pop("ZORCA_PRECHECK_ENV", None)
+        super().tearDown()
+
+    def mails(self, run):
+        return [c[c.index("--subject") + 1] for c in run.calls if c[1:3] == ["orchestration", "send"]]
+
+    def test_null_row_is_cannot_read_with_alert(self):
+        self.with_env(b"NOTION_TOKEN=x\n")
+        run = FakeRun([pane(1)])
+        rc = self.go(["--send"], run, post=lambda t, b: (200, {"results": [None]}))
+        self.assertEqual(rc, 2)
+        self.assertTrue(any("CANNOT_READ: board" in m for m in self.mails(run)))
+
+    def test_token_file_not_utf8_is_cannot_read_with_alert(self):
+        self.with_env(b"NOTION_TOKEN=\xff\xfe\xfa\n")
+        run = FakeRun([pane(1)])
+        rc = self.go(["--send"], run, post=lambda t, b: (200, {"results": []}))
+        self.assertEqual(rc, 2)
+        self.assertTrue(any("CANNOT_READ: board" in m for m in self.mails(run)))
+
+    def test_unexpected_error_in_a_read_is_cannot_read(self):
+        self.with_env(b"NOTION_TOKEN=x\n")
+
+        def boom(t, b):
+            raise RuntimeError("x")
+        run = FakeRun([pane(1)])
+        self.assertEqual(self.go(["--send"], run, post=boom), 2)
+        self.assertTrue(any("unexpected RuntimeError" in m for m in self.mails(run)))
+
+    def test_unexpected_error_anywhere_is_exit_2(self):
+        def run(argv, timeout=60, env=None):
+            if argv[1:3] == ["terminal", "list"]:
+                return 0, json.dumps({"ok": True, "result": {"terminals": []}})
+            raise RuntimeError("mail blew up")
+        self.assertEqual(self.go(["--send"], run, minutes_ago=90), 2)
+
+    def test_new_fault_source_is_not_held_behind_an_old_one(self):
+        run = FakeRun([pane(1)], list_code=1)
+        self.go(["--send"], run)  # panes fault, alerted and stamped
+        self.with_env(b"NOTION_TOKEN=x\n")
+        run2 = FakeRun([pane(1)], list_code=1)
+        later = NOW + datetime.timedelta(minutes=10)
+        rc = sg.main(["--state", self.state, "--alert-to", "term_seat", "--send"],
+                     run=run2, now=later, post=lambda t, b: (500, None))
+        self.assertEqual(rc, 2)
+        mails = self.mails(run2)
+        self.assertEqual(len(mails), 1)  # the panes fault is held, the board fault is new
+        self.assertIn("CANNOT_READ: board", mails[0])
+
+    def test_failed_alert_is_not_stamped_and_retries(self):
+        run = FakeRun([pane(1)], mail_code=3)
+        self.go(["--send"], run, minutes_ago=90)
+        run2 = FakeRun([pane(1)])
+        self.go(["--send"], run2, minutes_ago=100, now=NOW + datetime.timedelta(minutes=10))
+        self.assertEqual(len(self.mails(run2)), 1)  # retried, not held
+
+    def test_sender_held_alone_is_not_a_send(self):
+        o = sg.build_parser().parse_args(["--sender", "fake-sender"])
+        notes, delivered = sg.alert("x", o, run=FakeRun([], sender_out="result=held"))
+        self.assertFalse(delivered)
+        notes, delivered = sg.alert("x", o, run=FakeRun([], sender_out="result=sent"))
+        self.assertTrue(delivered)
+
+
+class VerdictThree(Base):
+    """Seat verdict of 14 Dec at ea93aee1 (comment 7698449418): separate
+    alerted and acted stamps."""
+
+    def run_at(self, minutes_later, run, last_edit_ago_at_now=90):
+        last = (NOW - datetime.timedelta(minutes=last_edit_ago_at_now)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return sg.main(["--state", self.state, "--alert-to", "term_seat", "--send", "--last-edit", last],
+                       run=run, now=NOW + datetime.timedelta(minutes=minutes_later))
+
+    def test_mail_down_three_runs_gives_one_action(self):
+        kinds = []
+        for i in range(3):
+            run = FakeRun([pane(1)], mail_code=3)
+            self.run_at(10 * i, run)
+            kinds += run.kinds()
+        self.assertEqual(kinds.count("nudge"), 1)
+        self.assertEqual(kinds.count("mail"), 3)  # the alert keeps retrying while undelivered
+
+    def test_alert_during_read_fault_acts_on_first_clean_run(self):
+        run = FakeRun([pane(1)], list_code=1)  # pane read fails: alert only
+        self.assertEqual(self.run_at(0, run), 2)
+        self.assertNotIn("nudge", run.kinds())
+        self.assertIn("mail", run.kinds())
+        run2 = FakeRun([pane(1)])  # clean, 10 minutes later, same quiet spell
+        self.assertEqual(self.run_at(10, run2), 1)
+        self.assertEqual(run2.kinds(), ["list", "nudge"])  # acts now; the alert stays held
+
+    def test_action_repeats_only_after_its_own_hour(self):
+        self.run_at(0, FakeRun([pane(1)]))
+        run = FakeRun([pane(1)])
+        self.run_at(30, run)
+        self.assertEqual(run.kinds(), ["list"])
+        run = FakeRun([pane(1)])
+        self.run_at(61, run)
+        self.assertEqual(run.kinds(), ["list", "mail", "nudge"])
+
+    def test_state_keeps_both_stamps(self):
+        self.run_at(0, FakeRun([pane(1)]))
+        with open(self.state) as fh:
+            st = json.load(fh)
+        key = [k for k in st["alerted"] if k.startswith("BOARD_QUIET")][0]
+        self.assertIn(key, st["acted"])
+
+
+class VerdictFour(Base):
+    """Verdicts of 14 Dec at f7b71b50: a malformed pane entry, a state file with
+    the wrong inner shape, and "acted" stamped when nothing ran."""
+
+    def run_at(self, minutes_later, run, extra=(), ago=90):
+        last = (NOW - datetime.timedelta(minutes=ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return sg.main(["--state", self.state, "--alert-to", "term_seat", "--send", "--last-edit", last] + list(extra),
+                       run=run, now=NOW + datetime.timedelta(minutes=minutes_later))
+
+    def mails(self, run):
+        return [c[c.index("--subject") + 1] for c in run.calls if c[1:3] == ["orchestration", "send"]]
+
+    def saved(self):
+        with open(self.state) as fh:
+            return json.load(fh)
+
+    def put(self, text):
+        with open(self.state, "w") as fh:
+            fh.write(text)
+
+    def test_malformed_pane_entry_is_cannot_read_with_alert(self):
+        good = [pane(i) for i in range(8)]
+        for bad in (None, 3, "term_9", [], {}, dict(pane(9), handle=None), dict(pane(9), handle=""),
+                    dict(pane(9), agentIdentity=["claude"]), dict(pane(9), connected="false"),
+                    dict(pane(9), orphaned="no")):
+            if os.path.exists(self.state):
+                os.remove(self.state)
+            run = FakeRun(good + [bad])
+            self.assertEqual(self.run_at(0, run), 2, bad)
+            self.assertTrue(any("CANNOT_READ: panes: orca terminal list: entry 8" in m for m in self.mails(run)), bad)
+            self.assertNotIn("nudge", run.kinds())
+
+    def test_plain_shell_without_agent_is_a_good_entry(self):
+        shell = pane(9)
+        del shell["agentIdentity"]
+        self.assertEqual(self.run_at(0, FakeRun([pane(i) for i in range(8)] + [shell]), ago=5), 0)
+
+    def test_wrong_state_shape_alerts_then_recovers(self):
+        for text in ("[]", "null", '{"alerted": null}', '{"alerted": [1]}', '{"acted": "x"}',
+                     '{"alerted": {"k": 5}}', '{"acted": {"k": null}}', '{"acted": {"k": "soon"}}'):
+            self.put(text)
+            run = FakeRun([pane(1)])
+            self.assertEqual(self.run_at(0, run), 2, text)
+            self.assertTrue(any("CANNOT_READ: state" in m for m in self.mails(run)), text)
+            self.assertNotIn("nudge", run.kinds(), text)
+            run2 = FakeRun([pane(1)])
+            self.assertEqual(self.run_at(10, run2), 1, text)  # the file is good again
+            self.assertEqual(run2.kinds(), ["list", "nudge"], text)
+
+    def test_bad_state_is_kept_until_its_alert_is_delivered(self):
+        self.put('{"alerted": null}')
+        self.assertEqual(self.run_at(0, FakeRun([pane(1)], mail_code=3)), 2)
+        self.assertEqual(self.saved(), {"alerted": None})
+        run = FakeRun([pane(1)])
+        self.assertEqual(self.run_at(10, run), 2)
+        self.assertTrue(any("CANNOT_READ: state" in m for m in self.mails(run)))
+
+    def test_state_without_acted_is_still_read(self):
+        self.put('{"alerted": {"PANES_OVER_CAP": "2026-12-14T11:50:00Z"}}')
+        run = FakeRun([pane(i) for i in range(9)])
+        self.assertEqual(self.run_at(0, run, ["--reap-prefix", "tick"], ago=5), 1)
+        self.assertEqual(run.kinds(), ["list", "reap"])
+
+    def test_prefix_added_later_reaps_on_the_next_run(self):
+        nine = [pane(i) for i in range(9)]
+        self.run_at(0, FakeRun(nine), ago=5)
+        self.assertEqual(self.saved()["acted"], {})
+        run = FakeRun(nine)
+        self.run_at(10, run, ["--reap-prefix", "tick"], ago=5)
+        self.assertEqual(run.kinds(), ["list", "reap"])
+
+    def test_nudge_is_recorded_only_when_it_ran(self):
+        for answer, ran in (((0, "nothing to nudge"), True), ((1, "FAILED"), True), ((2, ""), False),
+                            ((-1, "no such file"), False), ((sg.TIMED_OUT, "timed out"), True),
+                            ((2, "nudged: seat STALLED\n"), True)):
+            if os.path.exists(self.state):
+                os.remove(self.state)
+            self.run_at(0, FakeRun([pane(1)], act=answer))
+            run = FakeRun([pane(1)], act=answer)
+            self.run_at(10, run)
+            self.assertEqual("nudge" in run.kinds(), not ran, answer)
+
+    def test_reaper_that_could_not_run_is_tried_again(self):
+        nine = [pane(i) for i in range(9)]
+        for answer, ran in (((0, "REAP STALE TABS: 0 matching panes, did nothing"), True),
+                            ((0, "REAP STALE TABS: could not run: orca"), False), ((2, ""), False)):
+            if os.path.exists(self.state):
+                os.remove(self.state)
+            self.run_at(0, FakeRun(nine, act=answer), ["--reap-prefix", "tick"], ago=5)
+            run = FakeRun(nine, act=answer)
+            self.run_at(10, run, ["--reap-prefix", "tick"], ago=5)
+            self.assertEqual("reap" in run.kinds(), not ran, answer)
+
+    def test_run_cmd_tells_a_timeout_from_a_failed_start(self):
+        self.assertEqual(sg.run_cmd([sys.executable, "-c", "import time; time.sleep(30)"], timeout=1)[0], sg.TIMED_OUT)
+        self.assertEqual(sg.run_cmd([os.path.join(self.tmp.name, "missing")])[0], -1)
+
+
+if __name__ == "__main__":
+    unittest.main()
