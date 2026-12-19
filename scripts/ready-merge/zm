@@ -56,21 +56,21 @@ PR_FIELDS = ("number,title,url,state,isDraft,headRefOid,mergeable,mergeStateStat
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 # Holds are read loosely: a false hit costs one skip with its reason, a miss merges a held PR.
 # No pattern knows every wording, so the hold list stays the sure way to hold a PR.
-_STOP = (r"\b(?:do ?not|don'?t|never) ?merge\b|\bdnm\b|\bon hold\b|\bnot (?:yet )?ready\b|\bnot yet mergeable\b|"
+_STOP = (r"\b(?:do ?not|don'?t|never) ?(?:merge|land)\b|\bnot (?:for|to be) merg(?:e|ed|ing)\b|\bdnm\b|\bon hold\b|\bnot (?:yet )?ready\b|\bnot yet mergeable\b|"
          r"\bneeds zaal\b|\bbefore (?:the )?merg(?:e|ing)\b|\bmerge (?:after|later)\b|"
          # at the start of a part only: "flag a pane waiting on Zaal" is a feature, not a hold
-         r"(?:^\W*|[,;:([]\s*|\s{2,})(?:hold(?:ing)?|wait(?:s|ing)?|blocked|stacked|paused|pending|depends) (?:on|by|for|until|till)\b")
-_STATE = r"(?:hold|wip|draft|blocked|paused|parked|waiting|pending)"
+         r"(?:^\W*|[,;:([]\s*|\s{2,})(?:await(?:s|ing)?|(?:hold(?:ing)?|wait(?:s|ing)?|blocked|stacked|paused|pending|depends) (?:on|by|for|until|till))\b")
+_STATE = r"(?:hold(?:ing)?|wip|work in progress|draft(?: pr)?|blocked|paused|parked|postponed|waiting|pending)"
 _HOLD_TITLE = re.compile(_STOP + r"|^\W*(?:hold|wip)\b|^\W*" + _STATE + r"\W*[:\])|]|[\[({]\W*" + _STATE +
                          r"\b|\b" + _STATE + r"\W*$|\b(?-i:HOLD|WIP)\b", re.I)
 _HOLD_LABEL = re.compile(_STOP + r"|\b" + _STATE + r"\b", re.I)
-_HOLD_BODY = re.compile(r"^\W*(?:status\W+)?" + _STATE + r"\W*(?:[:.]|$)|^\W*(?:hold|paused)\b|"
-                        r"\b(?:do ?not|don'?t|never) ?merge\b|\bdnm\b|\bnot (?:yet )?ready to merge\b|"
-                        r"^\W*(?:this (?:pr )?is )?(?:on hold|not (?:yet )?ready)\b|^\W*needs zaal\b", re.I)
+_HOLD_BODY = re.compile(r"^\W*(?:status\W+)?" + _STATE + r"\W*(?:[:.]|$)|^\W*(?:please )?(?:hold|paused)\b|"
+                        r"\b(?:do ?not|don'?t|never) ?(?:merge|land)\b|\bnot (?:for|to be) merg(?:e|ed|ing)\b|\bdnm\b|\bnot (?:yet )?ready to merge\b|"
+                        r"^\W*(?:status\W+|this (?:pr )?is )?(?:on hold|not (?:yet )?ready)\b|^\W*needs zaal\b", re.I)
 _WAIT_WORDS = (r"(?:(?:waits?|waiting|depends|depending|dependent|blocked|stacked|hold|holding|pending) "
                r"(?:on|by|for|until|till)|merges? (?:only )?after)\b[*_]*:?")
 _WAITS = re.compile(r"(?mi)^[ \t>*_+-]*" + _WAIT_WORDS + r"[ \t*_]*(\S[^\n]*)")
-_WAITS_REF = re.compile(r"(?i)\b(?:" + _WAIT_WORDS + r"|(?:needs|requires)\b[*_]*:?)"
+_WAITS_REF = re.compile(r"(?i)\b(?:" + _WAIT_WORDS + r"|(?:needs|requires|not (?:until|before)|rebase (?:on|onto|after)|merges? once)\b[*_]*:?)"
                         r"[ \t*_]*((?:PR |[\w./-]*#|https?://)[^\n]*)")
 _ZAALS_GO = re.compile(r"\bdo not merge (?:without|before|until) zaal's (?:merge )?(?:go|ok|okay|yes|word|approval)"
                        r"(?=\s*(?:$|[.,;)\]]))", re.I)

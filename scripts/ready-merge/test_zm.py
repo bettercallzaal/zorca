@@ -264,22 +264,25 @@ class Holds(Base):
                       "feat: HOLD until Monday", "x (hold for art)", "x - hold", "Don't merge: x", "dont merge yet",
                       "Don\u2019t merge x", "DNM: x", "Draft: x", "[Draft] x", "[blocked] x", "Not ready: x", "PAUSED: x",
                       "x, holding for review", "x - waiting on art", "Do not merge without Zaal's go on pricing", "Needs Zaal go before merge",
-                      "hold this one", "x [draft] y", "feat HOLD now"):
+                      "hold this one", "x [draft] y", "feat HOLD now", "Work in progress: x", "Draft PR: x", "Holding: x",
+                      "Awaiting Zaal: x", "x, awaiting art", "Postponed: x", "Don't land this", "Not for merge", "x (not to be merged)"):
             with self.subTest(title=title):
                 self.skipped(FakeGitHub([pr(title=title)]), "held by its title")
         for label in ("status: hold", "needs-hold", "do_not_merge", "on_hold", "status/blocked", "DNM", "paused", "needs-zaal", "waiting",
-                      "draft", "waiting-on-art"):
+                      "draft", "waiting-on-art", "awaiting-zaal", "postponed", "work-in-progress"):
             with self.subTest(label=label):
                 self.skipped(FakeGitHub([pr(labels=[{"name": label}])]), "held by a label")
         for line in ("Waits on: None yet, #5 merging", "Waits on: nothing but #5", "Waits on #5", "- Depends on #5",
                      "**Waits on:** Zaal", "Blocked by: o/r#5", "This one depends on #5 first.",
                      "Waits on: none\nDepends on #5", "Wait for PR 5", "Blocked until Zaal decides", "Stacked on #12",
-                     "Needs #5 merged first", "Merge after #5"):
+                     "Needs #5 merged first", "Merge after #5", "Merge once #5 lands", "Rebase on #44 first",
+                     "Do not merge without Zaal's go, and not until #5 lands"):
             with self.subTest(line=line):
                 self.skipped(FakeGitHub([pr(body="Author lane: desktop\n" + line + "\n")]), "waits on ")
 
         for line in ("Hold: waiting for Zaal", "Don't merge", "Please do not merge this yet.", "Status: blocked", "**HOLD**",
-                     "This PR is not ready", "Paused.", "Hold this one please"):
+                     "This PR is not ready", "Paused.", "Hold this one please", "Please hold this", "Status - on hold",
+                     "Don't land this yet", "Not for merge.", "Work in progress."):
             with self.subTest(line=line):
                 self.skipped(FakeGitHub([pr(body="Author lane: desktop\n" + line + "\n")]), "held by its text: ")
 
@@ -288,7 +291,8 @@ class Holds(Base):
                    {"body": "Author lane: desktop\nDocs only. Do not merge without Zaal's go. No env var.\n"},
                    {"title": "Fix draft emails and pending counts"}, {"title": "Blocked users page"},
                    {"body": "Author lane: desktop\nThe page shows drafts and pending items. It needs a rebuild.\n"},
-                   {"title": "Household page"}, {"title": "Docs: hold music notes"}, {"labels": [{"name": "unblocked"}]},
+                   {"title": "Household page"}, {"title": "Flag a pane awaiting Zaal"}, {"title": "Fix grid holding limits"},
+                   {"body": "Author lane: desktop\nRebased on #44. The landing page shows progress.\n"}, {"title": "Docs: hold music notes"}, {"labels": [{"name": "unblocked"}]},
                    {"latestReviews": [{"state": "APPROVED"}]},
                    {"body": "Author lane: desktop\nWaits on: none\n"}, {"body": "Author lane: desktop\n**Waits on:** Nothing.\n"}):
             with self.subTest(**kw):
