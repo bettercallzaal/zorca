@@ -16,8 +16,9 @@ Two checks, one run:
   PANES_OVER_CAP  more live agent panes than --pane-cap (default 8: the seat
                   plus 7 workers). A live pane holds an agent, is connected
                   and is not orphaned, as `orca terminal list --json` says.
-  CANNOT_READ     the board or the pane list could not be read. Never "all
-                  clear": it alerts like a catch and exits 2.
+  CANNOT_READ     the board, the pane list or the state file could not be
+                  read, or had the wrong shape (one bad pane entry is enough).
+                  Never "all clear": it alerts like a catch and exits 2.
 
 FAIL CLOSED. When any read failed (CANNOT_READ), it alerts only: no nudge
 and no reap. It still records the alert time, so a lasting fault (no token)
@@ -42,6 +43,8 @@ runs and writes nothing of its own. With --send, each NEW catch:
        footer, no prompt, WAITING FOR YOU), one handle at a time. With no
        --reap-prefix it alerts only.
      Nothing else is closed, restarted or sent. No VPS, no settings.
+     The action is recorded only when its script ran. One that could not start
+     or refused (an empty nudge allowlist) is tried again on the next run.
 
 The Notion token is read the same way scripts/precheck/has-work reads it:
 NOTION_TOKEN from ~/.zao/private/notion-precheck.env, or the file named by
@@ -71,6 +74,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 NUDGE = os.path.join(REPO, "scripts", "watcher", "nudge")
 REAPER = os.path.join(REPO, "scripts", "precheck", "reap-stale-tabs")
 TIMEOUT = 20
+TIMED_OUT = -2  # run_cmd: the command started and was stopped at its time limit
 
 
 class CannotRead(Exception):
@@ -152,7 +156,9 @@ def run_cmd(argv, timeout=60, env=None):
         res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                              env=env, encoding="utf-8", errors="replace")
         return res.returncode, res.stdout
-    except (OSError, subprocess.TimeoutExpired) as err:
+    except subprocess.TimeoutExpired as err:
+        return TIMED_OUT, str(err)
+    except OSError as err:
         return -1, str(err)
 
 
@@ -172,8 +178,29 @@ def live_panes(orca, run=run_cmd):
         raise CannotRead("orca terminal list: unexpected JSON shape")
     if result.get("truncated"):
         raise CannotRead("orca terminal list: the list was truncated")
-    return [r for r in rows if isinstance(r, dict) and r.get("agentIdentity")
+    # One bad entry makes the whole list unreadable. Skipping it would count low
+    # and could report all clear over the cap.
+    for i, row in enumerate(rows):
+        why = bad_pane(row)
+        if why:
+            raise CannotRead("orca terminal list: entry %d %s" % (i, why))
+    return [r for r in rows if r.get("agentIdentity")
             and r.get("connected") is not False and not r.get("orphaned")]
+
+
+def bad_pane(row):
+    """Why this terminal entry cannot be counted, or None. Never quotes its values."""
+    if not isinstance(row, dict):
+        return "is not an object"
+    if not isinstance(row.get("handle"), str) or not row["handle"]:
+        return "has no handle"
+    # A plain shell has no agentIdentity; that is a good entry, not an agent pane.
+    if not isinstance(row.get("agentIdentity"), (str, type(None))):
+        return "has an agentIdentity that is not text"
+    for name in ("connected", "orphaned"):
+        if not isinstance(row.get(name), (bool, type(None))):
+            return "has a %s that is not true or false" % name
+    return None
 
 
 # ---------------------------------------------------------------- checks
@@ -212,14 +239,31 @@ def due(state, key, now, repeat_min, kind="alerted"):
 
 
 def load_state(path):
+    """The saved stamps, or {} when there is no file yet. A wrong shape is CANNOT_READ.
+
+    "alerted" or "acted" may be absent (a file written before "acted" existed).
+    When present, each must map a catch key to an ISO time.
+    """
     try:
         with open(path) as fh:
             data = json.load(fh)
-        return data if isinstance(data, dict) else {}
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
         raise CannotRead("state file unreadable: %s" % path)
+    if not isinstance(data, dict):
+        raise CannotRead("state file is not a JSON object: %s" % path)
+    for kind in ("alerted", "acted"):
+        if kind not in data:
+            continue
+        if not isinstance(data[kind], dict):
+            raise CannotRead('state file: "%s" is not an object: %s' % (kind, path))
+        for when in data[kind].values():
+            try:
+                parse_iso(when)
+            except CannotRead:
+                raise CannotRead('state file: "%s" holds a value that is not a time: %s' % (kind, path))
+    return data
 
 
 def save_state(path, state):
@@ -261,23 +305,34 @@ def alert(line, opts, run=run_cmd):
 
 
 def act(key, opts, run=run_cmd):
-    """Run the guarded script that answers this catch. Returns a short note."""
+    """Run the guarded script that answers this catch. Returns (note, ran).
+
+    ran is True only when the script did its job, so a run that could not start
+    or refused is tried again on the next run instead of waiting out the hour.
+    """
     py = sys.executable or "python3"
     if key.startswith("BOARD_QUIET"):
         argv = [py, NUDGE, "--send"]
         if opts.from_handle:
             argv += ["--from", opts.from_handle]
-        code, _ = run(argv, timeout=600)
-        return "nudge exit %s" % code
+        code, out = run(argv, timeout=600)
+        # nudge: 0 = nudged or nothing to nudge, 1 = a send failed, 2 = could not
+        # run. It can also nudge a pane and still exit 2, so a "nudged:" line counts.
+        # A timeout started and may have nudged before it saved its own memory.
+        nudged = any(x.startswith("nudged: ") for x in (out or "").splitlines())
+        return "nudge exit %s" % code, code in (0, 1, TIMED_OUT) or nudged
     if key == "PANES_OVER_CAP":
         if not opts.reap_prefix:
-            return "no --reap-prefix, alert only"
+            return "no --reap-prefix, alert only", False
         argv = [py, REAPER]
         for p in opts.reap_prefix:
             argv += ["--title-prefix", p]
-        code, _ = run(argv, timeout=300)
-        return "reap-stale-tabs exit %s" % code
-    return "none"
+        code, out = run(argv, timeout=300)
+        # The reaper exits 0 even when it failed, and says so in its output.
+        failed = "REAP STALE TABS: could not run" in (out or "")
+        note = "reap-stale-tabs exit %s%s" % (code, ", could not run" if failed else "")
+        return note, code in (0, TIMED_OUT) and not failed
+    return "none", False
 
 
 # ---------------------------------------------------------------- main
@@ -364,7 +419,7 @@ def _main(opts, post, run, now):
             "test run, alert only" if opts.test_label else None)
     # Two stamps per catch, each with its own due time (seat verdict of 14 Dec,
     # comment 7698449418): "alerted" is set only when a channel reports sent;
-    # "acted" only when act() really ran, never when a hold kept it back. So a
+    # "acted" only when act() says its script ran, never when a hold kept it back. So a
     # mail outage cannot repeat the action every run, and an action held by a
     # read fault runs on the first clean run.
     alerted = dict(state.get("alerted", {}))
@@ -401,10 +456,17 @@ def _main(opts, post, run, now):
             if hold:
                 print("act: none (%s)" % hold)  # not stamped: it runs on the first clean run
             else:
-                print("act: %s" % act(key, opts, run=run))
-                acted[key] = stamp
+                note, ran = act(key, opts, run=run)
+                print("act: %s%s" % (note, "" if ran else " (not recorded as acted)"))
+                if ran:
+                    acted[key] = stamp
 
-    if opts.send and not opts.test_label:
+    # A bad state file stays in place until its alert is delivered. Saving over it
+    # sooner would lose the fault: the next run would read a good file.
+    state_fault = any(source == "state" for source, _ in errors)
+    if opts.send and not opts.test_label and state_fault and "CANNOT_READ:state" not in alerted:
+        print("state not saved: the state fault is not alerted yet, so the bad file is kept")
+    elif opts.send and not opts.test_label:
         # A catch that cleared is forgotten, so it alerts and acts at once if it comes back.
         state["alerted"] = {k: v for k, v in alerted.items() if k in keys_now}
         state["acted"] = {k: v for k, v in acted.items() if k in keys_now}

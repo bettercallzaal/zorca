@@ -13,7 +13,10 @@ full contract.
 |---|---|---|---|
 | BOARD_QUIET | no Agent orders row with Machine = Desktop or Agent = Desktop coordinator edited for 60 min | Orca mail to the seat, plus the notifier at rung 3 if set | `scripts/watcher/nudge --send`: the tick line to an idle standing pane only, after a fresh live read |
 | PANES_OVER_CAP | more than 8 live agent panes | same | `scripts/precheck/reap-stale-tabs` for each `--reap-prefix`: finished automation panes only |
-| CANNOT_READ | board or pane list unreadable | same | none; exit 2 |
+| CANNOT_READ | board, pane list or state file unreadable or the wrong shape | same | none; exit 2 |
+
+An action is recorded only when its script ran. One that could not start or
+refused is tried again on the next run.
 
 Dry run is the default; `--send` alerts and acts. A catch alerts again only
 after 60 minutes while it lasts. It never closes a busy pane, never restarts
