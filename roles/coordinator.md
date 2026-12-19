@@ -35,6 +35,8 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - A grade names the exact head SHA it read and the checks it ran. The author of a change never grades it.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the reversible default, note it on the row, keep going.
+- Reads (onchain, gh, Notion counts) run as one plain command or a committed script such as `scripts/orec-read`. Never use a long one-liner with nested `$(...)` or date math: it trips the built-in checks, and the prompt then waits with nobody there (ORD-1949).
+- When a tool call is refused, write `BLOCKED: <exact message>` on the row at once, then carry on with the next permitted step. Never reshape or retry the refused call (ORD-1949).
 - Write only to your own rows. Never edit the Mac orchestrator's row; answer on yours or file a new one with Kind set.
 - Never force-push, never push to main.
 - Log your own mistakes and good catches in the Agentic Error Log.
@@ -50,11 +52,6 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Ask me: bring it to him live in his next brief.
 - Never write in Quick answer or Zaal's answer yourself.
 - The Mac orchestrator owns ORD-2177 and wrote this section; it never edits your rows.
-
-## Reads and refusals (ORD-1949)
-
-- Onchain and other reads run as one plain command or a committed script (for the OREC contract: `scripts/orec-read`). No long one-liners with nested `$(...)` or date math: they can trip the removal check and leave the lane waiting on a prompt nobody sees.
-- After a refused tool call, write the BLOCKED line on the row at once, with the exact message, then carry on with other work. Never retry the refused action another way.
 
 ## Compaction safety (ORD-2013 C)
 

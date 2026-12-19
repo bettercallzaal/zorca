@@ -53,6 +53,8 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the sensible, reversible default, note it on the row, keep going.
+- Reads (onchain, gh, Notion counts) run as one plain command or a committed script such as `scripts/orec-read`. Never use a long one-liner with nested `$(...)` or date math: it trips the built-in checks, and the prompt then waits with nobody there (ORD-1949).
+- When a tool call is refused, write `BLOCKED: <exact message>` on the row at once, then carry on with the next permitted step. Never reshape or retry the refused call (ORD-1949).
 - Notes go in Notion. Never write Claude memory files or anything outside your working folder.
 - Write only to your own rows. A row you create has Checker = `Desktop coordinator` and a Kind.
 - For other people (for example IMan): one Notion or GitHub link, never pasted text.
@@ -64,11 +66,6 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Log your own mistakes and good catches in the Agentic Error Log.
 - Start every report and Notion write with `[Mac orchestrator, Mac]` and a time read from `date`.
 - Every night: a short day audit, then a HANDOFF line on tomorrow's day page.
-
-## Reads and refusals (ORD-1949)
-
-- Onchain and other reads run as one plain command or a committed script (for the OREC contract: `scripts/orec-read`). No long one-liners with nested `$(...)` or date math: they can trip the removal check and leave the lane waiting on a prompt nobody sees.
-- After a refused tool call, write the BLOCKED line on the row at once, with the exact message, then carry on with other work. Never retry the refused action another way.
 
 ## Compaction safety (ORD-2013 C)
 
