@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""name-canary: flag an agent pane whose replies do not start with "Zaal,".
+
+Zaal's rule (ORD-2415, Agent orders page id 436074f5adac81a380adfca29d3bca71,
+his yes Mon 14 Dec 2026, from the ORD-2163 proposal): every agent pane starts
+each reply with "Zaal,". A reply without it is a sign the session has drifted.
+The fix is Zaal's: /compact mid-task, or a new tab and close the old one.
+Never /clear.
+
+This watcher uses no AI. It reads each pane's rendered screen, lists the text
+replies on it, and checks the first word of every reply it has not seen
+before. It never types into a pane, never compacts, never closes a tab. It
+prints one line per pane and keeps a small state file so that:
+  - a pane is flagged only after two untagged replies in a row,
+  - a tagged reply anywhere since the last run resets the streak,
+  - a flagged pane is reported at most once per hour, across restarts.
+
+Sources:
+  orca            the local machine's Orca panes (orca terminal list / read --screen)
+  tmux:USER@HOST  every pane of every tmux session on a remote host over ssh;
+                  a bare ssh alias (tmux:HOST) is allowed by design. A host
+                  starting with "-" is refused and ssh gets "--" first.
+
+Usage:
+  name-canary [--source orca] [--source tmux:USER@HOST] [--state FILE] [--tag "Zaal,"]
+
+Output lines start with FLAG, MISS, OK, NOREPLY, SKIP or WARN. Exit 0 on a
+clean run (flags are output, not failures); exit 2 when a source could not be
+read or the state file was unreadable, so a broken read is never mistaken for
+calm.
+
+Known limits:
+  - Only what is on the rendered screen is seen. A reply that scrolled off
+    between two runs is not counted either way.
+  - Two replies with the same first line and the same 3 lines above it share
+    one key, so the second is not counted as new.
+  - tmux sessions whose names have spaces or other characters outside
+    [A-Za-z0-9_.-] are skipped.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+TAG = "Zaal,"
+BULLETS = ("\u25cf", "\u23fa")  # the reply bullet on Windows/Linux and on the Mac
+# A bullet line that is not a text reply: a tool call such as "Bash(" or
+# "notion-fetch(", or a background notice from the harness.
+NOT_REPLY = re.compile(
+    r"^(?:[A-Za-z_][\w.:-]*\(|Agent \"|Task \"|Background |Shell |Update |Read |Write |Edit )"
+)
+ELAPSED = re.compile(r"\u00b7 (?:\d+h )?(?:\d+m )?\d+s\b")
+SKIP_TITLE = re.compile(r"codex|cmd\.exe|powershell|bash$", re.I)
+HOST = re.compile(r"[A-Za-z0-9_][\w.-]*(?:@[A-Za-z0-9_][\w.-]*)?", re.ASCII)  # used with fullmatch
+TMUX_TARGET = re.compile(r"[\w.-]+:\d+\.\d+", re.ASCII)  # used with fullmatch
+CONTEXT = 3  # lines above a reply that go into its key
+HOUR = 3600
+
+
+def replies(lines):
+    """Every text reply on screen, oldest first, as (key, first_line).
+
+    A reply's first line carries the bullet at column 0; indented bullets belong
+    to the status bar. Tool calls and harness notices (which end in
+    " \u00b7 <elapsed>") also carry the bullet and are skipped. The key hashes
+    the reply line with the lines above it, so two replies with the same first
+    line are still told apart.
+    """
+    out = []
+    for i, s in enumerate(lines):
+        if ELAPSED.search(s):
+            continue
+        for b in BULLETS:
+            if s.startswith(b):
+                body = s[len(b):].strip()
+                if body and not NOT_REPLY.match(body):
+                    ctx = "\n".join(lines[max(0, i - CONTEXT):i + 1])
+                    out.append((hashlib.sha1(ctx.encode("utf-8")).hexdigest()[:16], body))
+                break
+    return out
+
+
+def new_replies(lines, last_key):
+    """The replies after the one last seen; all of them when it is gone."""
+    rs = replies(lines)
+    keys = [k for k, _ in rs]
+    if last_key in keys:
+        return rs[keys.index(last_key) + 1:]
+    return rs
+
+
+def step(state, pane, lines, now, tag=TAG):
+    """Update one pane's state from one screen.
+
+    Returns (kind, latest_first_line, flag). kind is ok, miss or noreply.
+    flag is True when the pane has two or more untagged replies in a row and
+    was not flagged in the last hour.
+    """
+    st = state.setdefault(pane, {"misses": 0, "last_key": None, "last_flag": None})
+    rs = new_replies(lines, st["last_key"])
+    if not rs:
+        return ("noreply" if not replies(lines) else "seen"), None, False
+    for key, body in rs:
+        st["last_key"] = key
+        st["misses"] = 0 if body.startswith(tag) else st["misses"] + 1
+    latest = rs[-1][1]
+    kind = "ok" if latest.startswith(tag) else "miss"
+    flag = False
+    if st["misses"] >= 2 and (st["last_flag"] is None or now - st["last_flag"] >= HOUR):
+        st["last_flag"] = now
+        flag = True
+    return kind, latest, flag
+
+
+def shape_error(data):
+    """None when data is a valid state map, else what is wrong with it."""
+    if not isinstance(data, dict):
+        return "not a JSON object"
+    for pane, st in data.items():
+        if not isinstance(st, dict):
+            return "pane %r is not an object" % pane
+        m, k, f = st.get("misses"), st.get("last_key", 0), st.get("last_flag", 0)
+        if type(m) is not int or m < 0:
+            return "pane %r has no valid misses count" % pane
+        if not (k is None or isinstance(k, str)):
+            return "pane %r has a bad last_key" % pane
+        if not (f is None or type(f) is int):
+            return "pane %r has a bad last_flag" % pane
+        if "last_key" not in st or "last_flag" not in st:
+            return "pane %r is missing last_key or last_flag" % pane
+    return None
+
+
+def load_state(path):
+    """(state, warning). A missing file is a first run; anything else unreadable is a warning."""
+    if not os.path.exists(path):
+        return {}, None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        bad = shape_error(data)
+        if bad:
+            raise ValueError(bad)
+        return data, None
+    except (OSError, ValueError) as e:
+        return {}, "state file %s unreadable (%s); streaks and hourly limits restart" % (path, e)
+
+
+def save_state(path, state):
+    """Write atomically: a temp file in the same folder, then rename over."""
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".name-canary.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def run(cmd, timeout=30):
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError("%s rc=%d: %s" % (cmd[0], p.returncode, (p.stderr or "").strip()[:200]))
+    return p.stdout
+
+
+def panes_orca():
+    data = json.loads(run(["orca", "terminal", "list", "--json"]))
+    res = data.get("result", data)
+    terms = res.get("terminals", []) if isinstance(res, dict) else res
+    for t in terms:
+        title = t.get("title") or t.get("name") or ""
+        handle = t.get("handle")
+        if not handle or SKIP_TITLE.search(title):
+            continue
+        out = json.loads(run(["orca", "terminal", "read", "--terminal", handle, "--screen", "--json"]))
+        term = out.get("result", {}).get("terminal", {})
+        if term.get("source") not in (None, "screen"):
+            yield "orca:" + handle, title, None  # no rendered screen: cannot judge
+            continue
+        yield "orca:" + handle, title, term.get("tail", [])
+
+
+def check_host(host):
+    if host.startswith("-") or not HOST.fullmatch(host):
+        raise ValueError("refusing host %r: expected user@host or host" % host)
+    return host
+
+
+def panes_tmux(host):
+    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", check_host(host)]
+    targets = run(ssh + ["tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index}'"]).splitlines()
+    for t in targets:
+        if not TMUX_TARGET.fullmatch(t):
+            continue
+        screen = run(ssh + ["tmux capture-pane -p -t '%s'" % t]).splitlines()
+        yield "tmux:%s:%s" % (host, t), t, screen
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--source", action="append", default=None)
+    ap.add_argument("--state", default=os.path.join(os.path.expanduser("~"), ".zao", "state", "name-canary.json"))
+    ap.add_argument("--tag", default=TAG)
+    a = ap.parse_args(argv)
+    sources = a.source or ["orca"]
+    state, warn = load_state(a.state)
+    broken = 0
+    if warn:
+        broken += 1
+        print("WARN " + warn)
+    now = int(time.time())
+    for src in sources:
+        try:
+            if src == "orca":
+                gen = panes_orca()
+            elif src.startswith("tmux:"):
+                gen = panes_tmux(src.split(":", 1)[1])
+            else:
+                raise ValueError("unknown source %r" % src)
+            for pane, title, lines in gen:
+                if lines is None:
+                    print("SKIP %s (%s): no rendered screen" % (pane, title))
+                    continue
+                kind, latest, flag = step(state, pane, lines, now, a.tag)
+                if flag:
+                    print("FLAG %s (%s): %d replies in a row without %r; latest: %s"
+                          % (pane, title, state[pane]["misses"], a.tag, (latest or "")[:80]))
+                elif kind == "miss":
+                    print("MISS %s (%s): %d in a row; latest: %s"
+                          % (pane, title, state[pane]["misses"], (latest or "")[:80]))
+                elif kind == "ok":
+                    print("OK %s (%s)" % (pane, title))
+                elif kind == "seen":
+                    print("OK %s (%s): no new reply, streak %d" % (pane, title, state[pane]["misses"]))
+                else:
+                    print("NOREPLY %s (%s)" % (pane, title))
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
+            broken += 1
+            print("SKIP %s: could not read: %s" % (src, e))
+    save_state(a.state, state)
+    return 2 if broken else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
