@@ -260,20 +260,34 @@ class Holds(Base):
 
     def test_holds_written_other_ways(self):
         for title in ("feat: x [HOLD]", "fix: thing (WIP)", "feat: x - on hold", "[do-not-merge] x", "DO-NOT-MERGE x",
-                      "feat: HOLD until Monday", "x (hold for art)", "x - hold"):
+                      "feat: HOLD until Monday", "x (hold for art)", "x - hold", "Don't merge: x", "dont merge yet",
+                      "Don\u2019t merge x", "DNM: x", "Draft: x", "[Draft] x", "[blocked] x", "Not ready: x", "PAUSED: x",
+                      "x, holding for review", "x - waiting on art", "Do not merge without Zaal's go on pricing", "Needs Zaal go before merge",
+                      "hold this one", "x [draft] y", "feat HOLD now"):
             with self.subTest(title=title):
                 self.skipped(FakeGitHub([pr(title=title)]), "held by its title")
-        for label in ("status: hold", "needs-hold", "do_not_merge", "on_hold", "status/blocked"):
+        for label in ("status: hold", "needs-hold", "do_not_merge", "on_hold", "status/blocked", "DNM", "paused", "needs-zaal", "waiting",
+                      "draft", "waiting-on-art"):
             with self.subTest(label=label):
                 self.skipped(FakeGitHub([pr(labels=[{"name": label}])]), "held by a label")
         for line in ("Waits on: None yet, #5 merging", "Waits on: nothing but #5", "Waits on #5", "- Depends on #5",
                      "**Waits on:** Zaal", "Blocked by: o/r#5", "This one depends on #5 first.",
-                     "Waits on: none\nDepends on #5"):
+                     "Waits on: none\nDepends on #5", "Wait for PR 5", "Blocked until Zaal decides", "Stacked on #12",
+                     "Needs #5 merged first", "Merge after #5"):
             with self.subTest(line=line):
                 self.skipped(FakeGitHub([pr(body="Author lane: desktop\n" + line + "\n")]), "waits on ")
 
+        for line in ("Hold: waiting for Zaal", "Don't merge", "Please do not merge this yet.", "Status: blocked", "**HOLD**",
+                     "This PR is not ready", "Paused.", "Hold this one please"):
+            with self.subTest(line=line):
+                self.skipped(FakeGitHub([pr(body="Author lane: desktop\n" + line + "\n")]), "held by its text: ")
+
     def test_control_words_that_are_not_holds(self):
-        for kw in ({"title": "Household page"}, {"title": "Docs: hold music notes"}, {"labels": [{"name": "unblocked"}]},
+        for kw in ({"title": "Flag a pane waiting on Zaal after 5 minutes"}, {"title": "x (do not merge before Zaal's OK)"},
+                   {"body": "Author lane: desktop\nDocs only. Do not merge without Zaal's go. No env var.\n"},
+                   {"title": "Fix draft emails and pending counts"}, {"title": "Blocked users page"},
+                   {"body": "Author lane: desktop\nThe page shows drafts and pending items. It needs a rebuild.\n"},
+                   {"title": "Household page"}, {"title": "Docs: hold music notes"}, {"labels": [{"name": "unblocked"}]},
                    {"latestReviews": [{"state": "APPROVED"}]},
                    {"body": "Author lane: desktop\nWaits on: none\n"}, {"body": "Author lane: desktop\n**Waits on:** Nothing.\n"}):
             with self.subTest(**kw):
@@ -411,6 +425,7 @@ class Checker(Base):
         self.skipped(FakeGitHub([pr(title="Tidy (ORD-12)")]), "no 'Checker:' line")
         self.skipped(FakeGitHub([pr(headRefName="desktop/ord12-tidy")]), "no 'Checker:' line")
         self.skipped(FakeGitHub([pr(title="Tidy (ORD-12)", body="Author lane: desktop\nChecker: none\n")]), "names nobody")
+        self.skipped(FakeGitHub([pr(body=self.BODY + "Checker: Zaal\n")]), "more than one 'Checker:' line")
 
     def test_accepted_and_zaal(self):
         self.zm(FakeGitHub([pr(body=self.BODY)], {1: [verdict(), self.accept()]}))
@@ -421,6 +436,9 @@ class Checker(Base):
 
 
 class Reads(unittest.TestCase):
+    def test_an_agent_check_that_breaks_counts_as_an_agent(self):
+        self.assertTrue(ZM.agent_session(object()))
+
     def gh(self, *answers):
         left = list(answers)
         return ZM.GitHub(GATE, runner=lambda cmd, timeout=0: left.pop(0), sleep=lambda s: None)
