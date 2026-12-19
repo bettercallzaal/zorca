@@ -224,7 +224,8 @@ def run_batch(
         emit(f"  [{idx}/{len(passing)}] MERGING        {e['repo']}#{e['number']} [{e['head'][:8]}]...")
         extra = [a for a in e["extra_args"] if a != "--no-wait-main"]
         cmd = [zao_merge_bin, e["repo"], str(e["number"]), "--head", e["head"], *extra, "--no-wait-main"]
-        rc, out, err = runner(cmd, timeout=240)
+        frozen, why = merge_freeze.freeze_state()  # read again each time: the freeze may go back on mid-run
+        rc, out, err = (2, "", f"REFUSED: {why}") if frozen else runner(cmd, timeout=240)
         if rc != 0:
             err_msg = (out + "\n" + err).strip()[:300]
             results["merged"].append({**e, "merged": False, "error": err_msg})

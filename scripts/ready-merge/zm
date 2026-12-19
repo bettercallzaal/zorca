@@ -77,7 +77,10 @@ _ZAALS_GO = re.compile(r"\bdo not merge (?:without|before|until) zaal's (?:merge
 _NO_WAIT = re.compile(r"(?:none|nothing|n/a)[ \t.*_]*$", re.I)
 _ORDER = re.compile(r"(?<![A-Za-z0-9])ORD-?\d+", re.I)
 _CHECKER = re.compile(r"(?mi)^[ \t>*_]*Checker[*_]*:[ \t*_]*([^\n]*?)[ \t.*_]*$")
-_ACCEPT = re.compile(r"^Checker acceptance \(([^)\n]+)\), head ([0-9a-f]{40}): \*\*(ACCEPTED|REJECTED)\*\*")
+_ACCEPT = re.compile(r"^Checker acceptance \(([^)\n]+)\), head ([0-9a-f]{40}): \*\*(ACCEPTED|REJECTED)\*\*[ .]*$")
+# The whole first line, so "NOT **CLEAN**" or a second word after it is not a CLEAN.
+_CLEAN = re.compile(r"^Seat evaluator (?:re-)?verdict(?: \([^\n]*\))?, head ([0-9a-f]{40}): \*\*CLEAN\*\*[ .]*$")
+_NOBODY = ("", "none", "unknown", "tbd", "n/a", "na", "?")
 _NEG = re.compile(r"\b(?:NEEDS[_ -]WORK|CHANGES[_ -](?:NEEDED|REQUESTED))\b", re.I)
 _NEG_LINE = re.compile(r"^\W*(?:verdict\W*)?" + _NEG.pattern, re.I)
 _HEX = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
@@ -85,10 +88,11 @@ _MODELS = (("codex", re.compile(r"\b(?:codex|gpt)", re.I)),
            ("claude", re.compile(r"\b(?:claude|opus|sonnet|haiku|fable)\b", re.I)),
            ("gemini", re.compile(r"\b(?:gemini|antigravity|neon)\b", re.I)))
 # Broad on purpose: a false hit asks for one more grade, a miss lets a money change in on one.
-_SENSITIVE = re.compile(r"auth(?!or)|login|session|siwe|signer|wallet|treasur|payment|payout|money|financ|"
+_SENSITIVE = re.compile(r"auth(?!or(?!i[sz]))|login|session|middleware|permission|siwe|signer|wallet|treasur|payment|payout|money|financ|"
                         r"escrow|contract|on-?chain|token|respect|\.sol$", re.I)
 _SENSITIVE_CODE = re.compile(r"sendTransaction|writeContract|walletClient|eth_[a-z]+|parseEther|privateKey|"
-                             r"claimFee|\.transfer\(|stripe|signIn|password|respect|\b0x[0-9a-f]{40}\b", re.I)
+                             r"claimFee|\.transfer\(|stripe|sign_?in|password|respect|"
+                             r"auth(?!or(?!i[sz]))|login|session|middleware|cookie|\bjwt|csrf|is_?admin|\b0x[0-9a-f]{40}\b", re.I)
 _GOOD = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 
 
@@ -189,7 +193,8 @@ def needs_work_at(gate, head, comments):
     unnamed = None
     for _login, body in comments:
         m = gate.VERDICT_LINE.match((body or "").lstrip()[:400])
-        if m and m.group(2) == "CLEAN":  # a CLEAN re-verdict may name the earlier NEEDS_WORK
+        if m and _CLEAN.match(first_line(body)) and not any(_NEG_LINE.match(ln) for ln in body.splitlines()):
+            # a CLEAN re-verdict may name the earlier NEEDS_WORK
             if _login == gate.VERDICT_LOGIN and m.group(1) == head:
                 unnamed = None
             continue
@@ -206,12 +211,28 @@ def needs_work_at(gate, head, comments):
     return unnamed
 
 
-def clean_models(gate, head, comments):
-    """The different models with an exact-form CLEAN at this head. A verdict naming no model, or two, counts for none."""
+def lane(name):
+    """A lane name ready to compare, or None when it names nobody."""
+    name = (name or "").strip().lower()
+    return None if name in _NOBODY else name
+
+
+def newest_is_exact(gate, head, comments):
+    """True when the newest verdict zao-merge reads at this head is a CLEAN in the exact form, with nothing around it."""
+    lines = [first_line(body) for login, body in comments if login == gate.VERDICT_LOGIN
+             for m in [gate.VERDICT_LINE.match((body or "")[:400])] if m and m.group(1) == head]
+    return bool(lines) and bool(_CLEAN.match(lines[-1]))
+
+
+def clean_models(gate, head, comments, author):
+    """The different models with an exact-form, independent CLEAN at this head. A verdict naming no model, or two,
+    counts for none, and so does one with no grading lane or the author's own."""
     found = set()
     for login, body in comments:
-        m = gate.VERDICT_LINE.match((body or "")[:400])
-        if login != gate.VERDICT_LOGIN or not m or m.group(1) != head or m.group(2) != "CLEAN":
+        m = _CLEAN.match(first_line(body))
+        if login != gate.VERDICT_LOGIN or not m or m.group(1) != head:
+            continue
+        if lane(gate.verdict_grader(head, [(login, body)])) in (None, author):
             continue
         named = [name for name, rx in _MODELS if rx.search(first_line(body))]
         if len(named) == 1:
@@ -249,7 +270,7 @@ def check_checker(gate, pr, head, comments):
     if len(named) > 1:
         return False, "more than one 'Checker:' line"
     who = named[0].strip()
-    if not who or who.lower() in ("none", "unknown", "tbd", "n/a"):
+    if not who or who.lower() in _NOBODY:
         return False, "'Checker:' line names nobody"
     if who.lower() == "zaal":
         return True, "checker Zaal (your y)"
@@ -311,14 +332,16 @@ def evaluate(gh, gate, ready, repo, number, holds):
             why.append("NEEDS_WORK at this head: %s" % negative[:90])
         elif word != "READY":
             why.append("%s: %s" % (word, detail))
+        elif not newest_is_exact(gate, head, comments):
+            why.append("MALFORMED: the newest verdict line has words around its CLEAN")
         else:
-            author, grader = gate.author_of(pr.get("body")), gate.verdict_grader(head, comments)
+            author, grader = lane(gate.author_of(pr.get("body"))), lane(gate.verdict_grader(head, comments))
             row["grader"] = grader or ""
             if not author:
                 why.append("no 'Author lane:' line, so the grade cannot be shown to be independent")
             elif not grader:
-                why.append("the verdict has no 'Grading lane:' line, so it cannot be shown to be independent")
-            elif author.lower() == grader.lower():
+                why.append("the verdict has no 'Grading lane:' that names a lane, so it cannot be shown to be independent")
+            elif author == grader:
                 why.append("graded by its own author lane (%s)" % author)
             files = [f.get("path") or "" for f in pr.get("files") or []]
             hit = next((p for p in [title] + files if _SENSITIVE.search(p)), None)
@@ -329,7 +352,7 @@ def evaluate(gh, gate, ready, repo, number, holds):
                 code = None if diff is None else _SENSITIVE_CODE.search(
                     "\n".join(ln for ln in diff.splitlines() if ln[:1] in "+-"))
                 hit = "the diff could not be read" if diff is None else code and "code: " + code.group(0)
-            models = clean_models(gate, head, comments)
+            models = clean_models(gate, head, comments, author)
             if hit and len(models) < 2:
                 why.append("auth, money or Respect change (%s) needs CLEAN from two models, has %s"
                            % (hit[:50], ", ".join(sorted(models)) or "none named"))
@@ -396,7 +419,7 @@ def merge(args, deps=None):
         return 2
     runner = d.get("runner") or run_cmd
     gh = d.get("gh") or GitHub(gate, runner)
-    freeze = d.get("freeze") or merge_freeze.freeze_state
+    freeze = merge_freeze.freeze_state
 
     if not args.dry_run:
         if (d.get("agent") or (lambda: agent_session(batch)))():

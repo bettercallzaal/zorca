@@ -100,6 +100,8 @@ class Base(unittest.TestCase):
         self.freeze_file = os.path.join(tmp, "freeze.txt")
         self.write(self.batch.HOLD_FILE, "# none\n")
         self.write(self.freeze_file, "OFF 2026-12-18 test lift\n")
+        self.addCleanup(setattr, ZM.merge_freeze, "FREEZE_FILE", ZM.merge_freeze.FREEZE_FILE)
+        ZM.merge_freeze.FREEZE_FILE = self.freeze_file
         self.asked = []
 
     @staticmethod
@@ -118,8 +120,7 @@ class Base(unittest.TestCase):
                 raise answer
             return answer
         deps = {"batch": self.batch, "gate": GATE, "ready": READY, "gh": gh, "runner": self.runner, "ask": ask,
-                "agent": lambda: agent, "tty": lambda: tty,
-                "freeze": lambda: ZM.merge_freeze.freeze_state(self.freeze_file)}
+                "agent": lambda: agent, "tty": lambda: tty}
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = ZM.main(["merge", *flags], deps)
@@ -358,10 +359,20 @@ class Verdicts(Base):
                                         verdict(who="Codex, re-check after NEEDS_WORK at %s" % H[:8])]}))
         self.assertEqual(len(self.runner.merges()), 1)
 
+    def test_a_clean_with_other_words_around_it_is_not_clean(self):
+        form = "Seat evaluator verdict (Codex), head %s: %%s\n\nGrading lane: abc\n" % H
+        for text in ("NOT **CLEAN** - **NEEDS_WORK**", "NOT **CLEAN**", "**CLEAN** once the blocker is fixed"):
+            with self.subTest(text=text):
+                self.skipped(FakeGitHub([pr()], {1: [(ME, form % text)]}), "o/r#1  ")
+                self.skipped(FakeGitHub([pr()], {1: [verdict(), (ME, form % text)]}), "o/r#1  ")
+        self.verdicts([(ME, form % "**CLEAN**" + "\nNEEDS_WORK: two blockers\n")], "NEEDS_WORK at this head")
+
     def test_independence(self):
+        for nobody in ("UNKNOWN", "none", "TBD"):
+            self.verdicts([verdict(lane=nobody)], "no 'Grading lane:' that names a lane")
         self.verdicts([verdict(lane="Desktop")], "graded by its own author lane")
         self.verdicts([verdict()], "no 'Author lane:' line", body="")
-        self.verdicts([(ME, verdict()[1].split("\n")[0])], "no 'Grading lane:' line")
+        self.verdicts([(ME, verdict()[1].split("\n")[0])], "no 'Grading lane:' that names a lane")
 
     def test_unreadable_comments_skip_only_that_pr(self):
         gh = FakeGitHub([pr(), pr(number=2)], {1: ZM.ReadError("gh failed"), 2: [verdict()]})
@@ -374,11 +385,16 @@ class Verdicts(Base):
         same = [verdict(), verdict(who="Codex second run", lane="w2")]
         vague = [verdict(who="Claude Opus"), verdict(who="Codex and Claude", lane="w2")]
         files = {"files": [{"path": "src/lib/WalletButton.tsx"}]}
-        for comments in (one, same, vague):
+        own = [verdict(who="Claude Opus", lane="desktop"), verdict()]
+        unnamed = [verdict(who="Claude Opus", lane="unknown"), verdict()]
+        for comments in (one, same, vague, own, unnamed):
             self.verdicts(comments, "needs CLEAN from two models", **files)
         self.verdicts(one, "needs CLEAN from two models", title="Respect: new rank page")
         self.verdicts(one, "the file list is incomplete", changedFiles=140)
         self.skipped(FakeGitHub([pr(files=[{"path": "index.html"}])], diff="+ await sendTransaction(x)\n"), "code: sendTransaction")
+        for code in ('- if (!session.user) return redirect("/login");', "+ requireAuth(req)", "+ authorize(user)"):
+            self.skipped(FakeGitHub([pr(title="Update the page")], diff=code + "\n"), "code: ")
+        self.skipped(FakeGitHub([pr(files=[{"path": "src/middleware.ts"}])]), "(src/middleware.ts)")
         self.skipped(FakeGitHub([pr()], diff=None), "the diff could not be read")
         self.zm(FakeGitHub([pr(**files)], {1: two}))
         self.assertEqual(len(self.runner.merges()), 1)
@@ -417,7 +433,8 @@ class Checker(Base):
         for extra, reason in (([], "no acceptance from checker"), ([self.accept(head=H2)], "no acceptance"),
                               ([self.accept(who="Muse ZAO")], "no acceptance"), ([self.accept(login="x")], "no acceptance"),
                               ([self.accept(), self.accept("REJECTED")], "rejected this head"),
-                              ([self.accept(), (ME, "Checker acceptance: no, please wait")], "malformed")):
+                              ([self.accept(), (ME, "Checker acceptance: no, please wait")], "malformed"),
+                              ([(ME, self.accept()[1] + " is incorrect, **REJECTED**")], "malformed")):
             with self.subTest(reason=reason):
                 self.skipped(FakeGitHub([pr(body=self.BODY)], {1: [verdict()] + extra}), reason)
 

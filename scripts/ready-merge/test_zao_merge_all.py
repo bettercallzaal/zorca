@@ -108,6 +108,8 @@ class T(unittest.TestCase):
 
     def test_in_agent_session_sees_env_marker_and_ancestor(self):
         self.assertTrue(MA.in_agent_session(env={"CLAUDECODE": "1"}))
+        self.assertTrue(MA.in_agent_session(env={"CODEX_THREAD_ID": "x"}, ps=lambda pid: ["1", "login"]))
+        self.assertTrue(MA.in_agent_session(env={}, ps=lambda pid: ["1", "Codex.exe"]))
         chain = {os.getppid(): ["50", "zsh"], 50: ["1", "/x/claude"]}
         self.assertTrue(MA.in_agent_session(env={}, ps=lambda pid: chain[pid]))
         chain2 = {os.getppid(): ["50", "zsh"], 50: ["1", "login"]}
