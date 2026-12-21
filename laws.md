@@ -44,3 +44,8 @@ One coordinator per machine (Zaal, 13 Dec 2026, LEVEL 9, ORD-2356), not yet on t
 - Only the seat asks Zaal, in one batch on Waiting on Zaal. Workers send their questions to the seat.
 - Sessions that stay are named `Worker N, <order>`.
 - A tick check: if more than one live session is named coordinator, seat or tick (the extra sessions on Dec 13 were named 'Zorca coordinator hourly tick'), alert the seat. Each duplicate hands its work to the seat, then closes only its own pane once its current step is done. A duplicate never closes or deletes another session, row or branch; the seat still closes idle panes only under the standing go list (after a live check, never live work).
+
+Notion reorg (Zaal, 24 Nov 2026, ORD-461, https://app.notion.com/p/422074f5adac8110a76cc6b378ccd9ad), not yet on the laws page:
+
+- New review, status and plan pages go under Agent-created docs: reviews and status pages (https://app.notion.com/p/422074f5adac81cd8feafc8c5c4444e2), never loose in The ZAO Teamspace Home.
+- Link, never copy, from the joint home (The ZAO + Eden Creators Teamspace Home). Dan's, Rosmari's and Cosmo's work is linked from The ZAO side, not duplicated.
