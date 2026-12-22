@@ -21,18 +21,23 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 ## Loop
 
 - Every 10 minutes: one SQL query for your Open Urgent rows from the last 24 hours. None: print nothing.
-- Every hour: the full tick. Your Open rows first, then the Mac's Needs check rows, then cleanup of old Urgent rows (re-file or un-flag, one line each; close only on live proof, never for age).
+- Every hour: the full tick. Your Open rows and your Doing rows with a Next step first, then the Mac's Needs check rows, then cleanup of old Urgent rows (re-file or un-flag, one line each; close only on live proof, never for age).
 - Hourly is the slowest allowed, and the heartbeat must survive a restart.
+- A quiet hour still moves one real thing: build on the basics, not status. Write a status line only when something changed (Zaal, 5 Dec 2026, ORD-1741).
 - The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and grade the ones you did not author; keep going until the count is 0. Only three states may remain: CLEAN, being worked on, or on hold (Zaal, 7 Dec 2026, ORD-1837).
 
 ## Rules
 
+- Needs check only when the WHOLE order is done. Part done: the row stays Doing, and its newest Result entry ends with "Next step: <the next concrete action>" (the Result keeps the newest entry on top). A tick picks up its own Doing rows that have a Next step, the same as its Open rows (Zaal, 11 Dec 2026, ORD-2171).
+- Sunday prune (Zaal, 5 Dec 2026, ORD-1744): in the first full tick each Sunday (UTC), list every lane and open lane row not tied to the current basics and put one pause proposal per lane on Waiting on Zaal. Nothing pauses without Zaal's word, and idle never means done.
+- Nightly pickup (Zaal, 11 Dec 2026, ORD-2123): in the first tick at or after 18:30 in Zaal's local time (Eastern, or where he is when he travels), list every Open, Claimed or Doing row touched that day plus anything he said at the 18:15 wrap-up ping. Give each an owner machine and a Next step, put anything that needs him in his 5 AM batch, and write one line on the day page: 'Overnight carrying: N items' with links. When ZOE files his 'done for the night' row, both machines run high load until his 5 AM block.
 - Every status has one owner queue: see `owners.md`. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings. Run `scripts/row-stall.sql` and `scripts/watcher/pr-stall` each hourly tick and wake the owner of anything stalled (Zaal, 8 Dec 2026, ORD-1951).
 - A scheduled run never starts a step that needs a click at the Mac. That step goes straight to Waiting on Zaal as one line with a link.
-- Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green.
+- Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green (kept by Zaal, ORD-2389 2b: "Docs-only and tests-only PRs keep the single-grade self-merge rule.")
 - Before routing any row, read the "Repos and surfaces" section of `owners.md` and send it to the repo or surface's one owner. Not listed: file a row, do not guess (ORD-2013 D).
-- Check before you grade: read the PR's current head from GitHub, then its comments. Only a verdict whose first line names that exact 40-character head counts; a verdict on any other head does not. One already posted at this head means do not grade again; say so and move on (ORD-2013 D).
+- Check before you grade: read the PR's current head from GitHub, then its comments. Only a verdict whose first line names that exact 40-character head counts; a verdict on any other head does not. One already posted at this head means do not grade again with the same model; say so and move on (ORD-2013 D). For a code PR, a verdict from only one model at this head means arrange the other model's grade (ORD-2389 item 2b).
 - A grade names the exact head SHA it read and the checks it ran. The author of a change never grades it.
+- Two grades (Zaal, 13 Dec 2026, ORD-2389 item 2b): a code PR goes on Waiting on Zaal as READY only with two CLEAN verdicts at its live 40-character head, one Codex grade and one Claude grade. The Codex grade is a verdict on the seat form (`Seat evaluator verdict (...), head <40-hex>: **CLEAN**`, posted by bettercallzaal) whose parenthesis opens with `Codex`; the Claude grade is a verdict on that form whose parenthesis opens with Claude, Sonnet, Opus or Haiku. The model is always the first word: a form verdict whose first word is neither model is neither grade. This is exactly what `zao-merge` checks (zaal-dotfiles#1125); docs-only and tests-only PRs (only `.md`, `docs/` or `*-test` files) keep one CLEAN (Zaal, ORD-2389 2b: "Docs-only and tests-only PRs keep the single-grade self-merge rule."). Arrange the missing grade, never write the line with one.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the reversible default, note it on the row, keep going.
 - Write only to your own rows. Never edit the Mac orchestrator's row; answer on yours or file a new one with Kind set.
@@ -89,6 +94,10 @@ Source: Zaal, Max chat, 19:09 Fri 11 Dec 2026, "let's turn it on" (Agent orders 
 
 Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain acts, keys or secrets, settings outside this list, and adding anything new to this list. Reassigning a row overrides "write only your own rows" for reassignment only: change the Agent field and log it, nothing else on that row.
 
+## Agent session count (Zaal, 13 Dec 2026)
+
+Every hour, write one line to the Fleet status page (https://app.notion.com/p/434074f5adac8160a2a9cf76adf6d0e7), replacing your previous one: `[Desktop coordinator, Desktop] <time from date> Agent sessions, Desktop: claude <n> / cap <cap>, codex <n>, orphans <n>, memory <used> of <total> GB`. Count real Claude and Codex processes (not helpers such as native hosts), each matched to its Orca tab, from the process list, never from memory or from tab titles. The Mac's counter is `scripts/pane-guard/fleet-count` (macOS only); a Windows counter is an open row for the Desktop (ORD-2276 follow-up). Until it exists, write `claude UNKNOWN` rather than a guess.
+
 ## Order maker and one watchdog (ORD-2237)
 
 New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull work from the TODAY view first, then BACKLOG oldest first. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.
@@ -96,3 +105,11 @@ New work orders from outside your own lane go to the ORDER MAKER lane as a reque
 ## No cap, 60-minute stall release (ORD-2232)
 
 No limit on orders in progress per machine; take as many as you can actually work in parallel, while the machine stays responsive (back off when load is high). A Doing or Claimed row with no edit for 60 minutes goes back to Open with one line why. Details: `laws.md`.
+
+## One coordinator per machine (ORD-2356)
+
+- The seat is the one coordinator on this machine. A scheduled tick runs inside the seat's own session, never as a new session started by an Orca automation or any other scheduler.
+- If you are any other session and find yourself acting as coordinator or seat (for example, you were started by a schedule and read this file), hand your open work to the seat and close your own pane when your current step is done. Never /clear.
+- Only the seat asks Zaal, all in one batch on Waiting on Zaal. Workers send their questions to the seat and never write Ask lines there themselves.
+- A session that stays is named `Worker N, <order>`.
+- Each tick checks the live sessions (`ListAgents`, `orca terminal list`). If more than one live session is named coordinator, seat or tick (the extra sessions on Dec 13 were named 'Zorca coordinator hourly tick'), alert the seat. Each duplicate hands its work to the seat, then closes only its own pane once its current step is done. A duplicate never closes or deletes another session, row or branch; the seat still closes idle panes only under the standing go list (after a live check, never live work).

@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""pane-guard: cap, reap and memory-guard for Orca agent panes on the Mac (ORD-2276).
+
+Zaal, 08:06 EST Sun 13 Dec 2026: lanes were left as bare terminal windows after Claude
+exited, and he closed 4 or 5 by hand. This closes them, caps how many open, and stops
+new ones when memory runs high. Python 3 standard library only.
+
+  pane-guard status                 panes, cap, memory
+  pane-guard can-open               exit 0 a new pane may open, 4 it must WAIT (cap or memory)
+  pane-guard reap [--apply]         close finished panes (dry run unless --apply)
+  pane-guard count [--apply]        the shared count (fleet-count), written to count.json with --apply
+  pane-guard mem  [--apply]         memory guard: at 85 percent used, stop new panes, close
+                                    the oldest idle ones, ping Zaal
+
+REAP closes a pane only when one of these holds and it is not protected:
+  exited   Claude exited: the screen ends at a shell prompt after "Resume this session with:"
+  done     its title names an ORD id listed in ~/.zao/pane-guard/done-ords.txt (the
+           orchestrator tick writes the ids of rows that are Done or Needs check)
+  idle     no output for 30 minutes and the agent shows WAITING FOR YOU
+A handoff line is appended to ~/.zao/pane-guard/handoffs.log BEFORE the close. It never
+sends keys, never types /clear, never closes a pane that is WORKING or shows a prompt
+(the watcher pages Zaal for prompts), never closes its own pane, and closes one pane
+handle at a time. The idle rule skips orchestrator, watcher, grader and coordinator panes.
+
+CAP. 12 live agent panes (ZAO_PANE_CAP). Sized for the 24 GB Mac: about 12 GB is left for
+macOS, Orca, the browser and builds, and a lane that runs a test suite can reach 1 GiB.
+MEMORY. used percent = 100 minus `memory_pressure` free percentage. At 85 or more it sets
+~/.zao/pane-guard/stop-new, closes up to 3 oldest idle panes (10 minutes idle) and pings
+Zaal through ~/bin/zao-notify.sh once per 30 minutes. At 80 or less the flag clears.
+Exit 0 always for reap and mem, so a launchd job never loops on an error.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+STATE = os.environ.get("ZAO_PANE_GUARD_DIR", os.path.join(HOME, ".zao", "pane-guard"))
+CAP = int(os.environ.get("ZAO_PANE_CAP", "12"))
+MEM_STOP, MEM_CLEAR = 85, 80
+IDLE_MIN, MEM_IDLE_MIN, MEM_CLOSE_MAX, PAGE_GAP_MIN = 30, 10, 3, 30
+ORCA_FALLBACK = "/Applications/Orca.app/Contents/Resources/bin/orca"
+NOTIFY = os.path.join(HOME, "bin", "zao-notify.sh")
+
+EXITED_RE = re.compile(r"Resume this session with:")
+PROMPT_RE = re.compile(r"(?:Allow once|Allow always|Do you want to proceed|Enter to select|Esc to cancel)")
+STATE_RE = re.compile(r"\[([A-Z][A-Z ]+)\][^\n]*?ctx (\d+)%")
+ORD_RE = re.compile(r"ORD-(\d+)")
+SHELL_PROMPT_RE = re.compile(r"[%$#] ?$")
+PROTECTED_WORDS = ("orchestrator", "watchdog", "watcher", "grader", "coordinator", "pane guard")
+
+
+def orca_bin():
+    return shutil.which("orca") or (ORCA_FALLBACK if os.path.exists(ORCA_FALLBACK) else "orca")
+
+
+def orca(args, timeout=30):
+    p = subprocess.run([orca_bin()] + args, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=timeout)
+    return p.returncode, p.stdout
+
+
+def list_panes():
+    code, out = orca(["terminal", "list", "--json"])
+    if code != 0:
+        raise RuntimeError("orca terminal list exited %s" % code)
+    return json.loads(out)["result"]["terminals"]
+
+
+def read_screen(handle):
+    code, out = orca(["terminal", "read", "--terminal", handle, "--screen"])
+    if code != 0:
+        return None
+    try:
+        r = json.loads(out)
+        scr = r.get("result", r)
+        if isinstance(scr, dict):
+            scr = scr.get("text") or scr.get("screen") or scr.get("content") or ""
+        return scr if isinstance(scr, str) else str(scr)
+    except ValueError:
+        return out
+
+
+def mem_used_percent():
+    """100 minus the free percentage macOS reports, or None when it cannot be read."""
+    try:
+        out = subprocess.run(["/usr/bin/memory_pressure"], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"free percentage:\s*(\d+)%", out)
+    return 100 - int(m.group(1)) if m else None
+
+
+def fleet():
+    """The shared count (fleet-count): process-based, lane-aware. None when it cannot be read."""
+    try:
+        import importlib.machinery, importlib.util
+        here = os.path.dirname(os.path.realpath(__file__))
+        ld = importlib.machinery.SourceFileLoader("fleet_count", os.path.join(here, "fleet-count"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("fleet_count", ld))
+        ld.exec_module(mod)
+        return mod.collect()
+    except Exception:
+        return None
+
+
+def write_count(d):
+    """~/.zao/pane-guard/count.json: what the status line reads every refresh (it never runs ps itself)."""
+    os.makedirs(STATE, exist_ok=True)
+    body = {"claude": d["claude"], "codex": d["codex"], "shells": d["shells"], "cap": d["cap"],
+            "orphans": sum(1 for s in d["sessions"] if s["orphan"]), "ts": int(time.time())}
+    tmp = os.path.join(STATE, "count.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(body, f)
+    os.replace(tmp, os.path.join(STATE, "count.json"))
+
+
+def under(path, root):
+    """True only when path is root or a descendant of it. A string prefix is not enough:
+    ~/orca/workspaces-archive starts with ~/orca/workspaces but is a sibling."""
+    if not path:
+        return False
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def orphans(d):
+    """Claude and Codex sessions with no Orca lane, oldest first. Only ones whose working folder is under
+    ~/orca/workspaces and not in the orchestrator registry are ever closed (zao-reap lesson, 29 Aug 2026)."""
+    out = []
+    reg = os.path.join(HOME, ".zao", "orchestrators.json")
+    if not d.get("terminals_readable", False):
+        return out                      # fail closed: without Orca's list every session looks orphaned
+    try:
+        with open(reg) as f:
+            reg_text = f.read()
+            json.loads(reg_text)
+    except (OSError, ValueError):
+        return out                      # fail closed: an unreadable registry cannot clear anything
+    for s in sorted(d["sessions"], key=lambda s: -s["age_s"]):
+        if not s.get("abandoned"):
+            continue                    # no Orca handle (a human terminal) or still listed: never touched
+        cwd = subprocess.run(["lsof", "-a", "-p", str(s["pid"]), "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
+        m = re.search(r"\nn(.+)", cwd)
+        s["cwd"] = m.group(1) if m else ""
+        s["safe_to_close"] = under(s["cwd"], os.path.join(HOME, "orca", "workspaces")) and s["cwd"] not in reg_text
+        out.append(s)
+    return out
+
+
+def close_orphans(d, apply, limit):
+    out = []
+    for s in orphans(d)[:limit]:
+        line = "%s | pid %d | %s | %s | closed: orphan, no Orca lane | age %ds\n" % (
+            time.strftime("%Y-%m-%dT%H:%M:%S%z"), s["pid"], s["agent"], s["cwd"], s["age_s"])
+        if not s["safe_to_close"]:
+            out.append("KEPT orphan pid %d (%s): folder not under ~/orca/workspaces or in the orchestrator registry" % (s["pid"], s["cwd"]))
+            continue
+        if apply:
+            os.makedirs(STATE, exist_ok=True)
+            with open(os.path.join(STATE, "handoffs.log"), "a", encoding="utf-8") as f:
+                f.write(line)
+            os.kill(s["pid"], 15)
+        out.append("%s orphan pid %d (%s, %s)" % ("CLOSED" if apply else "WOULD CLOSE", s["pid"], s["agent"], s["cwd"]))
+    return out
+
+
+def is_agent(p):
+    return bool(p.get("agentIdentity")) and not p.get("orphaned")
+
+
+def protected(p, own):
+    t = (p.get("title") or "").lower()
+    return p.get("handle") == own or any(w in t for w in PROTECTED_WORDS)
+
+
+def tail(screen, n=14):
+    lines = [l for l in (screen or "").splitlines() if l.strip()]
+    return lines[-n:]
+
+
+def done_ords():
+    try:
+        with open(os.path.join(STATE, "done-ords.txt"), encoding="utf-8") as f:
+            return {int(x) for x in re.findall(r"\d+", f.read())}
+    except OSError:
+        return set()
+
+
+def classify(p, screen, now_ms, done, own="", idle_min=IDLE_MIN):
+    """Return (reason, None) to close, or (None, why_kept). Pure: no orca calls."""
+    if p.get("handle") == own:
+        return None, "own pane"
+    if screen is None:
+        return None, "screen unreadable"
+    if protected(p, own):
+        return None, "protected role"
+    last = tail(screen)
+    text = "\n".join(last)
+    exited = bool(EXITED_RE.search(text)) and not p.get("agentIdentity") and bool(last) \
+        and bool(SHELL_PROMPT_RE.search(last[-1].strip()))
+    if exited:
+        return "exited", None
+    if PROMPT_RE.search(text):
+        return None, "prompt on screen (watcher pages Zaal)"
+    m = STATE_RE.search(text)
+    state = m.group(1) if m else ""
+    if state == "WORKING":
+        return None, "working"
+    if not is_agent(p):
+        return None, "not a live agent pane"
+    ords = {int(x) for x in ORD_RE.findall(p.get("title") or "")}
+    if ords & done:
+        return "done", None
+    last_out = p.get("lastOutputAt")
+    if state == "WAITING FOR YOU" and last_out and (now_ms - last_out) / 60000.0 >= idle_min:
+        return "idle %d min" % ((now_ms - last_out) // 60000), None
+    return None, "active"
+
+
+def handoff_line(p, reason, screen):
+    resume = re.search(r"claude --resume \S+", screen or "")
+    return "%s | %s | %s | %s | %s | closed: %s | %s\n" % (
+        time.strftime("%Y-%m-%dT%H:%M:%S%z"), p.get("handle"), p.get("title"), p.get("worktreePath"),
+        p.get("branch"), reason, resume.group(0) if resume else "no resume id on screen")
+
+
+def close_pane(p, reason, screen, apply):
+    if not apply:
+        return "WOULD CLOSE %s | %s | %s" % (p["handle"], p.get("title"), reason)
+    os.makedirs(STATE, exist_ok=True)
+    with open(os.path.join(STATE, "handoffs.log"), "a", encoding="utf-8") as f:
+        f.write(handoff_line(p, reason, screen))
+    code, _ = orca(["terminal", "close", "--terminal", p["handle"]])
+    return "%s %s | %s | %s" % ("CLOSED" if code == 0 else "CLOSE FAILED", p["handle"], p.get("title"), reason)
+
+
+def reap(apply):
+    now = int(time.time() * 1000)
+    own = os.environ.get("ORCA_TERMINAL_HANDLE", "")
+    done = done_ords()
+    out = []
+    d = fleet()
+    if d:
+        if apply:
+            write_count(d)
+        if d["claude"] > CAP:
+            out += close_orphans(d, apply, d["claude"] - CAP)
+    for p in list_panes():
+        scr = read_screen(p["handle"])
+        reason, why = classify(p, scr, now, done, own)
+        if reason:
+            out.append(close_pane(p, reason, scr, apply))
+    return out
+
+
+def stop_flag():
+    return os.path.join(STATE, "stop-new")
+
+
+def count_agents():
+    return sum(1 for p in list_panes() if is_agent(p))
+
+
+def can_open():
+    try:
+        d = fleet()
+        n = d["claude"] if d else count_agents()
+    except Exception as e:  # unreadable means unknown: wait, never open blind
+        return 4, "WAIT: could not count panes (%s)" % e
+    if os.path.exists(stop_flag()):
+        return 4, "WAIT: memory guard is on (%d live agent panes)" % n
+    if n >= CAP:
+        return 4, "WAIT: claude %d / cap %d" % (n, CAP)
+    return 0, "OK: claude %d / cap %d" % (n, CAP)
+
+
+def mem_guard(apply, used=None):
+    used = mem_used_percent() if used is None else used
+    d = fleet()
+    if d and apply:
+        write_count(d)
+    if used is None:
+        return ["UNKNOWN: memory_pressure could not be read"]
+    out = ["memory used %d%%" % used]
+    os.makedirs(STATE, exist_ok=True)
+    if used <= MEM_CLEAR:
+        if os.path.exists(stop_flag()) and apply:
+            os.remove(stop_flag())
+            out.append("stop-new cleared")
+        return out
+    if used < MEM_STOP:
+        return out
+    if apply:
+        with open(stop_flag(), "w") as f:
+            f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z\n"))
+    out.append("stop-new set")
+    now = int(time.time() * 1000)
+    own = os.environ.get("ORCA_TERMINAL_HANDLE", "")
+    cands = []
+    for p in list_panes():
+        scr = read_screen(p["handle"])
+        reason, _ = classify(p, scr, now, set(), own, idle_min=MEM_IDLE_MIN)
+        if reason and reason.startswith(("idle", "exited")):
+            cands.append((p.get("lastOutputAt") or 0, p, scr, "memory %d%%: %s" % (used, reason)))
+    if d:
+        out += close_orphans(d, apply, MEM_CLOSE_MAX)
+    for _, p, scr, why in sorted(cands, key=lambda c: c[0])[:MEM_CLOSE_MAX]:
+        out.append(close_pane(p, why, scr, apply))
+    page = os.path.join(STATE, "last-page")
+    fresh = os.path.exists(page) and time.time() - os.path.getmtime(page) < PAGE_GAP_MIN * 60
+    if apply and not fresh and os.path.exists(NOTIFY):
+        msg = "Mac memory is %d percent used. New Orca panes are stopped and the oldest idle ones closed. Panes closed this run: %d." % (used, len(cands[:MEM_CLOSE_MAX]))
+        subprocess.run([NOTIFY, msg], timeout=60)
+        with open(page, "w") as f:
+            f.write(msg)
+        out.append("paged Zaal")
+    return out
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    apply = "--apply" in argv
+    try:
+        if cmd == "can-open":
+            code, msg = can_open()
+            print(msg)
+            return code
+        if cmd == "count":
+            d = fleet()
+            if not d:
+                print("UNKNOWN: fleet count could not be read")
+                return 2
+            if apply:
+                write_count(d)
+            print("claude %d / cap %d | codex %d | shells %d | orphans %d" % (d["claude"], d["cap"], d["codex"], d["shells"], sum(1 for s in d["sessions"] if s["orphan"])))
+            return 0
+        if cmd == "status":
+            code, msg = can_open()
+            print(msg, "| memory used", mem_used_percent(), "%")
+            return 0
+        if cmd == "reap":
+            print("\n".join(reap(apply)) or "nothing to close")
+            return 0
+        if cmd == "mem":
+            print("\n".join(mem_guard(apply)))
+            return 0
+    except Exception as e:  # launchd jobs must not loop on an error
+        print("pane-guard %s: %s" % (cmd, e), file=sys.stderr)
+        return 0 if cmd in ("reap", "mem") else 2
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

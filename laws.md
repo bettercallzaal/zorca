@@ -23,6 +23,7 @@ Small pages with an index (Zaal, 7 Dec 2026, ORD-1844):
 Standing order (Zaal, 7 Dec 2026, ORD-1837), not yet on the laws page:
 
 - Each heartbeat drains the grade queue first when it is not empty. An open PR may only be CLEAN, being worked on, or on hold.
+- Two grades (Zaal, 13 Dec 2026, ORD-2389 item 2b, permanent): a code PR needs two CLEAN verdicts at the same full 40-character head, one Codex grade and one Claude grade. The Codex grade is a verdict on the seat form (`Seat evaluator verdict (...), head <40-hex>: **CLEAN**`, posted by bettercallzaal) whose parenthesis opens with `Codex`; the Claude grade is a verdict on that form whose parenthesis opens with Claude, Sonnet, Opus or Haiku. The model is always the first word: a form verdict whose first word is neither model is neither grade. This is exactly what `zao-merge` checks (zaal-dotfiles#1125), before it goes on any merge list; a docs-only or tests-only PR (only `.md`, `docs/` or `*-test` files) keeps one CLEAN (Zaal, ORD-2389 2b: "Docs-only and tests-only PRs keep the single-grade self-merge rule.")
 
 No orphan states (Zaal, 8 Dec 2026, ORD-1951), not yet on the laws page. Full table in `owners.md`:
 
@@ -43,3 +44,16 @@ No cap, 60-minute stall release (Zaal, 23:29 12 Dec 2026, ORD-2232), not yet on 
 - Any order in Doing or Claimed with no edit for 60 minutes goes back to Open with one line saying why. Until the watchdog is running, the current watchers and each lane's own tick do this; from the day the watchdog runs, it does this around the clock. This is a release to Open, never a close for age.
 - Machine load still matters: if a machine is overloaded (Mac load high), add workers only while it stays responsive.
 - Every worker lane on the Mac and the Desktop follows this rule.
+
+One coordinator per machine (Zaal, 13 Dec 2026, LEVEL 9, ORD-2356), not yet on the laws page:
+
+- Each machine has one coordinator: the seat. A scheduled tick runs inside the seat's own session, never as a new session started by an automation.
+- Any other session that finds itself acting as coordinator or seat hands its open work to the seat and closes its own pane when its step is done. It never runs /clear.
+- Only the seat asks Zaal, in one batch on Waiting on Zaal. Workers send their questions to the seat.
+- Sessions that stay are named `Worker N, <order>`.
+- A tick check: if more than one live session is named coordinator, seat or tick (the extra sessions on Dec 13 were named 'Zorca coordinator hourly tick'), alert the seat. Each duplicate hands its work to the seat, then closes only its own pane once its current step is done. A duplicate never closes or deletes another session, row or branch; the seat still closes idle panes only under the standing go list (after a live check, never live work).
+
+Notion reorg (Zaal, 24 Nov 2026, ORD-461, https://app.notion.com/p/422074f5adac8110a76cc6b378ccd9ad), not yet on the laws page:
+
+- New review, status and plan pages go under Agent-created docs: reviews and status pages (https://app.notion.com/p/422074f5adac81cd8feafc8c5c4444e2), never loose in The ZAO Teamspace Home.
+- Link, never copy, from the joint home (The ZAO + Eden Creators Teamspace Home). Dan's, Rosmari's and Cosmo's work is linked from The ZAO side, not duplicated.

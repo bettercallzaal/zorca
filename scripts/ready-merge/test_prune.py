@@ -37,7 +37,8 @@ def fake(states):
             raise v
         if isinstance(v, int):
             return v, ""
-        return 0, json.dumps({"state": v[0], "headRefOid": v[1]})
+        comments = v[2] if len(v) > 2 else [{"body": "VERDICT: CLEAN at %s (checks)" % v[1]}]
+        return 0, json.dumps({"state": v[0], "headRefOid": v[1], "comments": comments})
     return run
 
 
@@ -108,6 +109,86 @@ class PruneTests(unittest.TestCase):
 
     def test_no_gh_cannot_run(self):
         rc, res, err = go([line(1)], {}, which=lambda n: None)
+        self.assertEqual(rc, 2)
+
+    def test_full_head_clean_is_kept(self):
+        c = [{"body": "VERDICT: CLEAN at %s (ok)" % H1}]
+        rc, res, _ = go([line(1)], {1: ("OPEN", H1, c)})
+        self.assertEqual(res["keep"], [line(1)])
+        self.assertEqual(res["not_ready"], [])
+
+    def test_short_head_clean_is_not_ready(self):
+        c = [{"body": "VERDICT: CLEAN at %s" % H1[:8]}]
+        rc, res, _ = go([line(1)], {1: ("OPEN", H1, c)})
+        self.assertEqual(rc, 0)
+        self.assertEqual(res["keep"], [])
+        self.assertTrue(res["not_ready"][0]["reason"].startswith("SHORT_SHA"))
+        self.assertEqual(res["remove"], [])
+
+    def test_needs_work_after_clean_is_not_ready(self):
+        c = [{"body": "VERDICT: CLEAN at %s" % H1}, {"body": "VERDICT: NEEDS_WORK at %s" % H1}]
+        rc, res, _ = go([line(1)], {1: ("OPEN", H1, c)})
+        self.assertEqual(res["not_ready"][0]["reason"], "latest verdict is NEEDS_WORK")
+
+    def test_clean_at_old_head_is_not_ready(self):
+        c = [{"body": "VERDICT: CLEAN at %s" % H2}]
+        rc, res, _ = go([line(1)], {1: ("OPEN", H1, c)})
+        self.assertIn("different head", res["not_ready"][0]["reason"])
+
+    def test_seat_line_format_full_head_is_kept(self):
+        c = [{"body": "Seat evaluator verdict (x), head %s: **CLEAN**" % H1}]
+        rc, res, _ = go([line(1)], {1: ("OPEN", H1, c)})
+        self.assertEqual(res["keep"], [line(1)])
+
+    def test_no_verdict_is_not_ready(self):
+        rc, res, _ = go([line(1)], {1: ("OPEN", H1, [{"body": "looks fine"}])})
+        self.assertEqual(res["not_ready"][0]["reason"], "no verdict")
+
+    def test_merged_still_removed_without_verdict(self):
+        rc, res, _ = go([line(1)], {1: ("MERGED", H1, [])})
+        self.assertEqual(rc, 1)
+        self.assertEqual(res["remove"], [line(1)])
+
+
+def check(ln, states, which=lambda n: "/usr/bin/gh"):
+    out, err = io.StringIO(), io.StringIO()
+    rc = P.main(["--check-line", ln], run=fake(states), which=which, stdin=io.StringIO(""), out=out, err=err)
+    return rc, out.getvalue(), err.getvalue()
+
+
+class CheckLineTests(unittest.TestCase):
+    def test_ready_line_exits_0(self):
+        rc, out, _ = check(line(1), {1: ("OPEN", H1)})
+        self.assertEqual((rc, json.loads(out)["outcome"]), (0, "keep"))
+
+    def test_short_head_exits_1(self):
+        c = [{"body": "VERDICT: CLEAN at %s" % H1[:8]}]
+        rc, out, err = check(line(1), {1: ("OPEN", H1, c)})
+        self.assertEqual(rc, 1)
+        self.assertIn("SHORT_SHA", err)
+
+    def test_no_verdict_exits_1(self):
+        rc, _, _ = check(line(1), {1: ("OPEN", H1, [])})
+        self.assertEqual(rc, 1)
+
+    def test_moved_head_exits_1(self):
+        rc, _, _ = check(line(1), {1: ("OPEN", H2)})
+        self.assertEqual(rc, 1)
+
+    def test_merged_exits_1(self):
+        rc, _, _ = check(line(1), {1: ("MERGED", H1)})
+        self.assertEqual(rc, 1)
+
+    def test_malformed_exits_2(self):
+        rc, _, _ = check("READY | nonsense", {})
+        self.assertEqual(rc, 2)
+
+    def test_gh_failure_exits_2(self):
+        rc, _, _ = check(line(1), {1: 1})
+        self.assertEqual(rc, 2)
+
+    def test_no_gh_exits_2(self):
+        rc, _, _ = check(line(1), {}, which=lambda n: None)
         self.assertEqual(rc, 2)
 
 
