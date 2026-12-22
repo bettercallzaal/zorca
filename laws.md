@@ -11,7 +11,7 @@ The seven lane rules (Zaal, 4 Dec 2026, ORD-1598):
 4. Anything that needs Zaal goes on Waiting on Zaal, one line with a direct link.
 5. Push new branches yourself. Never push to main, never force-push. Merges stay gated.
 6. Never post a "staying silent" message. Nothing to say means empty text or exactly NO_REPLY.
-7. Heartbeats run at least hourly and survive a restart: an Orca automation or a system daemon, never only a session schedule.
+7. No heartbeats, hourly ticks, nightly pickup or scheduled prune runs (Zaal, 17 Dec 2026). A worker does one bounded job, writes its receipt, and parks. No claim is released for inactivity.
 
 Small pages with an index (Zaal, 7 Dec 2026, ORD-1844):
 
@@ -22,8 +22,8 @@ Small pages with an index (Zaal, 7 Dec 2026, ORD-1844):
 
 Standing order (Zaal, 7 Dec 2026, ORD-1837), not yet on the laws page:
 
-- Each heartbeat drains the grade queue first when it is not empty. An open PR may only be CLEAN, being worked on, or on hold.
-- Two grades (Zaal, 13 Dec 2026, ORD-2389 item 2b, permanent): a code PR needs two CLEAN verdicts at the same full 40-character head, one Codex grade and one Claude grade. The Codex grade is a verdict on the seat form (`Seat evaluator verdict (...), head <40-hex>: **CLEAN**`, posted by bettercallzaal) whose parenthesis opens with `Codex`; the Claude grade is a verdict on that form whose parenthesis opens with Claude, Sonnet, Opus or Haiku. The model is always the first word: a form verdict whose first word is neither model is neither grade. This is exactly what `zao-merge` checks (zaal-dotfiles#1125), before it goes on any merge list; a docs-only or tests-only PR (only `.md`, `docs/` or `*-test` files) keeps one CLEAN (Zaal, ORD-2389 2b: "Docs-only and tests-only PRs keep the single-grade self-merge rule.")
+- A grading job drains the grade queue first when it is not empty. An open PR may only be CLEAN, being worked on, or on hold.
+- Two grades (Zaal, 13 Dec 2026, ORD-2389 item 2b, permanent): a code PR needs two CLEAN verdicts at the same full 40-character head, one Codex grade and one Claude grade. The Codex grade is a verdict on the seat form (`Seat evaluator verdict (...), head <40-hex>: **CLEAN**`, posted by bettercallzaal) whose parenthesis opens with `Codex`; the Claude grade is a verdict on that form whose parenthesis opens with Claude, Sonnet, Opus or Haiku. The model is always the first word: a form verdict whose first word is neither model is neither grade. This is exactly what `zao-merge` checks (zaal-dotfiles#1125), before it goes on any merge list; a docs-only or tests-only PR (only `.md`, `docs/` or `*-test` files) keeps one CLEAN (Zaal, ORD-2389 2b). No PR merges itself, docs-only and tests-only included: Zaal merges (Zaal, 17 Dec 2026).
 
 No orphan states (Zaal, 8 Dec 2026, ORD-1951), not yet on the laws page. Full table in `owners.md`:
 
