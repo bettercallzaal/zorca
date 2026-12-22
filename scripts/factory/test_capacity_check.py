@@ -68,6 +68,11 @@ class Validate(unittest.TestCase):
         self.assertTrue(any("state must be" in p for p in problems))
         self.assertTrue(any("observedAt is not ISO-8601" in p for p in problems))
 
+    def test_out_of_range_is_refused_even_when_sum_is_100(self):
+        for used, left in ((130, -30), (-30, 130), (101, -1)):
+            problems = cc.validate(dict(GOOD, used_pct=used, remaining_pct=left))
+            self.assertTrue(any("must be a whole number 0 to 100" in p for p in problems), (used, left))
+
     def test_bool_is_not_a_percentage(self):
         self.assertTrue(cc.validate(dict(GOOD, used_pct=True, remaining_pct=False)))
 
@@ -100,6 +105,12 @@ class Cli(unittest.TestCase):
         r = self.run_cli({"capacity": [dict(GOOD, remaining_pct=50)]})
         self.assertEqual(r.returncode, 1)
         self.assertIn("FAIL codex", r.stdout)
+
+    def test_malformed_file_fails(self):
+        for payload in ({}, [], {"capacty": [1]}, {"capacity": {}}, {"capacity": ""}, {"capacity": []}, None):
+            r = self.run_cli(payload)
+            self.assertEqual(r.returncode, 1, payload)
+            self.assertIn("FAIL file", r.stdout, payload)
 
 
 

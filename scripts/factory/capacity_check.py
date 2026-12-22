@@ -135,7 +135,10 @@ def main(argv):
         return 2
     with open(argv[1], encoding="utf-8") as fh:
         data = json.load(fh)
-    entries = data.get("capacity", []) if isinstance(data, dict) else data
+    entries = data.get("capacity") if isinstance(data, dict) else data
+    if not isinstance(entries, list) or not entries:
+        print("FAIL file: needs a non-empty capacity list")
+        return 1
     bad = 0
     for entry in entries:
         problems = validate(entry)
