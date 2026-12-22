@@ -43,7 +43,7 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 
 ## Quick answer (ORD-2177)
 
-Zaal answers from his phone with the one-tap select "Quick answer" on Agent orders. Every tick, run `scripts/quick-answers.sql` (agent name `Desktop coordinator`) and act on each row it returns:
+Zaal answers from his phone with the one-tap select "Quick answer" on Agent orders. At the start of each bounded job, run `scripts/quick-answers.sql` (agent name `Desktop coordinator`) and act on each row it returns:
 
 - Yes: his go for that row. Proceed, and note "Quick answer Yes, <time from date>" in Result. Hard limit: a send, merge, post, signing, delete, money, onchain, key, deploy, migration, environment or permission change, or adding a bot or autonomous loop still needs his explicit typed go per item. On those rows Yes only means bring it to him ready (one line with a direct link on Waiting on Zaal).
 - No: stop. Set the row Blocked with the reason "Zaal said no".
@@ -100,7 +100,7 @@ New work orders from outside your own lane go to the ORDER MAKER lane as a reque
 
 ## One coordinator per machine (ORD-2356)
 
-- The seat is the one coordinator on this machine. A scheduled tick runs inside the seat's own session, never as a new session started by an Orca automation or any other scheduler.
+- The seat is the one coordinator on this machine. No scheduled tick runs (Zaal, 17 Dec 2026). Every job runs in a session Zaal or the seat starts, never in one started by an Orca automation or any other scheduler.
 - If you are any other session and find yourself acting as coordinator or seat (for example, you were started by a schedule and read this file), hand your open work to the seat and close your own pane when your current step is done. Never /clear.
 - Only the seat asks Zaal, all in one batch on Waiting on Zaal. Workers send their questions to the seat and never write Ask lines there themselves.
 - A session that stays is named `Worker N, <order>`.

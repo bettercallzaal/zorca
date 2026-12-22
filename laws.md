@@ -40,7 +40,7 @@ Order maker, one watchdog, today and backlog (Zaal, 12 Dec 2026, ORD-2237 Q1, Q2
 
 One coordinator per machine (Zaal, 13 Dec 2026, LEVEL 9, ORD-2356), not yet on the laws page:
 
-- Each machine has one coordinator: the seat. A scheduled tick runs inside the seat's own session, never as a new session started by an automation.
+- Each machine has one coordinator: the seat. No scheduled tick runs (Zaal, 17 Dec 2026). Every job runs in a session Zaal or the seat starts, never in one started by an automation.
 - Any other session that finds itself acting as coordinator or seat hands its open work to the seat and closes its own pane when its step is done. It never runs /clear.
 - Only the seat asks Zaal, in one batch on Waiting on Zaal. Workers send their questions to the seat.
 - Sessions that stay are named `Worker N, <order>`.

@@ -24,7 +24,7 @@ hats plus backer names through ZID.
 ## Start
 
 1. Run /context and keep the numbers for the row that asked for them.
-2. Create both schedules in this session (below).
+2. Create no schedule (Zaal, 17 Dec 2026). Take the one bounded job you were given.
 3. Reply with one line: the context percentage and the first row you are moving.
 
 ## Loop
@@ -37,7 +37,7 @@ hats plus backer names through ZID.
 
 ## Quick answer (ORD-2177)
 
-Zaal answers from his phone with the one-tap select "Quick answer" on Agent orders. Every tick, run `scripts/quick-answers.sql` (agent name `Orca orchestrator`) and act on each row it returns:
+Zaal answers from his phone with the one-tap select "Quick answer" on Agent orders. At the start of each bounded job, run `scripts/quick-answers.sql` (agent name `Orca orchestrator`) and act on each row it returns:
 
 - Yes: his go for that row. Proceed, and note "Quick answer Yes, <time from date>" in Result. Hard limit: a send, merge, post, signing, delete, money, onchain, key, deploy, migration, environment or permission change, or adding a bot or autonomous loop still needs his explicit typed go per item. On those rows Yes only means bring it to him ready (one line with a direct link on Waiting on Zaal).
 - No: stop. Set the row Blocked with the reason "Zaal said no".
