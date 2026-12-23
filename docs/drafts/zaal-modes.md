@@ -46,10 +46,12 @@ A send or post is not a computer action for Zaal. In Z2 his message reply is the
 
 Every Waiting on Zaal ask gets one tag: the most limited Zaal state that can answer it.
 
-- `drive`: a Context, Quick pick or Deep-think pick read aloud with a default, answered by "yes" or a letter, with nothing to read afterwards. Fits Z1 to Z4.
+- `drive`: a Context, Quick pick or Deep-think pick (these three names are not defined in this repo, so treat them as unproven here) read aloud with a default, answered by "yes" or a letter, with nothing to read afterwards. Fits Z1 to Z4.
 - `voice`: a voice pick that needs a follow-up read or a second step after the answer. Fits Z1 to Z3, never Z4.
 - `phone`: needs reading a short text or opening a link. Fits Z1 and Z2.
 - `computer`: needs a computer action (see above). Fits Z1 only.
+
+How the tags relate to Quick answer (`roles/coordinator.md`, ORD-2177): a tag says which Zaal state can take an ask, and Quick answer is one way he replies to it, a one-tap select on his phone, so this draft treats that tap as a `phone` step and not a computer action, with Quick answer's hard limit unchanged.
 
 When he is driving (Z4), Max chat serves only `drive` asks, oldest first, and stops when he says stop. The tag alone decides; an ask that needs follow-up reading is never tagged `drive`.
 
