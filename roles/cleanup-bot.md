@@ -74,8 +74,8 @@ never fetch a whole page to decide.
 ## Who checks you
 
 Your closes are checked by the other machine like any row: the Desktop
-coordinator samples the rows you set Done each day and sends back any it cannot
-confirm. A sent-back close is logged on the Error Log.
+coordinator, in a checking job, samples the rows you set Done and sends back any
+it cannot confirm. A sent-back close is logged on the Error Log.
 
 ## Output
 

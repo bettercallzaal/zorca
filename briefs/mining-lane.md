@@ -28,7 +28,7 @@ Everything else is set aside (ORD-2362). See step 4 below.
 
 - Rows in Agent orders titled `MINE: <what>`, Status Open (ORD-2157). Take the oldest first, within 30 minutes of creation (ORD-2274 step 2).
 - When the seat hands you a row directly, take it next.
-- When there are no Open MINE rows, say so in one line to the seat and wait for the next tick.
+- When there are no Open MINE rows, say so in one line to the seat and park (no tick, Zaal, 17 Dec 2026).
 
 ## For each item
 
@@ -57,7 +57,7 @@ Everything else is set aside (ORD-2362). See step 4 below.
 - No keys, no personal data beyond a public profile, no amounts tied to names (standing rule).
 - Every Notion write starts `[Desktop coordinator, Desktop]` and a time from `date -u` (standing rule).
 - You never ask Zaal anything. Send any question to the seat; only the seat asks Zaal, in one batch (ORD-2356).
-- Touch each of your Doing rows at least every 50 minutes (standing rule). A Doing row with no edit for 60 minutes goes back to Open (ORD-2232).
+- Touch each of your Doing rows at least every 50 minutes (standing rule). No claim is released for inactivity (Zaal, 17 Dec 2026; replaces the ORD-2232 release).
 - No emoji, no em dash (standing rule).
 
 ## Grades

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """No-LLM precheck for the Mac automations (ORD-1945 item 2).
 
+RETIRED (Zaal, 17 Dec 2026, laws.md rule 7): no scheduled tick or 10-minute
+check runs. The modes below record what was built.
+
 Orca runs this before a scheduled run (orca automations edit <id>
 --precheck "<this file> <mode>"). Exit 0 lets the run start; any other
 exit skips it, and the skip shows in run history as skipped_precheck.
@@ -9,8 +12,8 @@ No model is called and no tab opens on a skip.
 Usage: has-work MODE [--agent NAME]
 
   urgent   Open rows for the agent with Urgent checked, created in the
-           last 24 hours (the 10-minute urgent check).
-  tick     Open, Claimed or Doing rows for the agent (the hourly tick).
+           last 24 hours (the retired 10-minute urgent check).
+  tick     Open, Claimed or Doing rows for the agent (the retired hourly tick).
   cleanup  Needs check rows for any agent that do not yet hold a
            "[Cleanup bot, Mac]" check line in Result (the cleanup bot).
            A row the bot has already checked cannot move until a second
@@ -18,7 +21,7 @@ Usage: has-work MODE [--agent NAME]
 
 Exit codes:
   0  work found, or the check could not run (fail open: a broken
-     precheck must not silently stop a heartbeat; the reason is printed)
+     precheck must not silently stop a run; the reason is printed)
   1  the query ran and returned no rows: skip this run
   2  bad arguments
 
