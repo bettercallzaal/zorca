@@ -6,6 +6,7 @@ Run from the repo root:  python3 scripts/watcher/test_watch.py
 No test calls orca, codex or the network. Every screen and board row here is
 SYNTHETIC. The real detector runs against a fake orca and a fake clock.
 """
+import concurrent.futures
 import datetime
 import importlib.machinery
 import importlib.util
@@ -14,6 +15,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.dont_write_bytecode = True
@@ -64,8 +66,11 @@ class Fake:
             handle = argv[argv.index("--terminal") + 1]
             if self.screens.get(handle) is None:
                 return 1, ""
+            tail = self.screens[handle]
+            if tail is BUSY or tail is FULL:        # a working tab's timer moves
+                tail = ["Working (%ds)" % (self.now - NOW)] + tail
             return 0, json.dumps({"ok": True, "result": {"terminal": {
-                "handle": handle, "source": "screen", "tail": self.screens[handle]}}})
+                "handle": handle, "source": "screen", "tail": tail}}})
         if verb == ["orchestration", "send"]:
             self.sent.append(argv)
             return 0, json.dumps({"ok": True})
@@ -81,11 +86,19 @@ class Fake:
     def events(self, name):
         return [p for e, p, _ in self.prompts if e == name]
 
-    def watcher(self, state, hours=1, lead=LEAD, sender=ME):
+    def watcher(self, state, hours=1, lead=LEAD, sender=ME, threaded=False):
         def sleep(seconds):
             self.now += seconds
-        return W.Watcher(NOW + hours * 3600, "coordinator", lead, sender, state, self.ask, run=self.run,
-                         clock=lambda: self.now, sleep=sleep, out=io.StringIO())
+
+        def inline(lane, work):
+            done = concurrent.futures.Future()
+            done.set_result(work())
+            return done
+        w = W.Watcher(NOW + hours * 3600, "coordinator", lead, sender, state, self.ask, run=self.run,
+                      clock=lambda: self.now, sleep=sleep, out=io.StringIO(),
+                      start=None if threaded else inline)
+        w.now_fake = self
+        return w
 
 
 class Base(unittest.TestCase):
@@ -93,6 +106,11 @@ class Base(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = tmp.name
+
+    def looks(self, watcher, count):
+        for _ in range(count):
+            watcher.one_look()
+            watcher.now_fake.now += W.LOOK_SEC
 
     def two_looks(self, fake):
         w = fake.watcher(self.state)
@@ -121,13 +139,64 @@ class CatchTests(Base):
         fake.watcher(self.state).one_look()
         self.assertIn("could not be read", fake.events("tab")[0])
 
-    def test_frozen_tab_is_caught_after_the_no_output_limit(self):
-        fake = Fake({LEAD: BUSY, WORK: ["step 1 of 9"]})
-        w = fake.watcher(self.state, hours=2)
-        w.one_look()
-        fake.now += 71 * 60
-        w.one_look()
-        self.assertTrue(any("NO_OUTPUT" in p and WORK in p for p in fake.events("tab")))
+    def test_frozen_busy_tab_is_caught_on_the_second_look(self):
+        frozen = ["\u273b Working (1m 1s)", "\u2500" * 40, "\u276f", "\u2500" * 40, "  esc to interrupt"]
+        fake = Fake({LEAD: IDLE, WORK: frozen})
+        self.two_looks(fake)
+        tabs = fake.events("tab")
+        self.assertEqual(len(tabs), 1)
+        self.assertIn("FROZEN", tabs[0])
+        self.assertIn(WORK, tabs[0])
+
+    def test_busy_tab_whose_timer_moves_is_not_frozen(self):
+        fake = Fake()
+        w = fake.watcher(self.state)
+        for n in range(4):
+            fake.screens[WORK] = ["Working (%dm)" % n, "\u2500" * 40, "\u276f", "\u2500" * 40, "  esc to interrupt"]
+            self.looks(w, 1)
+        self.assertEqual(fake.events("tab"), [])
+
+    def test_second_different_permission_prompt_is_not_dropped(self):
+        def dialog(command):
+            return [" Bash command", "   " + command, " Do you want to proceed?", " \u276f 1. Yes", "   2. No"]
+        fake = Fake({LEAD: BUSY, WORK: dialog("rm -r build")})
+        w = fake.watcher(self.state)
+        self.looks(w, 3)
+        fake.screens[WORK] = IDLE
+        self.looks(w, 2)
+        fake.screens[WORK] = dialog("git push origin topic")
+        self.looks(w, 4)
+        self.assertEqual(len(fake.events("tab")), 2)
+        self.assertIn("git push origin topic", fake.events("tab")[1])
+
+    def test_prompt_replaced_between_looks_is_not_dropped(self):
+        fake = Fake({LEAD: BUSY, WORK: PROMPT})
+        w = fake.watcher(self.state)
+        self.looks(w, 3)
+        fake.screens[WORK] = ["   rm -r other"] + PROMPT
+        self.looks(w, 2)
+        self.assertEqual(len(fake.events("tab")), 2)
+
+    def test_long_turn_does_not_stall_the_looks(self):
+        fake = Fake({LEAD: BUSY, WORK: FULL})
+        free = threading.Event()
+        listed_while_blocked, released = [], []
+
+        def ask(prompt, schema, timeout):
+            released.append(free.wait(2))       # False: nothing ran while this turn did
+            return None
+        w = fake.watcher(self.state, threaded=True)
+        w.ask = ask
+
+        def sleep(seconds):
+            fake.now += seconds
+            if fake.now >= NOW + 1500 and not free.is_set():
+                listed_while_blocked.append(sum(c[1:3] == ["terminal", "list"] for c in fake.calls))
+                free.set()
+        w.sleep = sleep
+        w.loop()
+        self.assertEqual(listed_while_blocked, [5])
+        self.assertTrue(released[0])
 
     def test_same_pr_on_two_rows(self):
         fake = Fake(rows=[row("ORD-1", agent="Desktop coordinator", prs=["o/r#7"]),
@@ -135,7 +204,12 @@ class CatchTests(Base):
         self.two_looks(fake)
         found = fake.events("board findings")
         self.assertEqual(len(found), 1)
-        self.assertIn("o/r#7 is on 2 rows: ORD-1, ORD-2", found[0])
+        self.assertIn("o/r#7 is on rows of both machines: ORD-1, ORD-2", found[0])
+
+    def test_two_rows_of_one_machine_are_not_a_double_claim(self):
+        rows = [row("ORD-1", prs=["o/r#7"]), row("ORD-2", prs=["o/r#7"]),
+                row("ORD-3", agent="someone else", prs=["o/r#7"])]
+        self.assertEqual(W.board_findings(rows, "Desktop coordinator", "busy", NOW), [])
 
     def test_idle_lead_with_an_open_row(self):
         fake = Fake({LEAD: IDLE}, rows=[row("ORD-3", status="Open")])
@@ -159,23 +233,33 @@ class NotClaimedTests(Base):
         fake = Fake({LEAD: IDLE})
         w = fake.watcher(self.state)
         w.ask = lambda *a: None
-        self.assertEqual(w.board(), [])
+        w.board()
+        w.collect()
+        self.assertEqual((w.reported, fake.sent), ({}, []))
 
 
 class QuietAndEndTests(Base):
-    def test_quiet_hour_uses_only_the_board_check_and_stops_at_the_end(self):
-        fake = Fake({LEAD: BUSY})
-        w = fake.watcher(self.state, hours=1)
+    def test_quiet_hours_with_idle_and_finished_tabs_use_only_the_board_check(self):
+        fake = Fake({LEAD: IDLE, "term_done": ["all tests passed", "user@host %"], "term_idle": IDLE})
+        w = fake.watcher(self.state, hours=4)
         self.assertEqual(w.loop(), 0)
-        self.assertEqual([e for e, _, _ in fake.prompts], ["board read"])
-        self.assertEqual(fake.now, NOW + 3600)
-        self.assertEqual(sum(c[1:3] == ["terminal", "list"] for c in fake.calls), 12)
+        self.assertEqual([e for e, _, _ in fake.prompts], ["board read"] * 4)
+        self.assertEqual(fake.now, NOW + 4 * 3600)
+        self.assertEqual(sum(c[1:3] == ["terminal", "list"] for c in fake.calls), 48)
         self.assertEqual(fake.sent, [])
 
-    def test_the_same_catch_wakes_codex_once_an_hour(self):
+    def test_a_catch_that_stays_is_told_once(self):
         fake = Fake({LEAD: BUSY, WORK: FULL})
-        fake.watcher(self.state, hours=1).loop()
+        fake.watcher(self.state, hours=3).loop()
         self.assertEqual(len(fake.events("tab")), 1)
+
+    def test_a_failing_turn_rests_after_three_tries(self):
+        fake = Fake({LEAD: BUSY, WORK: FULL})
+        w = fake.watcher(self.state)
+        tries = []
+        w.ask = lambda prompt, schema, timeout: tries.append(prompt) if "EVENT: tab" in prompt else None
+        self.looks(w, 8)
+        self.assertEqual(len(tries), 3)
 
     def test_until(self):
         noon = datetime.datetime(2026, 12, 23, 12, 0).timestamp()
@@ -224,13 +308,21 @@ class CodexCommandTests(unittest.TestCase):
         self.assertIn("approval_policy=never", argv)
         self.assertFalse([a for a in argv if a.startswith("--dangerously")])
 
-    def test_shell_and_every_tool_server_but_notion_are_off(self):
-        listing = "Name Command Status\nnode_repl x enabled\nold y disabled\n\nName Url Status\nnotion u enabled\n"
-        flags = W.locked_flags("codex", lambda argv, timeout: (0, listing))
-        self.assertIn("features.shell_tool=false", flags)
-        self.assertIn("mcp_servers.node_repl.enabled=false", flags)
-        self.assertNotIn("mcp_servers.notion.enabled=false", flags)
-        self.assertIsNone(W.locked_flags("codex", lambda argv, timeout: (1, "")))
+    def test_a_turn_is_left_with_three_notion_tools_and_nothing_else(self):
+        catalog = json.dumps({"models": [{"slug": "m-1", "shell_type": "unified_exec", "tool_mode": "code_mode_only",
+                                          "multi_agent_version": "v2",
+                                          "experimental_supported_tools": ["send_message_to_user_async"]}]})
+        with tempfile.TemporaryDirectory() as tmp:
+            flags = W.locked_flags("codex", lambda argv, timeout: (0, catalog), tmp)
+            with open(os.path.join(tmp, W.CATALOG_NAME), encoding="utf-8") as f:
+                model = json.load(f)["models"][0]
+            self.assertIsNone(W.locked_flags("codex", lambda argv, timeout: (1, ""), tmp))
+        self.assertIn("--ignore-user-config", flags)
+        self.assertIn("web_search=disabled", flags)
+        self.assertIn("mcp_servers.notion.enabled_tools=['notion-fetch','notion-query-data-sources',"
+                      "'notion-update-page']", flags)
+        self.assertEqual((model["shell_type"], model["tool_mode"], model["multi_agent_version"],
+                          model["experimental_supported_tools"]), ("disabled", "direct", "disabled", []))
 
 
 if __name__ == "__main__":

@@ -11,7 +11,9 @@ itself then. You never start, restart or schedule the watcher.
 
 ## What you may do
 
-You have no shell and only the Notion tools.
+You have no shell, web, sub-agents or messaging. Your Notion tools are fetch,
+query and update-page. Update-page could change any field of a row: the limits
+below on what you write are yours to keep, the code does not enforce them.
 
 - Read the one screen you were given. Do not open other tabs.
 - Read the Agent orders board for a board event.

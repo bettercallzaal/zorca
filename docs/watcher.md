@@ -361,27 +361,50 @@ then; Ctrl-C stops it sooner. Nothing starts it for you.
 | When | What happens |
 |---|---|
 | Every 5 minutes | `detect` runs, with the approval limit at 4 minutes. No model call |
-| A flag, or a tab that cannot be read | One Codex turn for that tab, at most 3 a look. The same catch again only after an hour |
+| A permission prompt, a frozen busy tab, high context, two panes on one job, or a tab that cannot be read | One Codex turn for that tab, at most 3 running or queued. Told once while it lasts; a new or different prompt is told again |
 | At start, then hourly | One Codex turn reads the board and sets the last-looked time on ORD-2248 |
 | Board finding | A second turn writes the line. Each finding once per run |
 
-The script, not Codex, applies the board rules: a Claimed or Doing row with no
-edit for over an hour, one pull request on two rows, and an Open row for this
-machine while the lead is seen idle. So a tab problem is caught within two
-looks, and a board problem at the next board check, up to an hour later.
+Codex turns run beside the looks, so a long turn does not delay the next one.
+
+**Tabs are caught within two looks.** A frozen busy tab is one whose bottom
+lines still offer `esc to interrupt` while the screen above the status line has
+not changed since the last look. `NO_OUTPUT` never starts a turn, so an idle or
+finished tab is quiet. The cost: a hung shell, or a dialog the matchers do not
+know, with no busy hint on screen, is not caught.
+
+**Board findings take up to an hour.** The board is read once an hour, so a
+double claim or an idle lead with an Open row waits for the next read. The
+script applies the rules: a Claimed or Doing row with no edit for over an hour;
+one pull request on rows of both machines (`Desktop coordinator` and `Orca
+orchestrator`, the only agent names it can place on a machine); an Open row for
+this machine while the lead is seen idle at that moment. A machine working a
+pull request with no row for it is not seen, nor is one named only past the
+first 600 characters of Result.
 
 Without `--lead` the lead is the one handle for the role in
 `standing-panes.json`, and with neither, idle is never judged. Without `--from`
 no wake line is ever sent.
 
-A Codex turn runs `codex exec` in a read-only sandbox with the shell, apps,
-plugins, browser, computer use, sub-agents and every tool server but `notion`
-switched off. The one-row-line limits on Notion writes are the role file's
-words only; nothing in code enforces them.
+### What a Codex turn can do
+
+A turn runs `codex exec` in a read-only sandbox, ignores the user's Codex
+config and replaces the model's catalog entry. The tools Codex 0.178.0 then
+sends to the model, read from the request on 23 Dec 2026:
+
+- Notion: `notion-fetch`, `notion-query-data-sources`, `notion-update-page`
+- `list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`
+  (read only)
+- `request_user_input`, which has nobody to answer it in `codex exec`
+
+No shell, web search, sub-agents, messaging or file edits. `update-page` can
+change any field of any row the Notion account can edit: "one line, no status
+change" is the role file's words only. A newer Codex can add tools, so check
+the list again after an upgrade.
 
 Not yet proven: the loop against live tabs, a Notion write from a `codex exec`
-turn, a real wake line, and a real Claude Code permission or Codex approval
-screen.
+turn, a real wake line, a real Claude Code permission or Codex approval screen,
+and a frozen tab that really hung.
 
 ## What comes next
 
