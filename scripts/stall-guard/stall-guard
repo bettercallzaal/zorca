@@ -500,8 +500,16 @@ def _main(opts, post, run, now):
         print("state not saved: the state fault is not alerted yet, so the bad file is kept")
     elif opts.send and not opts.test_label:
         # A catch that cleared is forgotten, so it alerts and acts at once if it comes back.
-        state["alerted"] = {k: v for k, v in alerted.items() if k in keys_now}
-        state["acted"] = {k: v for k, v in acted.items() if k in keys_now}
+        # A source that could not be read says nothing about its catch, so that one is kept:
+        # one failed read is not a recovery.
+        unread = tuple(prefix for source, prefix in (("board", "BOARD_QUIET:"), ("panes", "PANES_OVER_CAP"))
+                       if any(s == source for s, _ in errors))
+
+        def keep(k):
+            return k in keys_now or k.startswith(unread)
+
+        state["alerted"] = {k: v for k, v in alerted.items() if keep(k)}
+        state["acted"] = {k: v for k, v in acted.items() if keep(k)}
         state["last_run"] = stamp
         try:
             save_state(opts.state, state)

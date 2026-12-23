@@ -540,5 +540,46 @@ class VerdictFour(Base):
         self.assertEqual(sg.run_cmd([os.path.join(self.tmp.name, "missing")])[0], -1)
 
 
+class VerdictFive(Base):
+    """Verdict of 23 Dec at 06ea4606: one failed read is not a recovery."""
+
+    def mails(self, run, catch):
+        return [c for c in run.calls if c[1:3] == ["orchestration", "send"]
+                and (" %s:" % catch) in c[c.index("--subject") + 1]]
+
+    def test_failed_board_read_keeps_the_quiet_stamps(self):
+        env = os.path.join(self.tmp.name, "t.env")
+        with open(env, "w") as fh:
+            fh.write("NOTION_TOKEN=x\n")
+        os.environ["ZORCA_PRECHECK_ENV"] = env
+        good = lambda t, b: (200, {"results": [{"last_edited_time": "2026-12-14T10:30:00.000Z"}]})
+        bad = lambda t, b: (500, None)
+        alerts, nudges = [], []
+        try:
+            for minute in range(0, 70, 10):  # every other board read fails
+                run = FakeRun([pane(1)])
+                sg.main(["--state", self.state, "--alert-to", "term_seat", "--send"], run=run,
+                        now=NOW + datetime.timedelta(minutes=minute),
+                        post=bad if minute % 20 else good)
+                alerts += [minute] * len(self.mails(run, "BOARD_QUIET"))
+                nudges += [minute] * run.kinds().count("nudge")
+        finally:
+            del os.environ["ZORCA_PRECHECK_ENV"]
+        self.assertEqual(alerts, [0, 60])
+        self.assertEqual(nudges, [0, 60])
+
+    def test_failed_pane_read_keeps_the_cap_stamps(self):
+        nine = [pane(i) for i in range(9)]
+        alerts, reaps = [], []
+        for minute in range(0, 70, 10):  # every other pane read fails
+            run = FakeRun(nine, list_code=1 if minute % 20 else 0)
+            self.go(["--send", "--reap-prefix", "tick"], run, minutes_ago=5,
+                    now=NOW + datetime.timedelta(minutes=minute))
+            alerts += [minute] * len(self.mails(run, "PANES_OVER_CAP"))
+            reaps += [minute] * run.kinds().count("reap")
+        self.assertEqual(alerts, [0, 60])
+        self.assertEqual(reaps, [0, 60])
+
+
 if __name__ == "__main__":
     unittest.main()
