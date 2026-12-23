@@ -212,6 +212,13 @@ Everything else is left for the phone ping. It is the first part of the watcher
 that writes to a pane, so it is a separate file and the detector stays read
 only.
 
+**Retired under the current role files.** Zaal ended ticks on 17 Dec 2026, and
+both role files open their `## Loop` section with "No loop, no hourly tick, no
+heartbeat". A role that says so has no tick line: its panes are left alone, no
+message is sent, and this is not an error. The rest of this section describes
+the mechanism as built, which applies only to a role file that still has a tick
+line. No tick line is to be put back to make it send.
+
 ### Dry run (the default)
 
 ```sh
@@ -235,7 +242,7 @@ produced by this program.
 
 ```
 DRY RUN: nothing sent.
-would nudge: 'orchestrator (Mac)' NO_OUTPUT, text: Every hour at :27: the full tick. ...
+would nudge: 'orchestrator (Mac)' NO_OUTPUT, text: <the role file's tick line>
 left for the phone: 'ORD-1778 rate limit' NO_OUTPUT (not a standing role)
 ```
 
@@ -285,7 +292,7 @@ A tick line: the one bullet under `## Loop` in `roles/orchestrator.md` or
 is read from the role file on each run, so rewording the role file rewords the
 nudge. A role file that is missing, or has no such bullet or two of them, gives
 no tick line; a pane of that role is not nudged, the run names the role file on
-stderr and exits 2. On a branch that does not hold `roles/` yet, that is every
+stderr and exits 2. A retired role (above) is the exception. On a branch that does not hold `roles/` yet, that is every
 run with a fit pane.
 
 ### How it sends
@@ -310,7 +317,7 @@ orca orchestration send --from <sender> --to <pane handle> --type handoff \
 |---|---|
 | 0 | Nudged, or nothing to nudge |
 | 1 | A send failed |
-| 2 | Could not run: bad or stale input, detector exit 2, unreadable state, no `orca`, `--send` with no sender identity, or a role file that is missing or has no tick line |
+| 2 | Could not run: bad or stale input, detector exit 2, unreadable state, no `orca`, `--send` with no sender identity, or a role file that is missing, or has no tick line without saying it is retired |
 
 On a detector exit 2 the panes that were read are still judged, and the run
 still exits 2.

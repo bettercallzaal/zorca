@@ -1,5 +1,9 @@
 # Prechecks for the Mac automations
 
+**Retired (Zaal, 17 Dec 2026, laws.md rule 7).** No heartbeat, hourly tick or
+nightly pickup runs. Attach none of these to a new schedule. What follows
+records how the prechecks were built.
+
 Orca runs an automation's precheck before each scheduled run. Exit 0 lets the
 run start; any other exit skips it with no model call and no new tab.
 

@@ -2,8 +2,8 @@
 """zorca grader: the Desktop's grade queue, by gh only (ORD-2229).
 
 Zaal, 18:18 Sat 12 Dec 2026: "can't the Desktop just use gh commands?" So no SSH
-key goes into a GitHub secret (replaces the ORD-1651 and ORD-1761 plan). Each
-Desktop heartbeat runs this first, then grades every "grade" entry it lists.
+key goes into a GitHub secret (replaces the ORD-1651 and ORD-1761 plan). A
+Desktop grading job runs this first (no heartbeat, Zaal, 17 Dec 2026), then grades every "grade" entry it lists.
 
 READ ONLY. It reads GitHub through the signed-in gh CLI and nothing else. It
 grades nothing, posts nothing, writes no file and never prints a comment body.
