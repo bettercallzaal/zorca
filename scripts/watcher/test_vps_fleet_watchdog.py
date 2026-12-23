@@ -254,7 +254,7 @@ class VpsFleetWatchdogTests(unittest.TestCase):
             raise OSError("network down")
 
         rc = wd.main(["--snapshot", snap_path, "--state", state_path, "--tg-env", env_path], opener=broken_opener)
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         self.assertEqual(len(calls), 1)  # one combined message for both PRs
         with open(state_path, encoding="utf-8") as fh:
             after = json.load(fh)
@@ -317,6 +317,73 @@ class VpsFleetWatchdogTests(unittest.TestCase):
             self.assertNotIn(f"bettercallzaal/zorca#{n} (", msg)
         self.assertEqual(len(alerts[0]["keys"]), 7)
         self.assertEqual(len([k for k in s2["last_sent"] if k.startswith("ready_pr_stalled:")]), 7)
+
+    def test_replayed_snapshot_is_one_desktop_reading(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        snap["desktop"]["reachable"] = False
+        _, s1 = wd.evaluate_snapshot(snap, now - 30, {}, now)
+        a2, s2 = wd.evaluate_snapshot(snap, now - 30, s1, now + 60)
+        self.assertEqual(a2, [])
+        self.assertEqual(s2["desktop_offline_streak"], 1)
+        # A check with no snapshot in between keeps the last reading's identity.
+        _, s3 = wd.evaluate_snapshot(None, None, s2, now + 70)
+        a4, s4 = wd.evaluate_snapshot(snap, now - 30, s3, now + 90)
+        self.assertNotIn("desktop_offline", [a["key"] for a in a4])
+        # A new push is a second reading.
+        a5, _ = wd.evaluate_snapshot(snap, now + 100, s4, now + 120)
+        self.assertEqual([a["key"] for a in a5], ["desktop_offline"])
+
+    def test_incomplete_pr_read_keeps_stall_timers(self):
+        now = 1_700_000_000.0
+        pr = {"repo": "bettercallzaal/zorca", "number": 9, "head": "9999999999"}
+        full = healthy_snapshot()
+        full["prs"] = {"inspected": 1, "ready": [pr], "attention": []}
+        for name, prs in (
+            ("loading", {"inspected": 0, "ready": [], "attention": []}),
+            ("failed lookup", {"inspected": 1, "ready": [], "attention": []}),
+            ("no pr block", None),
+        ):
+            with self.subTest(name):
+                gap = healthy_snapshot()
+                gap["prs"] = prs
+                _, s1 = wd.evaluate_snapshot(full, now - 10, {}, now)
+                _, s2 = wd.evaluate_snapshot(gap, now + 3590, s1, now + 3600)
+                a3, s3 = wd.evaluate_snapshot(full, now + 7290, s2, now + 7300)
+                self.assertEqual([a["key"] for a in a3], ["ready_pr_stalled"])
+                # A gap after the alert keeps its cooldown.
+                _, s4 = wd.evaluate_snapshot(gap, now + 7390, s3, now + 7400)
+                a5, s5 = wd.evaluate_snapshot(full, now + 7490, s4, now + 7500)
+                self.assertEqual(a5, [])
+        # A complete read without the PR still drops it.
+        left = healthy_snapshot()
+        left["prs"] = {"inspected": 1, "ready": [], "attention": [pr]}
+        _, s6 = wd.evaluate_snapshot(left, now + 7590, s5, now + 7600)
+        self.assertEqual(s6["ready_first_seen"], {})
+        self.assertEqual([k for k in s6["last_sent"] if k.startswith("ready_pr_stalled:")], [])
+
+    def test_bad_files_and_export_credentials(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        snap_path, state_path, env_path = (os.path.join(tmp, n) for n in ("fleet.json", "state.json", "tg.env"))
+        with open(env_path, "w", encoding="utf-8") as fh:
+            fh.write('export ZOE_BOT_TOKEN="000000:FAKE_TEST_TOKEN_NOT_REAL"\nexport ZAAL_TELEGRAM_ID=FAKE_TEST_CHAT_ID\n')
+        self.assertEqual(wd.load_tg_creds(env_path), ("000000:FAKE_TEST_TOKEN_NOT_REAL", "FAKE_TEST_CHAT_ID"))
+        sent = []
+
+        def broken_opener(req, timeout=15):
+            sent.append(req.data)
+            raise OSError("network down")
+
+        for body in ("[1, 2]", "{not json"):
+            with self.subTest(body=body):
+                for path, text in ((snap_path, body), (state_path, "[]")):
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(text)
+                rc = wd.main(["--snapshot", snap_path, "--state", state_path, "--tg-env", env_path], opener=broken_opener)
+                self.assertEqual(rc, 1)
+                self.assertIn(b"unreadable", sent[-1])
+                self.assertNotIn(b"0m+old", sent[-1])
 
     def test_send_telegram_error_never_leaks_bot_token(self):
         with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tf:

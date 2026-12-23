@@ -7,7 +7,8 @@ deduplicated Telegram alerts (plus recovery notices) via `~/.zao/private/tg.env`
 when:
   1. Mac bridge snapshot goes stale (>15 min) or recovers.
   2. Windows Desktop is unreachable for 2 consecutive unreachable readings
-     (checks with no reading do not reset the count).
+     (checks with no reading do not reset the count). A reading is one pushed
+     snapshot: running again on a file with the same mtime adds nothing.
   3. Mac SSD drops below 20 GB free (G, Gi, GB and GiB are all read as the
      same 1 GB; K, M, T and P scale by 1024).
   4. Weekly Claude quota reaches 80% or 90%.
@@ -15,11 +16,13 @@ when:
      from the first time the watchdog saw that head). Each PR head has
      its own 4-hour cooldown. One combined message names up to 5 of the PRs
      that are due, plus "+N more" for the rest, and every due PR is marked
-     sent (or, if the send fails, every due PR's cooldown is restored).
+     sent (or, if the send fails, every due PR's cooldown is restored). A PR
+     list that is not a complete read (no list, nothing inspected, or fewer
+     rows than inspected) does not reset any stall timer.
 
 Zero LLM calls. Zero secrets printed. Meant to be run by cron; this file sets
 no schedule. The stall threshold defaults to 7200 seconds and --pr-stall-seconds
-overrides it.
+overrides it. Exits 1 if any alert could not be sent.
 """
 import argparse
 import json
@@ -69,7 +72,7 @@ def load_json_safe(path, default):
     try:
         with open(path, encoding="utf-8") as fh:
             return json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return default
 
 
@@ -96,6 +99,8 @@ def load_tg_creds(env_path=DEFAULT_TG_ENV):
                     continue
                 k, v = s.split("=", 1)
                 k = k.strip()
+                if k.startswith("export "):
+                    k = k[len("export "):].strip()
                 v = v.strip().strip('"').strip("'")
                 if k == "ZOE_BOT_TOKEN" and v:
                     token = v
@@ -150,6 +155,7 @@ def evaluate_snapshot(
     prev_active = dict(state.get("active") or {})
     prev_pr_first = dict(state.get("ready_first_seen") or {})
     desk_misses = int(state.get("desktop_offline_streak") or 0)
+    desk_reading = state.get("desktop_reading_mtime")
 
     alerts = []
     new_active = dict(prev_active)
@@ -178,16 +184,16 @@ def evaluate_snapshot(
     if snapshot is None or age is None or age > stale_seconds:
         mins = int(age // 60) if age is not None else None
         detail = f"{mins}m old" if mins is not None else "missing"
-        record_alert(
-            "bridge_stale",
-            "crit",
-            f"[FLEET WATCHDOG] Mac bridge snapshot is {detail} (threshold {stale_seconds // 60}m). Mac may be asleep, offline, or zoe-bridge-sync stopped.",
-        )
+        message = f"[FLEET WATCHDOG] Mac bridge snapshot is {detail} (threshold {stale_seconds // 60}m). Mac may be asleep, offline, or zoe-bridge-sync stopped."
+        if age is not None and age <= stale_seconds:
+            message = "[FLEET WATCHDOG] Mac bridge snapshot is unreadable or not a JSON object. Check zoe-bridge-sync."
+        record_alert("bridge_stale", "crit", message)
         return alerts, {
             "last_sent": new_sent,
             "active": new_active,
             "ready_first_seen": prev_pr_first,
             "desktop_offline_streak": desk_misses,
+            "desktop_reading_mtime": desk_reading,
             "checked_at": now,
         }
     else:
@@ -198,7 +204,10 @@ def evaluate_snapshot(
     desk = snapshot.get("desktop") or {}
     reachable = desk.get("reachable")
     if reachable is False:
-        desk_misses += 1
+        # One pushed snapshot is one reading, however often it is re-read.
+        if snapshot_mtime != desk_reading:
+            desk_misses += 1
+            desk_reading = snapshot_mtime
         if desk_misses >= desktop_miss_threshold:
             record_alert(
                 "desktop_offline",
@@ -245,11 +254,23 @@ def evaluate_snapshot(
 
     # 5. Stalled CLEAN Ready PRs. Each PR head has its own cooldown key, so a
     # PR that stalls during another PR's cooldown is still reported.
-    ready_list = (snapshot.get("prs") or {}).get("ready") or []
+    prs = snapshot.get("prs") or {}
+    ready_list = prs.get("ready")
+    # The dashboard sends an empty list before its first GitHub refresh (inspected
+    # 0) and a short one when a PR lookup fails. Neither shows that a PR left.
+    complete = isinstance(ready_list, list)
+    if complete and "inspected" in prs:
+        inspected = prs["inspected"]
+        seen = len(ready_list) + len(prs.get("attention") or [])
+        complete = bool(inspected) and seen >= inspected
+    ready_list = ready_list or []
     current_stall_keys = set()
     due_keys = []
     due_labels = []
     new_pr_first = {}
+    if not complete:
+        new_pr_first = dict(prev_pr_first)
+        current_stall_keys = {k for k in (*new_active, *new_sent) if k.startswith(PR_STALL_PREFIX)}
     for p in ready_list:
         repo = p.get("repo") or "?"
         num = p.get("number")
@@ -291,6 +312,7 @@ def evaluate_snapshot(
         "active": new_active,
         "ready_first_seen": new_pr_first,
         "desktop_offline_streak": desk_misses,
+        "desktop_reading_mtime": desk_reading,
         "checked_at": now,
     }
 
@@ -349,10 +371,14 @@ def main(argv=None, opener=None):
             mtime = os.path.getmtime(args.snapshot)
             with open(args.snapshot, encoding="utf-8") as fh:
                 snapshot = json.load(fh)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             snapshot = None
+    if not isinstance(snapshot, dict):
+        snapshot = None
 
     prior = load_json_safe(args.state, {})
+    if not isinstance(prior, dict):
+        prior = {}
     alerts, new_state = evaluate_snapshot(
         snapshot,
         mtime,
@@ -387,6 +413,8 @@ def main(argv=None, opener=None):
         else:
             for d in delivery:
                 print(f"{d['severity'].upper():4} {d['key']}: {d['note']} | {d['message']}")
+    if not args.dry_run and any(not d["sent"] for d in delivery):
+        return 1
     return 0
 
 
