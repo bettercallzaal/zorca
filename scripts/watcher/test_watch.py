@@ -309,6 +309,48 @@ class WakeTests(Base):
         fake.watcher(self.state, hours=3).wake()
         self.assertEqual(len(fake.sent), 2)
 
+    def slow(self, fake, verb, seconds):
+        real = fake.run
+
+        def run(argv, timeout):
+            done = real(argv, timeout)
+            if argv[1:3] == verb:
+                fake.now += seconds
+            return done
+        fake.run = run
+
+    def test_a_slow_idle_read_cannot_send_after_the_end_time(self):
+        fake = Fake({LEAD: IDLE})
+        self.slow(fake, ["terminal", "read"], 3)
+        w = fake.watcher(self.state)
+        fake.now = w.end - 1
+        self.assertEqual(w.wake(), "the end time has passed")
+        self.assertEqual(fake.sent, [])
+
+    def test_slow_reads_and_sends_cannot_bring_two_lines_under_an_hour_apart(self):
+        fake, sent_at = Fake({LEAD: IDLE}), []
+        real = fake.run
+        slow = {"read": 3, "send": 20}
+
+        def run(argv, timeout):
+            if argv[1:3] == ["terminal", "read"]:
+                fake.now += slow["read"]
+            if argv[1:3] == ["orchestration", "send"]:
+                sent_at.append(fake.now)        # when the send starts
+                fake.now += slow["send"]
+                sent_at.append(fake.now)        # and when it is done
+            return real(argv, timeout)
+        fake.run = run
+        w = fake.watcher(self.state, hours=3)
+        w.wake()
+        slow.update(read=0, send=0)
+        fake.now = sent_at[1] + W.WAKE_SEC - 1
+        w.wake()
+        self.assertEqual(len(fake.sent), 1)
+        fake.now = sent_at[1] + W.WAKE_SEC
+        w.wake()
+        self.assertEqual(len(fake.sent), 2)
+
     def test_nothing_is_sent_to_a_lead_that_is_busy_prompting_unseen_or_unnamed(self):
         for screen in (BUSY, PROMPT, None, ["❯ half a draft"]):
             fake = Fake({LEAD: screen})

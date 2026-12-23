@@ -408,6 +408,12 @@ the pane handle, order numbers and pull request names. Screen text, tab titles,
 row text and model words are not put in it. The write turn is given that line
 and the row, and nothing from a screen.
 
+**A quiet hour with `--write-notion` costs two Codex turns, not one.** This is
+expected. Each successful board read is followed by a write turn for the
+`Watcher last looked` time. It is not folded into the board read turn: that turn
+reads rows other agents wrote, so it has no write tool. Without
+`--write-notion` a quiet hour is the board read only.
+
 A write counts only when Codex's own record shows a completed
 `update_properties` call on the ORD-2248 page with the line in its `Result`
 property. Otherwise the watcher prints and logs `NOT WRITTEN` with the

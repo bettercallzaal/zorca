@@ -611,6 +611,8 @@ class Watcher:
         if not answer or answer.get("read_ok") is not True or not isinstance(answer.get("rows"), list):
             self.say("board not read; not a finding")
             return
+        # With --write-notion this is a write turn of its own, also in a quiet hour.
+        # Expected: the board read sees rows others wrote, so it gets no write tool.
         self.record("Watcher last looked: %s" % self.stamp(),
                     "replacing the old 'Watcher last looked' entry if there is one")
         rows = [r for r in answer["rows"] if isinstance(r, dict)]
@@ -651,9 +653,6 @@ class Watcher:
             self.say("no wake: " + why)
             return why
 
-        if self.clock() >= self.end:
-            return refuse("the end time has passed")
-
         tick = G.load_ticks(G.roles_dir()).get(self.role)
         if not self.lead or not self.sender_id or not tick:
             return refuse("it needs a lead handle, a --from handle and a tick line in the role file")
@@ -661,18 +660,22 @@ class Watcher:
             sent = G.load_nudged(path)
         except N.CannotRun as e:
             return refuse(str(e))
-        now = self.clock()
-        if any(now - t < WAKE_SEC for t in sent.values()):
-            return refuse("one wake line was already tried in the last hour")
         lines, handle = self.screen(self.lead)
         if lines is None or handle != self.lead or not G.is_idle_prompt(lines):
             return refuse("the lead was not seen idle")
+        now = self.clock()      # both limits are judged after the read, which can be slow
+        if now >= self.end:
+            return refuse("the end time has passed")
+        if any(now - t < WAKE_SEC for t in sent.values()):
+            return refuse("one wake line was already tried in the last hour")
         try:        # recorded before the send, so a failure cannot repeat inside the hour
             G.save_nudged(path, {self.lead: now})
         except OSError:
             return refuse("the once-an-hour memory could not be written")
         send = G.orca_sender(self.orca, self.run, 30, [tick], self.sender_id)
         result = send(self.lead, tick)
+        with contextlib.suppress(OSError):  # the hour runs from the end of the send, which can be slow too
+            G.save_nudged(path, {self.lead: self.clock()})
         self.say("wake line to the lead: %s" % result)
         return result
 
