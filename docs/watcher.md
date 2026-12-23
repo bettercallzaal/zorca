@@ -362,8 +362,8 @@ then; Ctrl-C stops it sooner. Nothing starts it for you.
 |---|---|
 | Every 5 minutes | `detect` runs, with the approval limit at 4 minutes. No model call |
 | A permission prompt, a frozen busy tab, high context, two panes on one job, or a tab that cannot be read | One Codex turn for that tab, at most 3 running or queued. Told once while it lasts; a new or different prompt is told again |
-| At start, then hourly | One Codex turn reads the board and sets the last-looked time on ORD-2248 |
-| Board finding | A second turn writes the line. Each finding once per run |
+| At start, then hourly | One Codex turn reads the board |
+| Board finding | The script composes one line. A second turn only answers whether to wake the lead. Each finding once per run |
 
 Codex turns run beside the looks, so a long turn does not delay the next one.
 
@@ -386,25 +386,67 @@ Without `--lead` the lead is the one handle for the role in
 `standing-panes.json`, and with neither, idle is never judged. Without `--from`
 no wake line is ever sent.
 
+### Findings, the log and Notion
+
+Every finding line and every last-looked time prints in the watcher's tab and is
+appended to `watch-log.txt` in the state folder. **Nothing is written to Notion
+by default.** Whether the watcher may write is Zaal's choice, made per run:
+
+```sh
+python scripts/watcher/watch --until 07:00 --lead <lead handle> --from <sender handle> --write-notion
+```
+
+With `--write-notion`, a separate write turn puts one line into the Result field
+of ORD-2248 (the only row it is pointed at): a finding, or the `Watcher last
+looked` time after each board read. No config file is changed: the approval for
+`notion-update-page` is on that turn's command line only, because with approvals
+off Codex refuses the call.
+
+The script composes each line from its own facts: a fixed phrase per flag kind,
+the pane handle, order numbers and pull request names. Screen text, tab titles,
+row text and model words are not put in it. The write turn is given that line
+and the row, and nothing from a screen.
+
+A write counts only when Codex's own record shows a completed update-page call
+carrying the line. Otherwise the watcher prints and logs `NOT WRITTEN` with the
+reason. The finding is not counted as told and is tried again: a tab at the next
+look (after 3 failures it rests an hour), a board finding at the next board
+read, the last-looked time at the next board read.
+
 ### What a Codex turn can do
 
 A turn runs `codex exec` in a read-only sandbox, ignores the user's Codex
-config and replaces the model's catalog entry. The tools Codex 0.178.0 then
-sends to the model, read from the request on 23 Dec 2026:
+config and replaces the model's catalog entry.
 
-- Notion: `notion-fetch`, `notion-query-data-sources`, `notion-update-page`
-- `list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`
-  (read only)
-- `request_user_input`, which has nobody to answer it in `codex exec`
+| Turn | Notion tools | Sees |
+|---|---|---|
+| Tab | none | that tab's screen |
+| Board read | `notion-fetch`, `notion-query-data-sources` | rows other agents wrote |
+| Board findings | none | the script's sentences |
+| Write (only with `--write-notion`) | those two and `notion-update-page`, approved | the composed line, then the row it fetches |
 
-No shell, web search, sub-agents, messaging or file edits. `update-page` can
-change any field of any row the Notion account can edit: "one line, no status
-change" is the role file's words only. A newer Codex can add tools, so check
-the list again after an upgrade.
+Every turn also has `request_user_input`, which has nobody to answer it in
+`codex exec`. A turn with Notion also has `list_mcp_resources`,
+`list_mcp_resource_templates` and `read_mcp_resource` (read only). No shell,
+web search, sub-agents, messaging or file edits (Codex 0.178.0, 23 Dec 2026). A
+newer Codex can add tools, so check the list again after an upgrade.
 
-Not yet proven: the loop against live tabs, a Notion write from a `codex exec`
-turn, a real wake line, a real Claude Code permission or Codex approval screen,
-and a frozen tab that really hung.
+**Instruction only, when writes are on.** `update-page` can change any field of
+any page the Notion account can edit. "One line, this field, this row" is the
+role file's words. The write turn also has to read ORD-2248 to keep what the
+field holds, and that row holds text other agents wrote, so text on that row
+reaches a turn that can write. The script checks that the line went in, not
+that nothing else changed. The board read turn reads rows other agents wrote;
+it has no write tool.
+
+Checked with the real Codex 0.178.0, a fake model and a fake Notion server on
+this computer: without the approval the update is refused and never reaches the
+server; with it the call arrives; a tool error is reported as not written.
+
+Not yet proven: the loop against live tabs, any write to the real Notion,
+whether the real server lets `notion-fetch` run with approvals off, a real wake
+line, a real Claude Code permission or Codex approval screen, and a frozen tab
+that really hung.
 
 ## What comes next
 

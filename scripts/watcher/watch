@@ -2,6 +2,7 @@
 """zorca watcher: the loop that wakes Codex (ORD-2248).
 
     python scripts/watcher/watch --until 07:00 --lead <handle> --from <handle>
+    add --write-notion to let findings and the last-looked time be written
 
 Every 5 minutes it runs the read-only detector (sibling `detect`), with no
 model call. A Codex turn (`codex exec`, read-only sandbox) starts only for:
@@ -10,6 +11,12 @@ model call. A Codex turn (`codex exec`, read-only sandbox) starts only for:
   - the board check, once at start and then hourly.
 A tab that is only idle or finished never starts a turn. Turns run beside the
 looks, so a long one does not delay them.
+
+Findings always print and go to a local log. NOTION IS NOT WRITTEN unless the
+start command has --write-notion. With it, a separate write turn gets one line
+this file composed and the one row it goes on; no turn that reads a screen or
+the board has a write tool.
+
 It stops by itself at --until. It never starts itself and schedules nothing.
 
 THE ONLY THING IT CAN SEND is the lead's tick line from its role file, through
@@ -70,13 +77,20 @@ BOARD_LIMIT = 100       # rows one board read returns at most
 # Two looks 5 minutes apart must be enough, so the prompt limit is under 5.
 APPROVAL_MIN = 4
 AGENTS = {"coordinator": "Desktop coordinator", "orchestrator": "Orca orchestrator"}
+MACHINES = {"coordinator": "Desktop", "orchestrator": "Mac"}
+HOME_ROW = "ORD-2248"   # the only row a write turn is ever pointed at
+LOG_NAME = "watch-log.txt"
 BOARD = "collection://41f074f5-adac-813b-98fe-000b6b8e7180"
 
-TAB_SCHEMA = {
-    "type": "object", "additionalProperties": False, "required": ["real_problem", "wake_lead", "note"],
-    "properties": {"real_problem": {"type": "boolean"}, "wake_lead": {"type": "boolean"},
-                   "note": {"type": "string"}},
+TAB_SCHEMA = {          # no free text: nothing a screen says can leave the turn
+    "type": "object", "additionalProperties": False, "required": ["real_problem", "wake_lead"],
+    "properties": {"real_problem": {"type": "boolean"}, "wake_lead": {"type": "boolean"}},
 }
+# What a finding line may say about a tab. Fixed here: the detector's own words
+# can quote a title, a folder or the screen.
+SAID = {"APPROVAL_WAIT": "is waiting on a prompt", "FROZEN": "says it is working but its screen is not changing",
+        "CONTEXT_HIGH": "has high context use", "DUPLICATE_JOB": "shares a job with another tab",
+        "READ": "could not be read", "OLD_CHILD": "has a long-running child", "ON_BATTERY": "is on battery"}
 _ROW = {
     "type": "object", "additionalProperties": False,
     "required": ["order_id", "status", "agent", "last_edited", "prs"],
@@ -127,13 +141,20 @@ def _stamp(text):
     return (t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)).timestamp()
 
 
+def order_id(row):
+    """"ORD-<n>", or "?" for anything else a turn handed back."""
+    m = re.fullmatch(r"(?:ORD-)?(\d{1,7})", str(row.get("order_id") or "").strip())
+    return "ORD-" + m.group(1) if m else "?"
+
+
 def board_findings(rows, agent, lead_state, now):
-    """Pure. Board rows -> [(key, sentence)]. `lead_state` is "idle", "busy"
+    """Pure. Board rows -> [(key, sentence)]. Only an order number, a status
+    this file knows and a pull request name reach a sentence. `lead_state` is "idle", "busy"
     or "unseen"; only "idle" can make an Open row a finding, because a lead
     that could not be seen is not known to be idle."""
     out, prs, machines = [], {}, set(AGENTS.values())
     for row in rows:
-        rid, status = row.get("order_id") or "?", row.get("status")
+        rid, status = order_id(row), row.get("status")
         if status in ("Claimed", "Doing"):
             edited = _stamp(row.get("last_edited"))
             if edited is not None and now - edited > STALE_SEC:
@@ -145,7 +166,7 @@ def board_findings(rows, agent, lead_state, now):
         if len(machines & set(ids.values())) > 1:        # both machines, not two rows of one
             out.append(("SAME_PR|%s|%s" % (key, ",".join(sorted(ids))),
                         "%s is on rows of both machines: %s" % (key, ", ".join(sorted(ids)))))
-    mine = sorted(r.get("order_id") or "?" for r in rows if r.get("status") == "Open" and r.get("agent") == agent)
+    mine = sorted(order_id(r) for r in rows if r.get("status") == "Open" and r.get("agent") == agent)
     if mine and lead_state == "idle":
         out.append(("IDLE_OPEN|%s" % ",".join(mine),
                     "the %s is idle while %d row(s) are Open: %s" % (agent, len(mine), ", ".join(mine[:10]))))
@@ -162,9 +183,13 @@ def role_text():
 # What a turn is left with. The user's Codex config is ignored (so no plugins,
 # hooks or other tool servers), and the model's catalog entry is replaced,
 # because that entry, not the feature flags, is what hands a turn its shell,
-# sub-agents and messaging tools. Notion is the one server, three tools of it.
+# sub-agents and messaging tools. Notion is the one server a turn may be given,
+# and which of its tools depends on the turn: none, the two reads, or the reads
+# and update-page. Only the last is told update-page is approved, on its own
+# command line; no config file is changed.
 NOTION_URL = "https://mcp.notion.com/mcp"
-NOTION_TOOLS = ("notion-fetch", "notion-query-data-sources", "notion-update-page")
+READ_TOOLS = ("notion-fetch", "notion-query-data-sources")
+WRITE_TOOL = "notion-update-page"
 FEATURES_OFF = ("shell_tool", "unified_exec", "apps", "plugins", "browser_use", "computer_use", "multi_agent",
                 "image_generation", "goals", "sleep_tool", "tool_suggest", "hooks", "code_mode_host", "view_image")
 CATALOG_NAME = "codex-catalog.json"
@@ -173,7 +198,7 @@ MODEL_OFF = {"tool_mode": "direct", "shell_type": "disabled", "multi_agent_versi
              "supports_search_tool": False, "input_modalities": ["text"]}
 
 
-def locked_flags(codex, run, state_dir):
+def locked_flags(codex, run, state_dir, tools=()):
     """`codex exec` flags for a locked turn, or None when Codex's model catalog
     cannot be read, so the lock cannot be made."""
     try:
@@ -189,8 +214,12 @@ def locked_flags(codex, run, state_dir):
     except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
         return None
     pairs = ["model_catalog_json=%s" % path.replace("\\", "/"), "web_search=disabled",
-             "project_doc_max_bytes=0", "mcp_servers.notion.url=%s" % NOTION_URL,
-             "mcp_servers.notion.enabled_tools=[%s]" % ",".join("'%s'" % t for t in NOTION_TOOLS)]
+             "project_doc_max_bytes=0"]
+    if tools:
+        pairs += ["mcp_servers.notion.url=%s" % NOTION_URL,
+                  "mcp_servers.notion.enabled_tools=[%s]" % ",".join("'%s'" % t for t in tools)]
+    if WRITE_TOOL in tools:     # with approvals off Codex refuses it otherwise
+        pairs.append("mcp_servers.notion.tools.%s.approval_mode=approve" % WRITE_TOOL)
     pairs += ["features.%s=false" % f for f in FEATURES_OFF]
     return ["--ignore-user-config", "--ignore-rules", "-m", slug] + [w for p in pairs for w in ("-c", p)]
 
@@ -237,16 +266,89 @@ def codex_turn(codex, prompt, schema, timeout, extra=()):
     return doc if isinstance(doc, dict) else None
 
 
+def write_failure(events, line):
+    """Pure. `codex exec --json` output -> "" when a Notion update carrying
+    `line` completed, else why it cannot be counted as written. Codex's record
+    of the call decides, never what the model says."""
+    why = "the turn made no update-page call"
+    for raw in (events or "").splitlines():
+        try:
+            item = json.loads(raw).get("item") or {}
+            if item.get("type") != "mcp_tool_call" or item.get("tool") != WRITE_TOOL:
+                continue
+        except (ValueError, AttributeError):
+            continue
+        if item.get("status") == "completed" and not item.get("error"):
+            sent = json.dumps(item.get("arguments"), ensure_ascii=False).replace("\\", "")
+            if line.replace("\\", "") in sent:
+                return ""
+            why = "an update-page call went through without the line in it"
+        elif item.get("status") != "in_progress":
+            err = item.get("error")
+            err = err.get("message") if isinstance(err, dict) else err
+            why = "update-page was refused or failed: %s" % N.clean(err or item.get("status"), 200)
+    return why
+
+
+def codex_write(codex, prompt, line, timeout, extra):
+    """One write turn. -> "" when written, else the reason."""
+    argv = codex_argv(codex, "", "", N._repo_root())
+    argv = argv[:argv.index("--output-schema")] + list(extra) + ["--json", "-"]
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                                start_new_session=os.name != "nt")
+        try:
+            events = proc.communicate(prompt, timeout=timeout)[0]
+        except subprocess.TimeoutExpired:
+            _kill(proc)
+            return "the write turn ran out of time, so the write is not known"
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return "the write turn could not run (%s)" % type(e).__name__
+    why = write_failure(events, line)
+    if why and proc.returncode != 0:
+        why += " (codex exit %s)" % proc.returncode
+    return why
+
+
+def turn_runners(codex, run, state_dir, write_notion):
+    """-> (ask, write), or None when a turn cannot be locked down. `write` is
+    None unless the start command asked for Notion writes. Only the board read
+    gets Notion reads; a turn that sees screen text gets no Notion tool."""
+    bare = locked_flags(codex, run, state_dir)
+    reading = locked_flags(codex, run, state_dir, READ_TOOLS)
+    writing = locked_flags(codex, run, state_dir, READ_TOOLS + (WRITE_TOOL,)) if write_notion else []
+    if bare is None or reading is None or writing is None:
+        return None
+
+    def ask(prompt, schema, timeout):
+        return codex_turn(codex, prompt, schema, timeout, extra=reading if schema is BOARD_SCHEMA else bare)
+
+    def write(prompt, line, timeout):
+        return codex_write(codex, prompt, line, timeout, writing)
+
+    return ask, write if write_notion else None
+
+
 # ---------------------------------------------------------------- the watcher
 
-_TICKING = re.compile(r"\b\d+(?:\.\d+)?\s?[hms]\b|\b\d+(?:\.\d+)?k? tokens\b|^\s*[❯›>]\s*")
+# A working line above a dialog: a spinner mark, then a timer or the interrupt
+# hint in brackets. Its glyph and count change, so it is left out of the hash.
+_SPINNER = re.compile(r"^\s*[\u00b7\u2022\u25e6*\u2217\u2722-\u2749\u2800-\u28ff]\s*[^()]*"
+                      r"\((?:esc to interrupt|\d+(?:\.\d+)?\s?[hms]\b)[^()]*\)\s*$")
+_TICKING = re.compile(r"\b\d+(?:\.\d+)?\s?[hms]\b|\b\d+(?:\.\d+)?k? tokens\b")
+_OPTION_LINE = re.compile(r"^(?:[\u276f\u203a>]\s*)?\d\.\s")
+_CURSOR = re.compile(r"^[\u276f\u203a>]\s*(?=\d\.\s)")
 
 
 def prompt_hash(lines):
     """Tells one prompt from another, the command shown above the question
-    included. detect's own signature is the question and options, which two
-    different permission dialogs can share."""
-    text = [_TICKING.sub("", l.strip()) for l in D._trim(lines) if l.strip()][-D.PROMPT_WINDOW:]
+    included, with its arguments ("timeout 5s" is not "timeout 2h"). Timers are
+    dropped only from the footer under the menu. detect's own signature is the
+    question and options, which two different permission dialogs can share."""
+    text = [l.strip() for l in D._trim(lines) if l.strip() and not _SPINNER.match(l)][-D.PROMPT_WINDOW:]
+    last = max((i for i, l in enumerate(text) if _OPTION_LINE.match(l)), default=len(text))
+    text = [_CURSOR.sub("", l) if i <= last else _TICKING.sub("", l) for i, l in enumerate(text)]
     return hashlib.sha256("\n".join(text).encode("utf-8")).hexdigest()[:12]
 
 
@@ -258,10 +360,11 @@ def looks_busy(lines):
 
 class Watcher:
     def __init__(self, end, role, lead, sender_id, state_dir, ask, run=None, orca="orca",
-                 clock=time.time, sleep=time.sleep, out=None, start=None):
+                 clock=time.time, sleep=time.sleep, out=None, start=None, write=None):
         self.end, self.role, self.lead, self.sender_id = end, role, lead, sender_id
         self.state_dir, self.ask, self.run, self.orca = state_dir, ask, run or D._run, orca
         self.clock, self.sleep, self.out = clock, sleep, out or sys.stdout
+        self.write = write          # None: Notion is not written
         self.start = start or self._thread
         self.pools = {}             # one thread each for tab and board turns
         self.jobs = []              # (lane, future, what to do with the answer)
@@ -273,6 +376,50 @@ class Watcher:
         self.out.write("%s watch: %s\n" % (
             datetime.datetime.fromtimestamp(self.clock()).strftime("%H:%M"), text))
         self.out.flush()
+
+    def stamp(self):
+        return datetime.datetime.fromtimestamp(self.clock()).astimezone().strftime("%Y-%m-%d %H:%M %z")
+
+    def note(self, text):
+        """Print it and keep it in the local log."""
+        self.say(text)
+        try:
+            with open(os.path.join(self.state_dir, LOG_NAME), "a", encoding="utf-8") as f:
+                f.write("%s %s\n" % (self.stamp(), text))
+        except OSError as e:
+            self.say("the local log could not be written (%s)" % type(e).__name__)
+
+    # -- writes: only a line this file composed, only on HOME_ROW
+
+    def record(self, line, how, failed=None):
+        """Log `line`, then write it to Notion when that is on. `failed` runs
+        when the write did not happen, so nothing counts it as written."""
+        self.note(("finding: %s" if failed else "%s") % line)
+        if self.write is None:
+            return
+        prompt = ("EVENT: write\nRow: %s in %s\nAdd to its Result field, %s. Keep the rest of the "
+                  "field as it is. Change nothing else on any page. The line, exactly:\n%s\n"
+                  % (HOME_ROW, BOARD, how, line))
+
+        def work():
+            left = self.end - self.clock()
+            if left <= 0:
+                return "the end time has passed"
+            return self.write("%s\n\n%s" % (role_text(), prompt), line, min(TURN_SEC, left))
+
+        def then(why):
+            if why == "":
+                self.note("written to %s: %s" % (HOME_ROW, line))
+                return
+            self.note("NOT WRITTEN to %s (%s): %s" % (HOME_ROW, why or "the write turn broke", line))
+            if failed:
+                failed()
+
+        self.jobs.append(("write", self.start("write", work), then))
+
+    def finding(self, facts, failed):
+        self.record("[watcher, %s] %s %s" % (MACHINES[self.role], self.stamp(), facts),
+                    "as a new line at the end", failed)
 
     # -- turns run beside the looks; their answers are handled on this thread
 
@@ -288,8 +435,7 @@ class Watcher:
             left = self.end - self.clock()
             if left <= 0:
                 return None
-            stamp = datetime.datetime.fromtimestamp(self.clock()).astimezone().strftime("%Y-%m-%d %H:%M %z")
-            return self.ask("%s\n\nTime now: %s\n%s" % (role, stamp, prompt), schema, min(TURN_SEC, left))
+            return self.ask("%s\n\nTime now: %s\n%s" % (role, self.stamp(), prompt), schema, min(TURN_SEC, left))
 
         self.jobs.append((lane, self.start(lane, work), then))
 
@@ -374,6 +520,13 @@ class Watcher:
                 due.setdefault(pane_id, []).append((key, text))
         return due
 
+    def retry_later(self, keys):
+        """Forget that these were told. After TRIES failures they rest an hour."""
+        for k in keys:
+            self.reported.pop(k, None)
+            n = self.failed.get(k, (0, 0))[0] + 1
+            self.failed[k] = (n, self.clock() + (AGAIN_SEC if n >= TRIES else 0))
+
     def tab(self, pane_id, title, items):
         lines = self.screen(pane_id)[0] if pane_id else None
         prompt = ("EVENT: tab\nTab id: %s\nTitle: %s\nCaught: %s\n" % (
@@ -389,14 +542,20 @@ class Watcher:
 
         def then(verdict):
             if verdict is None:
-                for k in keys:
-                    self.reported.pop(k, None)
-                    n = self.failed.get(k, (0, 0))[0] + 1
-                    self.failed[k] = (n, self.clock() + (AGAIN_SEC if n >= TRIES else 0))
+                self.retry_later(keys)
                 self.say("the Codex turn for tab %s failed; it is tried again later" % (pane_id or "-"))
                 return
-            for k in keys:
-                self.failed.pop(k, None)
+            if verdict.get("real_problem") is True:
+                who = pane_id if re.fullmatch(r"[\w-]{1,80}", pane_id or "") else "-"
+                said = sorted({SAID.get(k.split("|")[0], "was flagged") for k in keys})
+
+                def unwritten():        # told again later, not as written
+                    self.retry_later(keys)
+
+                self.finding("tab %s %s" % (who, " and ".join(said)), unwritten)
+            else:
+                for k in keys:
+                    self.failed.pop(k, None)
             if verdict.get("wake_lead") is True:
                 self.wake()
 
@@ -413,15 +572,16 @@ class Watcher:
             "WHERE \"Status\" IN ('Claimed','Doing') OR (\"Status\"='Open' AND \"Agent\" IN (%s)) "
             "ORDER BY \"Status\"='Open', \"Last edited time\" DESC LIMIT %d\n"
             "Return every row: order_id, status, agent, last_edited (ISO 8601 with offset), prs (each pull "
-            "request named in Order or Result, as owner/repo#N). Do not judge the rows. Then set the one "
-            "'Watcher last looked' time on ORD-2248 to now. If the board could not be read, "
-            "return read_ok false and no rows.\n" % (BOARD, BOARD, both, BOARD_LIMIT), BOARD_SCHEMA,
+            "request named in Order or Result, as owner/repo#N). Do not judge the rows. If the board "
+            "could not be read, return read_ok false and no rows.\n" % (BOARD, BOARD, both, BOARD_LIMIT), BOARD_SCHEMA,
             self.board_answer)
 
     def board_answer(self, answer):
         if not answer or answer.get("read_ok") is not True or not isinstance(answer.get("rows"), list):
             self.say("board not read; not a finding")
             return
+        self.record("Watcher last looked: %s" % self.stamp(),
+                    "replacing the old 'Watcher last looked' entry if there is one")
         rows = [r for r in answer["rows"] if isinstance(r, dict)]
         if len(rows) >= BOARD_LIMIT:
             self.say("the board read hit its %d row limit, so some rows were not checked" % BOARD_LIMIT)
@@ -436,13 +596,19 @@ class Watcher:
         self.say("Codex: board finding(s): %s" % "; ".join(t for _, t in new))
         self.reported.update((k, self.clock()) for k, _ in new)
 
+        def unwritten():        # found again at the next board read
+            for k, _ in new:
+                self.reported.pop(k, None)
+
         def then(verdict):
-            if verdict is None:
-                for k, _ in new:
-                    self.reported.pop(k, None)
-            elif verdict.get("wake_lead") is True:
+            if verdict is not None and verdict.get("wake_lead") is True:
                 self.wake()
 
+        more = len(new) - 10
+        self.finding("; ".join(t for _, t in new[:10]) + ("; and %d more in the local log" % more
+                                                         if more > 0 else ""), unwritten)
+        for _, t in new[10:]:
+            self.note("finding: " + t)
         self.turn("board", "EVENT: board findings\nLead tab: %s\n%s\n" % (
             state, "\n".join("- " + t for _, t in new)), TAB_SCHEMA, then)
 
@@ -506,8 +672,10 @@ class Watcher:
                 self.sleep(min(TICK_SEC, until - self.clock()))
                 self.collect()
         # Every turn's time limit ends at the end time, so this does not linger.
-        concurrent.futures.wait([j[1] for j in self.jobs])
-        self.collect()
+        # A finished turn can queue a write, which then says it was not written.
+        while self.jobs:
+            concurrent.futures.wait([j[1] for j in self.jobs])
+            self.collect()
         for pool in self.pools.values():
             pool.shutdown()
         self.say("end time reached; stopped")
@@ -524,6 +692,8 @@ def main(argv=None):
     ap.add_argument("--role", choices=sorted(AGENTS),
                     default="orchestrator" if sys.platform == "darwin" else "coordinator")
     ap.add_argument("--state-dir", default=N.default_state_dir())
+    ap.add_argument("--write-notion", action="store_true",
+                    help="write findings and the last-looked time on %s; off by default" % HOME_ROW)
     args = ap.parse_args(argv)
     try:
         end = parse_until(args.until, time.time())
@@ -543,18 +713,17 @@ def main(argv=None):
             mine = []
         lead = mine[0] if len(mine) == 1 else None
     os.makedirs(args.state_dir, exist_ok=True)
-    locked = locked_flags(codex, D._run, args.state_dir)
-    if locked is None:
+    runners = turn_runners(codex, D._run, args.state_dir, args.write_notion)
+    if runners is None:
         sys.stderr.write("watch: could not read the Codex model catalog, so a turn cannot be locked down\n")
         return 2
 
-    def ask(prompt, schema, timeout):
-        return codex_turn(codex, prompt, schema, timeout, extra=locked)
-
-    w = Watcher(end, args.role, lead, args.sender_id, args.state_dir, ask, orca=orca)
-    w.say("watching until %s; lead %s; wake line %s" % (
+    ask, write = runners
+    w = Watcher(end, args.role, lead, args.sender_id, args.state_dir, ask, orca=orca, write=write)
+    w.say("watching until %s; lead %s; wake line %s; Notion writes %s" % (
         datetime.datetime.fromtimestamp(end).strftime("%Y-%m-%d %H:%M"), lead or "unknown",
-        "on" if lead and args.sender_id else "off"))
+        "on" if lead and args.sender_id else "off", "on" if write else "off"))
+    w.say("local log: %s" % os.path.join(args.state_dir, LOG_NAME))
     try:
         return w.loop()
     except KeyboardInterrupt:
