@@ -94,7 +94,10 @@ class Fake:
 
         def inline(lane, work):
             done = concurrent.futures.Future()
-            done.set_result(work())
+            try:
+                done.set_result(work())
+            except Exception as e:          # as the real thread pool hands it back
+                done.set_exception(e)
             return done
         w = W.Watcher(NOW + hours * 3600, "coordinator", lead, sender, state, self.ask, run=self.run,
                       clock=lambda: self.now, sleep=sleep, out=io.StringIO(),
@@ -277,6 +280,7 @@ class QuietAndEndTests(Base):
         self.assertEqual(fake.sent, [])
 
     def test_a_catch_that_stays_is_told_once(self):
+        # the lead is busy, so the wake line stays owed; that costs no new turn
         fake = Fake({LEAD: BUSY, WORK: FULL})
         fake.watcher(self.state, hours=3).loop()
         self.assertEqual(len(fake.events("tab")), 1)
@@ -390,7 +394,8 @@ class FailedWakeTests(Base):
             sends = self.fail_sends(fake)
             w = fake.watcher(tempfile.mkdtemp(dir=self.state), hours=5)
             self.looks(w, 2)
-            self.assertEqual((len(sends["tried"]), w.reported), (1, {}), rows)
+            self.assertEqual(len(sends["tried"]), 1, rows)
+            self.assertTrue(w.owed if not rows else w.reported == {}, rows)
             sends["fail"] = False
             self.looks(w, 24)
             self.assertEqual(len(sends["tried"]), 2, rows)
@@ -414,6 +419,64 @@ class FailedWakeTests(Base):
         self.assertEqual(w.reported, {})
         self.looks(w, 12)
         self.assertEqual(len(fake.sent), 1)
+
+
+class TabWakeTests(Base):
+    """A tab turn is not told whether the lead is idle, so it cannot decide the wake."""
+
+    def test_a_real_catch_wakes_the_idle_lead_although_the_turn_said_no(self):
+        fake = Fake({LEAD: IDLE, WORK: PROMPT}, wake=False)
+        fake.watcher(self.state, hours=4).loop()
+        self.assertEqual((len(fake.events("tab")), len(fake.sent)), (1, 1))
+
+    def test_a_busy_lead_is_woken_at_the_next_look_after_it_goes_idle(self):
+        fake = Fake({LEAD: BUSY, WORK: PROMPT})
+        w = fake.watcher(self.state, hours=4)
+        self.looks(w, 8)
+        self.assertEqual(fake.sent, [])
+        fake.screens[LEAD] = IDLE
+        self.looks(w, 1)
+        self.assertEqual((len(fake.sent), len(fake.events("tab"))), (1, 1))
+        self.looks(w, 24)
+        self.assertEqual(len(fake.sent), 1)
+
+    def test_a_catch_that_is_gone_before_the_lead_is_idle_wakes_nobody(self):
+        fake = Fake({LEAD: BUSY, WORK: PROMPT})
+        w = fake.watcher(self.state, hours=4)
+        self.looks(w, 3)
+        fake.screens[WORK] = IDLE
+        self.looks(w, 1)
+        fake.screens[LEAD] = IDLE
+        self.looks(w, 3)
+        self.assertEqual(fake.sent, [])
+
+    def test_a_catch_that_is_not_real_wakes_nobody(self):
+        fake = Fake({LEAD: IDLE, WORK: PROMPT})
+        w = fake.watcher(self.state)
+        w.ask = lambda prompt, schema, timeout: {"real_problem": False, "wake_lead": True}
+        self.looks(w, 4)
+        self.assertEqual(fake.sent, [])
+
+
+class FailedTurnLogTests(Base):
+    def test_every_failed_turn_and_the_catch_it_was_about_are_in_the_local_log(self):
+        def broken(prompt, schema, timeout):
+            raise RuntimeError("x")
+        for ask, board, tab in (
+                (lambda *a: None, "board not read: the Claude turn failed", "the Claude turn for tab term_work failed"),
+                (broken, "a Claude turn broke (RuntimeError)", "a Claude turn broke (RuntimeError)")):
+            fake = Fake({LEAD: IDLE, WORK: PROMPT})
+            state = tempfile.mkdtemp(dir=self.state)
+            w = fake.watcher(state, hours=4)
+            w.ask = ask
+            w.loop()
+            with open(os.path.join(state, W.LOG_NAME), encoding="utf-8") as f:
+                log = f.read()
+            caught = "caught: tab term_work is waiting on a prompt"
+            for text in (board, tab, caught):
+                self.assertIn(text, log)
+            self.assertLess(log.index(caught), log.rindex(tab))
+            self.assertNotIn("Do you want to proceed", log)
 
 
 class BlindLookTests(Base):

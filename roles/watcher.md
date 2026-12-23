@@ -16,7 +16,7 @@ depends on the event.
 
 | Event | Your Notion tools | What you do |
 |---|---|---|
-| `tab` | none | Read the one screen you were given. Answer `real_problem` and `wake_lead`. Do not open other tabs |
+| `tab` | none | Read the one screen you were given. Answer `real_problem` and `wake_lead` (the script ignores `wake_lead` here). Do not open other tabs |
 | `board read` | fetch, query | Read the Agent orders board and return the rows |
 | `board findings` | none | Answer `real_problem` and `wake_lead` |
 | `write` (only when the watcher was started with `--write-notion`) | fetch, query, update-page | Put the one line you were given into the Result field of the one row named. Call update-page with `allow_async` false |
@@ -31,9 +31,10 @@ On a `write` event:
   the code does not enforce them.
 
 On the other events you write nothing; the script writes the finding line from
-its own facts. Ask for the wake line with `wake_lead` true, only when this
-machine's lead is idle and has work waiting. The script decides whether it is
-sent: one fixed line, at most once an hour.
+its own facts. On `board findings`, ask for the wake line with `wake_lead` true,
+only when this machine's lead is idle and has work waiting. On `tab`, the script
+decides from `real_problem`, because you cannot see the lead. Either way the
+script decides whether it is sent: one fixed line, at most once an hour.
 
 ## What you never do
 

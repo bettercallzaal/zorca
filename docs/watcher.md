@@ -365,9 +365,15 @@ taken over, and a watcher that finds its lock taken stops.
 A look that cannot list or read every tab is logged as `look failed`, and the
 next last-looked time says `NOT a full look`.
 
-A wake that does not go out (the turn failed, the lead was not seen idle, the
-send failed, or the hourly limit) releases its findings, so they are asked about
-again. The finding line is not made twice for that.
+A tab catch a turn calls real gets the wake line without the turn having to ask:
+the tab turn cannot see the lead, so the script decides. If the line cannot go
+(lead not seen idle, send failed, hourly limit), it is owed and tried again at
+each look, with no new Claude turn, until it goes out or the catch is gone. A
+board finding whose wake does not go out is released and asked about again. A
+failed turn releases its findings. The finding line is not made twice.
+
+Each caught tab is written to the log before Claude is asked about it, and each
+failed turn or board read is written there too.
 
 | When | What happens |
 |---|---|
