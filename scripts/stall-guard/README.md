@@ -15,8 +15,10 @@ full contract.
 | PANES_OVER_CAP | more than 8 live agent panes (`connected` true and `orphaned` false; an agent pane missing either is CANNOT_READ) | same | `scripts/precheck/reap-stale-tabs` for each `--reap-prefix`: finished automation panes only |
 | CANNOT_READ | board, pane list or state file unreadable or the wrong shape | same | none; exit 2 |
 
-An action is recorded only when its script ran. One that could not start or
-refused is tried again on the next run.
+An action is saved as done before its script starts, and nothing is nudged or
+reaped if that save fails. The mark is taken back when the script could not
+start, refused or reported a failure, so it is tried again on the next run. A
+saved time that is in the future counts as due.
 
 Dry run is the default; `--send` alerts and acts. A catch alerts again only
 after 60 minutes while it lasts. It never closes a busy pane, never restarts

@@ -469,9 +469,11 @@ class VerdictFour(Base):
         self.assertEqual(run.kinds(), ["list", "reap"])
 
     def test_nudge_is_recorded_only_when_it_ran(self):
-        for answer, ran in (((0, "nothing to nudge"), True), ((1, "FAILED"), True), ((2, ""), False),
+        for answer, ran in (((0, "nothing to nudge"), True), ((1, "FAILED"), False), ((2, ""), False),
                             ((-1, "no such file"), False), ((sg.TIMED_OUT, "timed out"), True),
-                            ((2, "nudged: seat STALLED\n"), True)):
+                            ((2, "nudged: seat STALLED\n"), True),
+                            ((1, "nudged: seat STALLED\nFAILED, not recorded, will try again next run: w\n"), False),
+                            ((2, "nudged: seat STALLED\nFAILED, not recorded, will try again next run: w\n"), False)):
             if os.path.exists(self.state):
                 os.remove(self.state)
             self.run_at(0, FakeRun([pane(1)], act=answer))
@@ -489,6 +491,49 @@ class VerdictFour(Base):
             run = FakeRun(nine, act=answer)
             self.run_at(10, run, ["--reap-prefix", "tick"], ago=5)
             self.assertEqual("reap" in run.kinds(), not ran, answer)
+
+    def test_reaper_with_a_failed_close_is_tried_again(self):
+        nine = [pane(i) for i in range(9)]
+        summary = "REAP STALE TABS: matched 2, closed %d, kept 0, skipped 0, failed %d\n"
+        for answer, ran in (((0, summary % (1, 1)), False), ((0, summary % (0, 12)), False),
+                            ((0, summary % (2, 0)), True)):
+            if os.path.exists(self.state):
+                os.remove(self.state)
+            self.run_at(0, FakeRun(nine, act=answer), ["--reap-prefix", "tick"], ago=5)
+            self.assertEqual("PANES_OVER_CAP" in self.saved()["acted"], ran, answer)
+            run = FakeRun(nine, act=answer)
+            self.run_at(10, run, ["--reap-prefix", "tick"], ago=5)
+            self.assertEqual("reap" in run.kinds(), not ran, answer)
+
+    def test_state_that_cannot_be_saved_means_no_action(self):
+        os.mkdir(self.state + ".tmp")  # every save fails; the state file itself reads as absent
+        for i in range(3):
+            run = FakeRun([pane(n) for n in range(9)])
+            self.assertEqual(self.run_at(10 * i, run, ["--reap-prefix", "tick"]), 2)
+            self.assertNotIn("nudge", run.kinds())
+            self.assertNotIn("reap", run.kinds())
+            self.assertEqual(run.kinds().count("mail"), 2)  # both catches still alert
+
+    def test_action_is_on_disk_before_its_script_starts(self):
+        seen = []
+        fake = FakeRun([pane(1)])
+
+        def run(argv, timeout=60, env=None):
+            if any(x.endswith("nudge") for x in argv):
+                seen.extend(self.saved()["acted"])
+            return fake(argv, timeout, env)
+        self.run_at(0, run)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].startswith("BOARD_QUIET:"))
+
+    def test_stamp_in_the_future_is_due(self):
+        later = "2027-01-13T12:00:00Z"
+        self.put(json.dumps({"alerted": {"PANES_OVER_CAP": later}, "acted": {"PANES_OVER_CAP": later}}))
+        run = FakeRun([pane(i) for i in range(9)])
+        self.run_at(0, run, ["--reap-prefix", "tick"], ago=5)
+        self.assertEqual(run.kinds(), ["list", "mail", "reap"])
+        self.assertEqual(self.saved()["alerted"]["PANES_OVER_CAP"], "2026-12-14T12:00:00Z")
+        self.assertEqual(self.saved()["acted"]["PANES_OVER_CAP"], "2026-12-14T12:00:00Z")
 
     def test_run_cmd_tells_a_timeout_from_a_failed_start(self):
         self.assertEqual(sg.run_cmd([sys.executable, "-c", "import time; time.sleep(30)"], timeout=1)[0], sg.TIMED_OUT)

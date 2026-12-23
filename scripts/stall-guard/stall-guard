@@ -44,8 +44,10 @@ runs and writes nothing of its own. With --send, each NEW catch:
        footer, no prompt, WAITING FOR YOU), one handle at a time. With no
        --reap-prefix it alerts only.
      Nothing else is closed, restarted or sent. No VPS, no settings.
-     The action is recorded only when its script ran. One that could not start
-     or refused (an empty nudge allowlist) is tried again on the next run.
+     The action is saved as done BEFORE its script starts; if the state file
+     cannot be saved, nothing is nudged or reaped. The mark is taken back when
+     the script could not start, refused (an empty nudge allowlist) or
+     reported a failure, so it is tried again on the next run.
 
 The Notion token is read the same way scripts/precheck/has-work reads it:
 NOTION_TOKEN from ~/.zao/private/notion-precheck.env, or the file named by
@@ -62,6 +64,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -233,7 +236,11 @@ def find_catches(now, last_edit, panes, opts, errors):
 
 
 def due(state, key, now, repeat_min, kind="alerted"):
-    """True when this catch's last `kind` stamp ("alerted" or "acted") is missing or old."""
+    """True when this catch's last `kind` stamp ("alerted" or "acted") is missing or old.
+
+    A stamp in the future is due too: it would otherwise silence the catch
+    until the clock reached it.
+    """
     last = state.get(kind, {}).get(key)
     if last is None:
         return True
@@ -241,7 +248,8 @@ def due(state, key, now, repeat_min, kind="alerted"):
         then = parse_iso(last)
     except CannotRead:
         return True
-    return (now - then).total_seconds() / 60.0 >= repeat_min
+    age = (now - then).total_seconds() / 60.0
+    return age < 0 or age >= repeat_min
 
 
 def load_state(path):
@@ -313,8 +321,9 @@ def alert(line, opts, run=run_cmd):
 def act(key, opts, run=run_cmd):
     """Run the guarded script that answers this catch. Returns (note, ran).
 
-    ran is True only when the script did its job, so a run that could not start
-    or refused is tried again on the next run instead of waiting out the hour.
+    ran is True only when the script did its job, so a run that could not start,
+    refused or reported a failure is tried again on the next run instead of
+    waiting out the hour.
     """
     py = sys.executable or "python3"
     if key.startswith("BOARD_QUIET"):
@@ -324,9 +333,13 @@ def act(key, opts, run=run_cmd):
         code, out = run(argv, timeout=600)
         # nudge: 0 = nudged or nothing to nudge, 1 = a send failed, 2 = could not
         # run. It can also nudge a pane and still exit 2, so a "nudged:" line counts.
+        # A failed send also shows as a "FAILED" line when the exit is 2.
         # A timeout started and may have nudged before it saved its own memory.
-        nudged = any(x.startswith("nudged: ") for x in (out or "").splitlines())
-        return "nudge exit %s" % code, code in (0, 1, TIMED_OUT) or nudged
+        lines = (out or "").splitlines()
+        failed = any(x.startswith("FAILED, not recorded") for x in lines)
+        nudged = any(x.startswith("nudged: ") for x in lines)
+        ran = code == TIMED_OUT or (not failed and (code == 0 or (code == 2 and nudged)))
+        return "nudge exit %s%s" % (code, ", a send failed" if failed else ""), ran
     if key == "PANES_OVER_CAP":
         if not opts.reap_prefix:
             return "no --reap-prefix, alert only", False
@@ -334,10 +347,14 @@ def act(key, opts, run=run_cmd):
         for p in opts.reap_prefix:
             argv += ["--title-prefix", p]
         code, out = run(argv, timeout=300)
-        # The reaper exits 0 even when it failed, and says so in its output.
-        failed = "REAP STALE TABS: could not run" in (out or "")
-        note = "reap-stale-tabs exit %s%s" % (code, ", could not run" if failed else "")
-        return note, code in (0, TIMED_OUT) and not failed
+        # The reaper exits 0 even when it failed, and says so in its output:
+        # "could not run", or a summary line ending "failed N" with N over 0.
+        why = ""
+        if "REAP STALE TABS: could not run" in (out or ""):
+            why = ", could not run"
+        elif re.search(r"^REAP STALE TABS: matched .*, failed [1-9]\d*$", out or "", re.M):
+            why = ", a close failed"
+        return "reap-stale-tabs exit %s%s" % (code, why), code in (0, TIMED_OUT) and not why
     return "none", False
 
 
@@ -425,9 +442,10 @@ def _main(opts, post, run, now):
             "test run, alert only" if opts.test_label else None)
     # Two stamps per catch, each with its own due time (seat verdict of 14 Dec,
     # comment 7698449418): "alerted" is set only when a channel reports sent;
-    # "acted" only when act() says its script ran, never when a hold kept it back. So a
-    # mail outage cannot repeat the action every run, and an action held by a
-    # read fault runs on the first clean run.
+    # "acted" is saved before act() runs and taken back if act() says it did not
+    # do its job; a hold never sets it. So neither a mail outage nor a state file
+    # that cannot be written repeats the action every run, and an action held by
+    # a read fault runs on the first clean run.
     alerted = dict(state.get("alerted", {}))
     acted = dict(state.get("acted", {}))
     keys_now = set()
@@ -462,10 +480,18 @@ def _main(opts, post, run, now):
             if hold:
                 print("act: none (%s)" % hold)  # not stamped: it runs on the first clean run
             else:
+                before = dict(acted)
+                acted[key] = stamp
+                try:  # record first: an action that cannot be recorded would repeat every run
+                    save_state(opts.state, dict(state, alerted=alerted, acted=acted, last_run=stamp))
+                except OSError as err:
+                    acted = before
+                    print("act: none (state not saved: %s)" % err)
+                    continue
                 note, ran = act(key, opts, run=run)
                 print("act: %s%s" % (note, "" if ran else " (not recorded as acted)"))
-                if ran:
-                    acted[key] = stamp
+                if not ran:
+                    acted = before  # the save below takes the mark back
 
     # A bad state file stays in place until its alert is delivered. Saving over it
     # sooner would lose the fault: the next run would read a good file.
