@@ -3,7 +3,7 @@
 
 Run from the repo root:  python3 scripts/watcher/test_watch.py
 
-No test calls orca, codex or the network. Every screen and board row here is
+No test calls orca, claude or the network. Every screen and board row here is
 SYNTHETIC. The real detector runs against a fake orca and a fake clock.
 """
 import concurrent.futures
@@ -48,7 +48,7 @@ def row(order_id, status="Claimed", agent="Desktop coordinator", ago=0, prs=()):
 
 
 class Fake:
-    """A fake orca, clock and codex."""
+    """A fake orca, clock and claude."""
 
     def __init__(self, screens=None, rows=(), wake=False):
         self.screens = dict(screens or {LEAD: BUSY})
@@ -369,66 +369,100 @@ class WakeTests(Base):
         self.assertEqual(len(fake.sent), 1)
 
 
-class CodexCommandTests(unittest.TestCase):
-    def test_turns_are_read_only_and_never_ask(self):
-        argv = W.codex_argv("codex", "s", "a", "root")
-        self.assertIn("read-only", argv)
-        self.assertIn("approval_policy=never", argv)
-        self.assertFalse([a for a in argv if a.startswith("--dangerously")])
+def flag(argv, name):
+    return argv[argv.index(name) + 1]
 
-    CATALOG = json.dumps({"models": [{"slug": "m-1", "shell_type": "unified_exec", "tool_mode": "code_mode_only",
-                                      "multi_agent_version": "v2",
-                                      "experimental_supported_tools": ["send_message_to_user_async"]}]})
-    APPROVE = "mcp_servers.notion.tools.notion-update-page.approval_mode=approve"
 
-    def catalog(self, argv, timeout):
-        return 0, self.CATALOG
+def record(*calls, tools=(), structured=None):
+    """The shape `claude -p --output-format stream-json` 2.1.356 prints."""
+    out = [{"type": "system", "subtype": "init", "tools": list(tools)}]
+    for n, (name, args, error, said) in enumerate(calls):
+        out.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t%d" % n, "name": name, "input": args}]}})
+        out.append({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t%d" % n, "is_error": error, "content": said}]}})
+    out.append({"type": "result", "is_error": False, "structured_output": structured})
+    return "\n".join(json.dumps(e) for e in out)
 
-    def test_a_locked_turn_has_no_shell_and_no_server_unless_given_tools(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            flags = W.locked_flags("codex", self.catalog, tmp)
-            with open(os.path.join(tmp, W.CATALOG_NAME), encoding="utf-8") as f:
-                model = json.load(f)["models"][0]
-            self.assertIsNone(W.locked_flags("codex", lambda argv, timeout: (1, ""), tmp))
-        self.assertIn("--ignore-user-config", flags)
-        self.assertIn("web_search=disabled", flags)
-        self.assertFalse([f for f in flags if f.startswith("mcp_servers")])
-        self.assertEqual((model["shell_type"], model["tool_mode"], model["multi_agent_version"],
-                          model["experimental_supported_tools"]), ("disabled", "direct", "disabled", []))
 
-    def runners(self, write_notion):
-        """The real wiring, with codex itself replaced. -> (tab, board, write) flags."""
-        seen = []
-        keep = W.codex_turn, W.codex_write
-        W.codex_turn = lambda codex, prompt, schema, timeout, extra=(): seen.append(extra)
-        W.codex_write = lambda codex, prompt, line, timeout, extra: seen.append(extra) or ""
-        self.addCleanup(lambda: (setattr(W, "codex_turn", keep[0]), setattr(W, "codex_write", keep[1])))
-        with tempfile.TemporaryDirectory() as tmp:
-            ask, write = W.turn_runners("codex", self.catalog, tmp, write_notion)
-            ask("p", W.TAB_SCHEMA, 1)
-            ask("p", W.BOARD_SCHEMA, 1)
-            if write:
-                write("p", "line", 1)
-        return seen
+class ClaudeCommandTests(unittest.TestCase):
+    ALL = {"mcp__claude_ai_Notion__" + t for t in W.OTHER_TOOLS + W.READ_TOOLS + (W.WRITE_TOOL,)}
 
-    def test_only_the_write_turn_has_update_page_and_has_it_approved(self):
-        tab, board, write = self.runners(True)
-        self.assertFalse([f for f in tab if "notion" in f])
-        self.assertIn("mcp_servers.notion.enabled_tools=['notion-fetch','notion-query-data-sources']", board)
-        self.assertFalse([f for f in board if "update-page" in f or "approval_mode" in f])
-        self.assertIn(self.APPROVE, write)
-        self.assertEqual([f for f in write if "approval_mode" in f], [self.APPROVE])
+    def removed(self, argv):
+        return set(flag(argv, "--disallowedTools").split(","))
 
-    def test_without_the_start_flag_no_turn_can_write(self):
-        seen = self.runners(False)
-        self.assertEqual(len(seen), 2)          # there is no write runner at all
-        self.assertFalse([f for flags in seen for f in flags if "update-page" in f or "approval_mode" in f])
+    def test_every_turn_is_restricted_and_never_asks(self):
+        for tools in ((), W.READ_TOOLS, W.READ_TOOLS + (W.WRITE_TOOL,)):
+            argv = W.claude_argv("claude", tools)
+            self.assertIn("--restricted", argv)
+            self.assertEqual(flag(argv, "--tools"), "")
+            self.assertEqual((flag(argv, "--permission-mode"), flag(argv, "--permission-prompts")), ("dontAsk", "none"))
+            self.assertFalse([a for a in argv if "dangerously" in a or a == "bypassPermissions"])
+
+    def test_a_turn_without_notion_loads_no_server(self):
+        argv = W.claude_argv("claude")
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertFalse({"--allowedTools", "--settings", "--mcp-config"} & set(argv))
+
+    def test_only_the_write_turn_is_allowed_update_page(self):
+        read = W.claude_argv("claude", W.READ_TOOLS)
+        write = W.claude_argv("claude", W.READ_TOOLS + (W.WRITE_TOOL,))
+        update = "mcp__claude_ai_Notion__notion-update-page"
+        self.assertNotIn(update, flag(read, "--allowedTools"))
+        self.assertIn(update, self.removed(read))
+        self.assertIn(update, flag(write, "--allowedTools").split(","))
+        for argv in (read, write):
+            allowed = set(flag(argv, "--allowedTools").split(","))
+            self.assertEqual((allowed | self.removed(argv), allowed & self.removed(argv)), (self.ALL, set()))
+            self.assertEqual(json.loads(flag(argv, "--settings")),
+                             {"allowedMcpServers": [{"serverUrl": "https://mcp.notion.com/mcp"}]})
+
+    def test_an_api_key_or_the_parent_session_is_not_passed_on(self):
+        keep = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(keep)))
+        os.environ.update({k: "x" for k in W.ENV_OFF}, CLAUDE_CONFIG_DIR="d")
+        env = W.claude_env()
+        self.assertFalse(set(W.ENV_OFF) & set(env))
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], "d")
+
+    def turn(self, text, schema, tools=(), rc=0):
+        keep = W._run_turn
+        W._run_turn = lambda argv, prompt, timeout: (rc, text, "")
+        self.addCleanup(setattr, W, "_run_turn", keep)
+        return W.claude_turn("claude", "p", schema, 1, tools=tools)
+
+    def test_a_turn_that_started_with_another_tool_is_not_believed(self):
+        good = {"real_problem": True, "wake_lead": False}
+        self.assertEqual(self.turn(record(tools=["StructuredOutput"], structured=good), W.TAB_SCHEMA), good)
+        for tools in (["Bash"], ["mcp__claude_ai_Gmail__send"], ["mcp__claude_ai_Notion__notion-fetch"]):
+            self.assertIsNone(self.turn(record(tools=tools, structured=good), W.TAB_SCHEMA), tools)
+        self.assertIsNone(self.turn(record(tools=[], structured=good), W.TAB_SCHEMA, rc=1))
+        self.assertIsNone(self.turn("", W.TAB_SCHEMA))
+
+    def test_board_rows_count_only_after_a_query_that_succeeded(self):
+        answer = {"read_ok": True, "rows": []}
+        query = "mcp__claude_ai_Notion__notion-query-data-sources"
+        for calls in ((), ((query, {}, True, "denied"),)):
+            self.assertIsNone(self.turn(record(*calls, structured=answer), W.BOARD_SCHEMA, W.READ_TOOLS))
+        self.assertEqual(self.turn(record((query, {}, False, "[]"), structured=answer), W.BOARD_SCHEMA,
+                                   W.READ_TOOLS), answer)
+
+    def signed(self, logged_in=True, helps="--restricted --permission-prompts --json-schema"):
+        return lambda argv, timeout: (0, helps if "--help" in argv else json.dumps({"loggedIn": logged_in}))
+
+    def test_no_start_when_signed_out_or_too_old_to_lock(self):
+        self.assertIsNone(W.turn_runners("claude", self.signed(logged_in=False), True))
+        self.assertIsNone(W.turn_runners("claude", self.signed(helps="--json-schema"), True))
+
+    def test_without_the_start_flag_there_is_no_write_runner(self):
+        self.assertIsNone(W.turn_runners("claude", self.signed(), False)[1])
+        self.assertIsNotNone(W.turn_runners("claude", self.signed(), True)[1])
 
     def test_writes_are_off_unless_the_start_command_asks(self):
         asked = []
         keep = W.shutil.which, W.turn_runners, W.Watcher.loop
         W.shutil.which = lambda name: name
-        W.turn_runners = lambda codex, run, state, write_notion: asked.append(write_notion) or (None, None)
+        W.turn_runners = lambda claude, run, write_notion: asked.append(write_notion) or (None, None)
         W.Watcher.loop = lambda self: 0
         self.addCleanup(lambda: (setattr(W.shutil, "which", keep[0]), setattr(W, "turn_runners", keep[1]),
                                  setattr(W.Watcher, "loop", keep[2])))
@@ -444,13 +478,10 @@ class CodexCommandTests(unittest.TestCase):
         self.assertEqual(asked, [False, True])
 
 
-def event(status, line="L", tool="notion-update-page", error=None, page=W.HOME_PAGE, field="Result",
+def event(error=False, line="L", tool="notion-update-page", said="{}", page=W.HOME_PAGE, field="Result",
           command="update_properties"):
-    """The shape `codex exec --json` 0.178.0 printed for an MCP call."""
-    return json.dumps({"type": "item.completed", "item": {
-        "type": "mcp_tool_call", "server": "notion", "tool": tool,
-        "arguments": {"page_id": page, "command": command, "properties": {field: "old\n" + line}},
-        "error": {"message": error} if error else None, "status": status}})
+    args = {"page_id": page, "command": command, "properties": {field: "old\n" + line}}
+    return record(("mcp__claude_ai_Notion__" + tool, args, error, said))
 
 
 class WriteRecordTests(unittest.TestCase):
@@ -458,24 +489,23 @@ class WriteRecordTests(unittest.TestCase):
 
     def test_only_a_completed_update_with_the_line_counts_as_written(self):
         line = self.LINE
-        self.assertEqual(W.write_failure(event("completed", line), line), "")
-        self.assertEqual(W.write_failure(event("completed", line.replace("[", "\\[")), line), "")
-        refused = "MCP tool call requires approval, but approval policy is never"
-        self.assertIn(refused, W.write_failure(event("failed", line, error=refused), line))
-        for events in (event("failed", line), event("completed", "something else", line),
-                       event("completed", line, tool="notion-fetch"), "", "not json\n[1]",
-                       '{"type":"item.completed","item":{"type":"agent_message","text":"Written."}}'):
+        self.assertEqual(W.write_failure(event(line=line), line), "")
+        self.assertEqual(W.write_failure(event(line=line.replace("[", "\\[")), line), "")
+        refused = "Permission to use it has been denied"
+        self.assertIn(refused, W.write_failure(event(True, line, said=refused), line))
+        self.assertIn("only queued", W.write_failure(event(line=line, said='{"async_task":{}}'), line))
+        for events in (event(True, line), event(line="something else"), event(line=line, tool="notion-fetch"),
+                       "", "not json\n[1]", record(), '{"type":"result","result":"Written."}'):
             self.assertNotEqual(W.write_failure(events, line), "", events)
 
     def test_the_line_must_go_to_the_result_of_the_home_page(self):
         line, page = self.LINE, W.HOME_PAGE
         dashed = "-".join((page[:8], page[8:12], page[12:16], page[16:20], page[20:]))
         for same in (dashed, "https://app.notion.com/p/%s?pvs=204" % page):
-            self.assertEqual(W.write_failure(event("completed", line, page=same), line), "", same)
-        for events in (event("completed", line, field="Order"),
-                       event("completed", line, page="0" * 32),
-                       event("completed", line, page="https://app.notion.com/p/%s?from=%s" % ("0" * 32, page)),
-                       event("completed", line, command="insert_content")):
+            self.assertEqual(W.write_failure(event(line=line, page=same), line), "", same)
+        for events in (event(line=line, field="Order"), event(line=line, page="0" * 32),
+                       event(line=line, page="https://app.notion.com/p/%s?from=%s" % ("0" * 32, page)),
+                       event(line=line, command="insert_content")):
             self.assertIn("without the line in ORD-2248's Result", W.write_failure(events, line), events)
 
 

@@ -344,9 +344,9 @@ still exits 2.
 - The idle-prompt reader is proven on the Claude Code and Codex fixtures in
   `fixtures/` only. Not yet run on Windows.
 
-## The Codex watcher (ORD-2248)
+## The Claude watcher (ORD-2248)
 
-`scripts/watcher/watch` is the loop. What Codex may do is in `roles/watcher.md`.
+`scripts/watcher/watch` is the loop. What a turn may do is in `roles/watcher.md`.
 
 ```sh
 python scripts/watcher/watch --until 07:00 --lead <lead handle> --from <sender handle>
@@ -361,11 +361,11 @@ then; Ctrl-C stops it sooner. Nothing starts it for you.
 | When | What happens |
 |---|---|
 | Every 5 minutes | `detect` runs, with the approval limit at 4 minutes. No model call |
-| A permission prompt, a frozen busy tab, high context, two panes on one job, or a tab that cannot be read | One Codex turn for that tab, at most 3 running or queued. Told once while it lasts; a new or different prompt is told again |
-| At start, then hourly | One Codex turn reads the board |
+| A permission prompt, a frozen busy tab, high context, two panes on one job, or a tab that cannot be read | One Claude turn for that tab, at most 3 running or queued. Told once while it lasts; a new or different prompt is told again |
+| At start, then hourly | One Claude turn reads the board |
 | Board finding | The script composes one line. A second turn only answers whether to wake the lead. Each finding once per run |
 
-Codex turns run beside the looks, so a long turn does not delay the next one.
+Claude turns run beside the looks, so a long turn does not delay the next one.
 
 **Tabs are caught within two looks.** A frozen busy tab is one whose bottom
 lines offer `esc to interrupt` on two looks while the screen above the status
@@ -399,45 +399,61 @@ python scripts/watcher/watch --until 07:00 --lead <lead handle> --from <sender h
 
 With `--write-notion`, a separate write turn puts one line into the Result field
 of ORD-2248 (the only row it is pointed at): a finding, or the `Watcher last
-looked` time after each board read. No config file is changed: the approval for
-`notion-update-page` is on that turn's command line only, because with approvals
-off Codex refuses the call.
+looked` time after each board read. No settings file is changed: only that
+turn's command line allows `notion-update-page`.
 
 The script composes each line from its own facts: a fixed phrase per flag kind,
 the pane handle, order numbers and pull request names. Screen text, tab titles,
 row text and model words are not put in it. The write turn is given that line
 and the row, and nothing from a screen.
 
-**A quiet hour with `--write-notion` costs two Codex turns, not one.** This is
+**A quiet hour with `--write-notion` costs two Claude turns, not one.** This is
 expected. Each successful board read is followed by a write turn for the
 `Watcher last looked` time. It is not folded into the board read turn: that turn
 reads rows other agents wrote, so it has no write tool. Without
 `--write-notion` a quiet hour is the board read only.
 
-A write counts only when Codex's own record shows a completed
+A write counts only when Claude's own record shows a completed
 `update_properties` call on the ORD-2248 page with the line in its `Result`
 property. Otherwise the watcher prints and logs `NOT WRITTEN` with the
 reason. The finding is not counted as told and is tried again: a tab at the next
 look (after 3 failures it rests an hour), a board finding at the next board
 read, the last-looked time at the next board read.
 
-### What a Codex turn can do
+### What a Claude turn can do
 
-A turn runs `codex exec` in a read-only sandbox, ignores the user's Codex
-config and replaces the model's catalog entry.
+A turn is one `claude -p` call on the `sonnet` model, run in an empty temporary
+folder. It uses the Claude sign-in the watcher is started under (`claude auth
+status`); `ANTHROPIC_API_KEY` is not passed on, so it does not bill an API key.
 
 | Turn | Notion tools | Sees |
 |---|---|---|
 | Tab | none | that tab's screen |
 | Board read | `notion-fetch`, `notion-query-data-sources` | rows other agents wrote |
 | Board findings | none | the script's sentences |
-| Write (only with `--write-notion`) | those two and `notion-update-page`, approved | the composed line, then the row it fetches |
+| Write (only with `--write-notion`) | those two and `notion-update-page` | the composed line, then the row it fetches |
 
-Every turn also has `request_user_input`, which has nobody to answer it in
-`codex exec`. A turn with Notion also has `list_mcp_resources`,
-`list_mcp_resource_templates` and `read_mcp_resource` (read only). No shell,
-web search, sub-agents, messaging or file edits (Codex 0.178.0, 23 Dec 2026). A
-newer Codex can add tools, so check the list again after an upgrade.
+How that is enforced, all on the command line:
+
+| Flag | Effect |
+|---|---|
+| `--restricted` | ignores user, project and local settings, so none of their allow rules or hooks apply |
+| `--tools ""` | no built-in tool: no shell, file read or edit, web or sub-agent |
+| `--permission-mode dontAsk`, `--permission-prompts none` | nothing ever asks; a call not on `--allowedTools` is refused |
+| `--strict-mcp-config` (turns without Notion) | no tool server at all |
+| `--settings` with `allowedMcpServers` (Notion turns) | the claude.ai Notion connector loads and no other |
+| `--disallowedTools` (Notion turns) | the connector's other tools are removed, from a list taken on 23 Dec 2026 |
+
+A turn's answer is dropped when its record shows it started with any other tool.
+Board rows count only when the record shows a board query that succeeded. A
+turn answers in a fixed shape through Claude's `StructuredOutput` tool.
+
+So no turn asks a permission question: a tool is either allowed or refused.
+Claude can merge, comment or edit nothing outside Notion, because it has no tool
+for it. Managed (organisation) settings still apply to `--restricted`.
+
+**The Notion reads are wide.** `notion-fetch` can read any page the connected
+Notion account can.
 
 **Instruction only, when writes are on.** `update-page` can change any field of
 any page the Notion account can edit. "One line, this field, this row" is the
@@ -449,14 +465,15 @@ the same call changed no other property, or that no other call changed another
 page. The board read turn reads rows other agents wrote;
 it has no write tool.
 
-Checked with the real Codex 0.178.0, a fake model and a fake Notion server on
-this computer: without the approval the update is refused and never reaches the
-server; with it the call arrives; a tool error is reported as not written.
+Checked on the Windows desktop on 23 Dec 2026 with Claude Code 2.1.356: each
+kind of turn started with only the tools in the table above, a call to a Notion
+read tool that was not allowed was refused, and a seven-minute run with writing
+off and no `--from` asked about two live tabs, read the board and stopped at its
+end time.
 
-Not yet proven: the loop against live tabs, any write to the real Notion,
-whether the real server lets `notion-fetch` run with approvals off, a real wake
-line, a real Claude Code permission or Codex approval screen, and a frozen tab
-that really hung.
+Not yet proven: any write to the real Notion, a real wake line, a real Claude
+Code permission or Codex approval screen, a frozen tab that really hung, a run
+of many hours, and the Mac.
 
 ## What comes next
 
