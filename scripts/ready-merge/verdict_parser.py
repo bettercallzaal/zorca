@@ -54,6 +54,9 @@ def parse_verdict_line(body):
 
     m = _SEAT_LINE_RE.match(first)
     if m:
+        # zao-merge needs bold. An unbolded CLEAN re-verdict must not stand in front of an older NEEDS_WORK.
+        if m.group(2) and "re-verdict" in first.lower() and f"**{m.group(2)}**" not in first:
+            return None, None
         return (m.group(2) or m.group(3)).upper(), m.group(1).lower()
     m = _VERDICT_LINE_RE.match(first)
     if m:

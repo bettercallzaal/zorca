@@ -82,7 +82,7 @@ class Runner:
         if cmd[0] == "gh":
             return 0, '{"mergeCommit": {"oid": "%s"}, "body": ""}' % H2, ""
         if "--verify-main-only" in cmd:
-            return 0, "MAIN-GREEN: main at %s" % H2, ""
+            return 0, "MAIN-GREEN: main at %s" % H2[:8], ""
         if "--dry-run" in cmd:
             return (2, "REFUSED: base is red", "") if int(cmd[2]) in self.refuse else \
                 (0, "DRY RUN: every pre-merge gate passed", "")
@@ -402,6 +402,56 @@ class Verdicts(Base):
         self.skipped(FakeGitHub([pr()], diff=None), "the diff could not be read")
         self.zm(FakeGitHub([pr(**files)], {1: two}))
         self.assertEqual(len(self.runner.merges()), 1)
+
+
+class SecurityFindings(Base):
+    """One case per wording and form the Dec 21 grade of c8a81bdb merged through."""
+
+    def test_holds_in_text_labels_titles_and_comments(self):
+        for line in ("Please wait to merge", "Not safe to merge", "Do not auto-merge", "Merge blocked",
+                     "**Merge:** HOLD", "No-merge"):
+            with self.subTest(body=line):
+                self.skipped(FakeGitHub([pr(body="Author lane: desktop\n" + line + "\n")]), "held by its text: ")
+        for label in ("needs-work", "no-merge", "needs-changes", "manual merge"):
+            with self.subTest(label=label):
+                self.skipped(FakeGitHub([pr(labels=[{"name": label}])]), "held by a label")
+        self.skipped(FakeGitHub([pr(title="[no-merge] tidy")]), "held by its title")
+        for note in ("HOLD - do not merge", "Please wait to merge this one", "**Merge:** HOLD"):
+            with self.subTest(comment=note):
+                self.skipped(FakeGitHub([pr()], {1: [verdict(), ("anyone", note)]}), "held by a comment")
+
+    def test_control_not_holds(self):
+        old = (ME, "Seat evaluator verdict (Claude), head %s: **NEEDS_WORK**\n\nDo not merge until fixed." % H2)
+        for comments, title in (([old, verdict()], "Docs: x"), ([verdict()], "Fix: no merge conflicts left"),
+                                ([verdict(), ("x", "No merge conflicts.")], "Docs: x")):
+            with self.subTest(title=title, n=len(comments)):
+                self.zm(FakeGitHub([pr(title=title)], {1: comments}))
+                self.assertEqual(len(self.runner.merges()), 1)
+
+    def test_a_newer_verdict_with_another_word_blocks(self):
+        for bad in ("Seat evaluator verdict (Codex), head %s: **FAIL**" % H, "VERDICT: BLOCK at " + H,
+                    "**VERDICT: FAIL at %s**" % H[:8], "Seat evaluator verdict (Codex), head %s: **UNSURE**" % H,
+                    "VERDICT: FAIL", "Seat evaluator verdict (Codex): **BLOCK**"):
+            with self.subTest(bad=bad[:50]):
+                self.skipped(FakeGitHub([pr()], {1: [verdict(), (ME, bad)]}), "NEEDS_WORK at this head")
+
+    def test_code_needs_codex_and_claude(self):
+        files = {"files": [{"path": "src/page.tsx"}]}
+        codex = verdict()
+        claude = verdict(who="Claude Opus", lane="w2")
+        gemini = verdict(who="Gemini", lane="w3")
+        for comments in ([claude], [codex], [claude, gemini], [codex, gemini],
+                         [codex, verdict(who="Fresh Claude", lane="w2")]):
+            with self.subTest(graders=[c[1][:40] for c in comments]):
+                self.skipped(FakeGitHub([pr(**files)], {1: comments}), "Codex and Claude")
+        money = {"files": [{"path": "src/payment.ts"}]}
+        self.skipped(FakeGitHub([pr(**money)], {1: [claude, gemini]}), "Codex and Claude")
+        self.zm(FakeGitHub([pr(**files)], {1: [claude, codex]}))
+        self.assertEqual(len(self.runner.merges()), 1)
+        for path in ("docs/a.txt", "notes/b.md", "bin/zao-merge-test"):
+            with self.subTest(path=path):
+                self.zm(FakeGitHub([pr(files=[{"path": path}])], {1: [claude]}))
+                self.assertEqual(len(self.runner.merges()), 1)
 
 
 class Checks(Base):

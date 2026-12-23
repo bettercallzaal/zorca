@@ -13,13 +13,14 @@ is read by zao-merge-ready and zao-merge themselves, so the tools cannot disagre
 A PR is READY only when every line below is true. Anything missing, malformed or unreadable
 skips it, and every reason is printed.
   open         not a draft, no HOLD/WIP/DO NOT MERGE title, no hold label, no hold, "Waits on"
-               or "Depends on" line in the text, no GitHub review asking for changes
+               or "Depends on" line in the text, no hold in a comment, no GitHub review asking for changes
   hold list    not in ~/.zao/ready-hold.txt. A missing file or a line that is not OWNER/REPO#N
                stops the whole merge, so a hold is never silently dropped
-  verdict      newest verdict is the exact form, CLEAN, at the full current head, and no grader
-               has said NEEDS_WORK at that head, or after that CLEAN without naming a head
+  verdict      newest verdict is the exact form, CLEAN, at the full current head, no grader has given
+               any other word at that head, nor NEEDS_WORK, FAIL or BLOCK after that CLEAN with no head
   independent  the PR names "Author lane:", the verdict names "Grading lane:", and they differ
-  two grades   auth, money, onchain or Respect changes need CLEAN from two different models
+  two grades   a code change needs CLEAN from Codex and from Claude; docs-only and tests-only (.md, docs/,
+               *-test) need one, unless they touch auth, money, onchain or Respect
   checker      a PR that names an order (title, body or branch) carries "Checker: <name>". Zaal's own acceptance is his y.
                Any other checker comments: Checker acceptance (<name>), head <40 hex>: **ACCEPTED**
   checks       every check finished and passed. A repo with no workflows shows NO CI
@@ -48,6 +49,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import merge_freeze  # noqa: E402
+import verdict_parser as vp  # noqa: E402
 
 OWNERS = ("bettercallzaal", "ZAODEVZ")
 SEARCH_LIMIT = 1000
@@ -56,16 +58,20 @@ PR_FIELDS = ("number,title,url,state,isDraft,headRefOid,mergeable,mergeStateStat
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 # Holds are read loosely: a false hit costs one skip with its reason, a miss merges a held PR.
 # No pattern knows every wording, so the hold list stays the sure way to hold a PR.
-_STOP = (r"\b(?:do ?not|don'?t|never) ?(?:merge|land)\b|\bnot (?:for|to be) merg(?:e|ed|ing)\b|\bdnm\b|\bon hold\b|\bnot (?:yet )?ready\b|\bnot yet mergeable\b|"
+# Merge refusals read the same in a title, a label, the body and a comment.
+_REFUSE = (r"\b(?:do ?not|don'?t|never) ?(?:auto ?)?(?:merge|land)\b|\bwait (?:to|before) merg(?:e|ing)\b|"
+           r"\bnot safe to (?:auto ?)?merge\b|\bmerge\W+(?:is )?(?:on )?(?:hold|blocked)\b")
+_NO_MERGE = r"\bno merge\b(?! (?:conflict|commit))"
+_STOP = (_REFUSE + r"|\bnot (?:for|to be) merg(?:e|ed|ing)\b|\bdnm\b|\bon hold\b|\bnot (?:yet )?ready\b|\bnot yet mergeable\b|"
          r"\bneeds zaal\b|\bbefore (?:the )?merg(?:e|ing)\b|\bmerge (?:after|later)\b|"
          # at the start of a part only: "flag a pane waiting on Zaal" is a feature, not a hold
          r"(?:^\W*|[,;:([]\s*|\s{2,})(?:await(?:s|ing)?|(?:hold(?:ing)?|wait(?:s|ing)?|blocked|stacked|paused|pending|depends) (?:on|by|for|until|till))\b")
 _STATE = r"(?:hold(?:ing)?|wip|work in progress|draft(?: pr)?|blocked|paused|parked|postponed|waiting|pending)"
-_HOLD_TITLE = re.compile(_STOP + r"|^\W*(?:hold|wip)\b|^\W*" + _STATE + r"\W*[:\])|]|[\[({]\W*" + _STATE +
+_HOLD_TITLE = re.compile(_STOP + r"|" + _NO_MERGE + r"|^\W*(?:hold|wip)\b|^\W*" + _STATE + r"\W*[:\])|]|[\[({]\W*" + _STATE +
                          r"\b|\b" + _STATE + r"\W*$|\b(?-i:HOLD|WIP)\b", re.I)
-_HOLD_LABEL = re.compile(_STOP + r"|\b" + _STATE + r"\b", re.I)
-_HOLD_BODY = re.compile(r"^\W*(?:status\W+)?" + _STATE + r"\W*(?:[:.]|$)|^\W*(?:please )?(?:hold|paused)\b|"
-                        r"\b(?:do ?not|don'?t|never) ?(?:merge|land)\b|\bnot (?:for|to be) merg(?:e|ed|ing)\b|\bdnm\b|\bnot (?:yet )?ready to merge\b|"
+_HOLD_LABEL = re.compile(_STOP + r"|" + _NO_MERGE + r"|\bneeds (?:work|changes)\b|\bmanual merge\b|\b" + _STATE + r"\b", re.I)
+_HOLD_BODY = re.compile(_REFUSE + r"|^\W*" + _NO_MERGE + r"|^\W*(?:status\W+)?" + _STATE + r"\W*(?:[:.]|$)|^\W*(?:please )?(?:hold|paused)\b|"
+                        r"\bnot (?:for|to be) merg(?:e|ed|ing)\b|\bdnm\b|\bnot (?:yet )?ready to merge\b|"
                         r"^\W*(?:status\W+|this (?:pr )?is )?(?:on hold|not (?:yet )?ready)\b|^\W*needs zaal\b", re.I)
 _WAIT_WORDS = (r"(?:(?:waits?|waiting|depends|depending|dependent|blocked|stacked|hold|holding|pending) "
                r"(?:on|by|for|until|till)|merges? (?:only )?after)\b[*_]*:?")
@@ -82,8 +88,13 @@ _ACCEPT = re.compile(r"^Checker acceptance \(([^)\n]+)\), head ([0-9a-f]{40}): \
 _CLEAN = re.compile(r"^Seat evaluator (?:re-)?verdict(?: \([^\n]*\))?, head ([0-9a-f]{40}): \*\*CLEAN\*\*[ .]*$")
 _NOBODY = ("", "none", "unknown", "tbd", "n/a", "na", "?")
 _NEG = re.compile(r"\b(?:NEEDS[_ -]WORK|CHANGES[_ -](?:NEEDED|REQUESTED))\b", re.I)
-_NEG_LINE = re.compile(r"^\W*(?:verdict\W*)?" + _NEG.pattern, re.I)
+_NEG_LINE = re.compile(r"^\W*(?:verdict\W*)?" + _NEG.pattern +
+                       r"|^\W*(?:seat evaluator (?:re-)?verdict\b[^\n]*?:|verdict\b)\W*(?:fail(?:ed)?|block(?:ed)?)\b", re.I)
 _HEX = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
+# The model is the first word in the verdict's parenthesis (laws.md, two grades).
+_FIRST_WORD = re.compile(r"^Seat evaluator (?:re-)?verdict \(\W*([A-Za-z]+)")
+_GRADERS = {"codex": "codex", "claude": "claude", "sonnet": "claude", "opus": "claude", "haiku": "claude"}
+_DOCS_OR_TESTS = re.compile(r"^docs/|\.md$|-test$")
 _MODELS = (("codex", re.compile(r"\b(?:codex|gpt)", re.I)),
            ("claude", re.compile(r"\b(?:claude|opus|sonnet|haiku|fable)\b", re.I)),
            ("gemini", re.compile(r"\b(?:gemini|antigravity|neon)\b", re.I)))
@@ -187,11 +198,21 @@ def waits_on(body):
     return next((f for f in found if not _NO_WAIT.match(f)), None)
 
 
+def verdict_line(body):
+    """(word, sha, line) of a comment's first line read as a verdict, markdown marks in front dropped."""
+    line = re.sub(r"^[\s#>*_`-]+", "", first_line(body))
+    return vp.parse_verdict_line(line) + (line,)
+
+
 def needs_work_at(gate, head, comments):
-    """The line of any comment that says NEEDS_WORK at this head, in any form and from anyone. One that names
+    """The line of any comment that says NEEDS_WORK at this head, in any form and from anyone, or that is a
+    verdict naming this head with any other word than CLEAN (FAIL, BLOCK, unknown). One that names
     no head blocks when it is newer than the newest CLEAN. A loose read is safe here: it can only block."""
     unnamed = None
     for _login, body in comments:
+        word, sha, bare = verdict_line(body)
+        if word and word != "CLEAN" and head.startswith(sha):
+            return bare
         m = gate.VERDICT_LINE.match((body or "").lstrip()[:400])
         if m and _CLEAN.match(first_line(body)) and not any(_NEG_LINE.match(ln) for ln in body.splitlines()):
             # a CLEAN re-verdict may name the earlier NEEDS_WORK
@@ -211,6 +232,19 @@ def needs_work_at(gate, head, comments):
     return unnamed
 
 
+def held_by_comment(head, comments):
+    """The first comment line that holds the PR, or None. A verdict on another head is history, so a grader's
+    old "do not merge" does not hold the fixed head for ever."""
+    for _login, body in comments:
+        word, sha, _line = verdict_line(body)
+        if word and not head.startswith(sha):
+            continue
+        line = next((ln.strip() for ln in (body or "").splitlines() if _HOLD_BODY.search(plain(ln))), None)
+        if line:
+            return line
+    return None
+
+
 def lane(name):
     """A lane name ready to compare, or None when it names nobody."""
     name = (name or "").strip().lower()
@@ -225,8 +259,9 @@ def newest_is_exact(gate, head, comments):
 
 
 def clean_models(gate, head, comments, author):
-    """The different models with an exact-form, independent CLEAN at this head. A verdict naming no model, or two,
-    counts for none, and so does one with no grading lane or the author's own."""
+    """The different models with an exact-form, independent CLEAN at this head. The first word in the parenthesis
+    is the model. A verdict that also names another model counts for none, and so does one with no grading
+    lane or the author's own."""
     found = set()
     for login, body in comments:
         m = _CLEAN.match(first_line(body))
@@ -235,8 +270,10 @@ def clean_models(gate, head, comments, author):
         if lane(gate.verdict_grader(head, [(login, body)])) in (None, author):
             continue
         named = [name for name, rx in _MODELS if rx.search(first_line(body))]
-        if len(named) == 1:
-            found.add(named[0])
+        first = _FIRST_WORD.match(first_line(body))
+        model = first and _GRADERS.get(first.group(1).lower())
+        if model and named == [model]:
+            found.add(model)
     return found
 
 
@@ -326,6 +363,9 @@ def evaluate(gh, gate, ready, repo, number, holds):
             why.append("a GitHub review asks for changes")
 
         comments = gh.comments(repo, number)
+        said = held_by_comment(head, comments)
+        if said:
+            why.append("held by a comment: %s" % said[:60])
         word, detail = ready.judge(gate, head, comments)
         negative = needs_work_at(gate, head, comments)
         if negative:
@@ -353,9 +393,11 @@ def evaluate(gh, gate, ready, repo, number, holds):
                     "\n".join(ln for ln in diff.splitlines() if ln[:1] in "+-"))
                 hit = "the diff could not be read" if diff is None else code and "code: " + code.group(0)
             models = clean_models(gate, head, comments, author)
-            if hit and len(models) < 2:
-                why.append("auth, money or Respect change (%s) needs CLEAN from two models, has %s"
-                           % (hit[:50], ", ".join(sorted(models)) or "none named"))
+            code_file = next((p for p in files if not _DOCS_OR_TESTS.search(p)), None)
+            if (hit or code_file) and not {"codex", "claude"} <= models:
+                what = "auth, money or Respect change (%s)" % hit[:50] if hit else "code change (%s)" % code_file[:50]
+                why.append("%s needs CLEAN from two models, Codex and Claude, has %s"
+                           % (what, ", ".join(sorted(models)) or "none named"))
             row["grader"] += " (%s)" % "+".join(sorted(models)) if models else ""
 
         ok, row["checker"] = check_checker(gate, pr, head, comments)

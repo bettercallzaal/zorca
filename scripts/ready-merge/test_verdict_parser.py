@@ -81,6 +81,12 @@ class VerdictParserTests(unittest.TestCase):
         for good in ("**CLEAN**", "**CLEAN**.", "**CLEAN** (docs only)", "**CLEAN**. The NEEDS_WORK blocker is fixed."):
             self.assertEqual(vp.classify_pr_verdict([{"body": again + good}], H1), ("CLEAN", True, H1), good)
 
+    def test_an_unbolded_clean_re_verdict_does_not_override_needs_work(self):
+        bad = {"body": f"Seat evaluator verdict (x), head {H1}: **NEEDS_WORK**"}
+        for word in ("CLEAN", "**CLEAN", "CLEAN**"):
+            again = {"body": f"Seat evaluator re-verdict (x), head {H1}: {word}"}
+            self.assertEqual(vp.classify_pr_verdict([bad, again], H1), ("NEEDS_WORK", True, H1), word)
+
     def test_parse_dry_run_output_pass_flags_and_refused(self):
         p = vp.parse_dry_run_output(0, "DRY RUN: every pre-merge gate passed, so a real run would merge here.")
         self.assertEqual(p["status"], "PASS")

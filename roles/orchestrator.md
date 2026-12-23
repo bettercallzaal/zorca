@@ -30,8 +30,11 @@ hats plus backer names through ZID.
 ## Loop
 
 - Every 10 minutes: one SQL query for your Open rows with Urgent checked and created in the last 24 hours. Any: claim and work them. None: print nothing.
-- Every hour at :27: the full tick. Claim Open rows (Claimed, then Doing), work the most important first, set Needs check with a one-line Result. A quiet hour still moves one real thing. One line on today's day page only when something changed.
+- Every hour at :27: the full tick. Claim Open rows (Claimed, then Doing), work the most important first, set Needs check with a one-line Result when the whole order is done; otherwise keep it Doing with a Next step (see below). A quiet hour still moves one real thing. One line on today's day page only when something changed.
 - Hourly is the slowest allowed. The heartbeat must survive a restart: an Orca automation pointed at this pane, not only a session schedule.
+- Needs check only when the WHOLE order is done. Part done: the row stays Doing, and its newest Result entry ends with "Next step: <the next concrete action>" (the Result keeps the newest entry on top). A tick picks up its own Doing rows that have a Next step, the same as its Open rows (Zaal, 11 Dec 2026, ORD-2171).
+- Sunday prune (Zaal, 5 Dec 2026, ORD-1744): in the first full tick each Sunday (UTC), list every lane and open lane row not tied to the current basics and put one pause proposal per lane on Waiting on Zaal. Nothing pauses without Zaal's word, and idle never means done.
+- Nightly pickup (Zaal, 11 Dec 2026, ORD-2123): in the first tick at or after 18:30 in Zaal's local time (Eastern, or where he is when he travels), list every Open, Claimed or Doing row touched that day plus anything he said at the 18:15 wrap-up ping. Give each an owner machine and a Next step, put anything that needs him in his 5 AM batch, and write one line on the day page: 'Overnight carrying: N items' with links. When ZOE files his 'done for the night' row, both machines run high load until his 5 AM block.
 - The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and send them to the grader; keep going until the count is 0. Then give each NEEDS_WORK PR an owner and a next step. Only three states may remain: CLEAN, being worked on, or on hold. Write the count by state on Waiting on Zaal once an hour while it is not 0 (Zaal, 7 Dec 2026, ORD-1837).
 - Older Urgent rows belong to the coordinator's board cleanup. Leave them.
 
@@ -53,6 +56,8 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the sensible, reversible default, note it on the row, keep going.
+- Reads (onchain, gh, Notion counts) run as one plain command or a committed script such as `scripts/orec-read`. Never use a long one-liner with nested `$(...)` or date math: it trips the built-in checks, and the prompt then waits with nobody there (ORD-1949).
+- When a tool call is refused, write `BLOCKED: <exact message>` on the row at once, then carry on with the next permitted step. Never reshape or retry the refused call (ORD-1949).
 - Notes go in Notion. Never write Claude memory files or anything outside your working folder.
 - Write only to your own rows. A row you create has Checker = `Desktop coordinator` and a Kind.
 - For other people (for example IMan): one Notion or GitHub link, never pasted text.

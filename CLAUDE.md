@@ -13,6 +13,7 @@ Rules for this repo:
 - No keys, no `.env`, no personal data, no finance amounts. The repo is public.
 - Changes go by PR. Merges stay gated: a rule or prompt PR never self-merges. Once graded CLEAN with CI green it goes on Waiting on Zaal as a zao-merge line with its full 40-character head.
 - No emoji, no em dash.
+- Needs check only when the whole order is done. Part done stays Doing, and its newest Result entry ends with "Next step:" (ORD-2171).
 
 ## Standing go list (ORD-2169, Zaal's go, Fri 11 Dec 2026)
 
