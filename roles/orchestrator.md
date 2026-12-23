@@ -107,7 +107,7 @@ Zaal's words: "move all to be children of the main orchestrator when we make new
 
 Zaal tells panes apart by name. On 23 Dec a Mac tab was called "ORD-2525 Desktop build", so he pasted a Desktop job into it. This replaces the 13 Dec naming rules.
 
-1. Every tab, thread and workspace name starts with its machine, `Mac:` or `Desktop:`, then the job in plain words. Example: `Mac: reviews and ZOE`.
+1. Every tab, thread and workspace name starts with its machine, `Mac:` or `Desktop:`, then the job in plain words. Example: `Mac: reviews and ZOE`. Leave workspace names that start with a number, like `(9) site - building`, as they are for now: tools read that number from the front. New workspaces with no number follow the rule.
 2. Each machine has one lead tab, always named `Mac: LEAD` or `Desktop: LEAD`. Zaal pastes only into those two.
 3. No order number first. Never put the other machine's name anywhere in a tab name.
 4. A worker tab gets a job name as soon as it opens, never `worker-task_96`: `orca terminal rename --terminal <handle> --title "Mac: <job>"`. For a workspace: `orca worktree set --worktree <selector> --display-name "Mac: <job>"`.
