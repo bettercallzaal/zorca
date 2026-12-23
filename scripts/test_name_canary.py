@@ -57,17 +57,24 @@ class Replies(unittest.TestCase):
     def test_mac_bullet(self):
         self.assertEqual([b for _, b in nc.replies(["\u23fa Zaal, hi"])], ["Zaal, hi"])
 
-    def test_same_first_line_different_context_are_two_replies(self):
-        rs = nc.replies(screen("Same line", "Same line"))
-        self.assertEqual(len(rs), 2)
-        self.assertNotEqual(rs[0][0], rs[1][0])
+    def test_more_tool_shapes_are_not_replies(self):
+        shapes = ['Web Search("x")', 'notion - Search (MCP)(query: "x")',
+                  'plugin:a:b - do a thing (MCP)', "Update Todos", "Ran 1 command", "Ran 7 commands (+6 \u00b7 x",
+                  "Ran 10 commands (2 failed) (ctrl+o to expand)", "Ran (orca orchestration check --terminal t",
+                  "Explored 1 file (SKILL.md)", "Checked 1 task", "Ran 6 commands, checked 1 task, killed 1 task (x"]
+        self.assertEqual(nc.replies(screen(*shapes)), [])
+
+    def test_sentences_like_tool_summaries_still_count(self):
+        said = ["Ran 25 tests, all pass.", "Ran 2 commands and both passed.", "Explored the file (it is fine).",
+                "Web Search is down.", "Update Todos is done."]
+        self.assertEqual([b for _, b in nc.replies(screen(*said))], said)
 
 
 class Step(unittest.TestCase):
     def test_one_miss_does_not_flag_two_do(self):
         st = {}
-        self.assertFalse(nc.step(st, "p", screen("a"), 1000)[2])
-        kind, _, flag = nc.step(st, "p", screen("a", "b"), 1600)
+        self.assertFalse(nc.step(st, "p", screen("a"), 1000)[1])
+        kind, flag = nc.step(st, "p", screen("a", "b"), 1600)
         self.assertEqual(kind, "miss")
         self.assertTrue(flag)
 
@@ -80,13 +87,28 @@ class Step(unittest.TestCase):
     def test_identical_first_lines_both_count(self):
         st = {}
         nc.step(st, "p", screen("Zaal, x", "Same line"), 0)
-        self.assertTrue(nc.step(st, "p", screen("Zaal, x", "Same line", "Same line"), 10)[2])
+        self.assertTrue(nc.step(st, "p", screen("Zaal, x", "Same line", "Same line"), 10)[1])
+
+    def test_one_miss_stays_one_when_the_screen_scrolls(self):
+        st = {}
+        full = ["one", "two", "three", B + " Zaal, a", "four", "five", "six", B + " no tag", "\u276f "]
+        nc.step(st, "p", full, 0)
+        for top in range(1, 8):
+            self.assertEqual(nc.step(st, "p", full[top:], top), ("seen", False), top)
+        self.assertEqual(st["p"]["misses"], 1)
+
+    def test_covered_bottom_is_not_a_new_miss(self):
+        st = {}
+        nc.step(st, "p", screen("a", "Zaal, b", "c"), 0)
+        self.assertEqual(nc.step(st, "p", screen("a", "Zaal, b"), 5)[0], "seen")
+        self.assertEqual(nc.step(st, "p", screen("a", "Zaal, b", "c"), 10)[0], "seen")
+        self.assertEqual(st["p"]["misses"], 1)
 
     def test_tagged_reply_between_polls_resets(self):
         st = {}
         nc.step(st, "p", screen("a"), 0)
         # Since the last run: a tagged reply, then an untagged one. Streak is 1, not 2.
-        kind, _, flag = nc.step(st, "p", screen("a", "Zaal, ok", "c"), 10)
+        kind, flag = nc.step(st, "p", screen("a", "Zaal, ok", "c"), 10)
         self.assertEqual(kind, "miss")
         self.assertFalse(flag)
         self.assertEqual(st["p"]["misses"], 1)
@@ -99,23 +121,23 @@ class Step(unittest.TestCase):
     def test_at_most_once_an_hour(self):
         st = {}
         nc.step(st, "p", screen("a"), 0)
-        self.assertTrue(nc.step(st, "p", screen("a", "b"), 10)[2])
-        self.assertFalse(nc.step(st, "p", screen("a", "b", "c"), 20)[2])
-        self.assertTrue(nc.step(st, "p", screen("a", "b", "c", "d"), 10 + nc.HOUR)[2])
+        self.assertTrue(nc.step(st, "p", screen("a", "b"), 10)[1])
+        self.assertFalse(nc.step(st, "p", screen("a", "b", "c"), 20)[1])
+        self.assertTrue(nc.step(st, "p", screen("a", "b", "c", "d"), 10 + nc.HOUR)[1])
 
     def test_cooldown_is_per_pane(self):
         st = {}
         for p in ("p1", "p2"):
             nc.step(st, p, screen("a"), 0)
-        self.assertTrue(nc.step(st, "p1", screen("a", "b"), 10)[2])
-        self.assertTrue(nc.step(st, "p2", screen("a", "b"), 11)[2])
+        self.assertTrue(nc.step(st, "p1", screen("a", "b"), 10)[1])
+        self.assertTrue(nc.step(st, "p2", screen("a", "b"), 11)[1])
 
     def test_noreply_never_flags_and_keeps_streak(self):
         st = {}
         nc.step(st, "p", screen("a"), 0)
         self.assertEqual(nc.step(st, "p", ["  Called Notion", "\u276f "], 5)[0], "noreply")
         self.assertEqual(st["p"]["misses"], 1)
-        self.assertTrue(nc.step(st, "p", screen("b"), 10)[2])
+        self.assertTrue(nc.step(st, "p", screen("b"), 10)[1])
 
 
 class StateFile(unittest.TestCase):
@@ -129,11 +151,11 @@ class StateFile(unittest.TestCase):
     def test_cooldown_survives_restart(self):
         st = {}
         nc.step(st, "p", screen("a"), 0)
-        self.assertTrue(nc.step(st, "p", screen("a", "b"), 10)[2])
+        self.assertTrue(nc.step(st, "p", screen("a", "b"), 10)[1])
         nc.save_state(self.path, st)
         st2, warn = nc.load_state(self.path)
         self.assertIsNone(warn)
-        self.assertFalse(nc.step(st2, "p", screen("a", "b", "c"), 20)[2])
+        self.assertFalse(nc.step(st2, "p", screen("a", "b", "c"), 20)[1])
 
     def test_missing_file_is_a_quiet_first_run(self):
         self.assertEqual(nc.load_state(self.path), ({}, None))
@@ -152,9 +174,10 @@ class StateFile(unittest.TestCase):
             self.assertEqual(nc.main(["--state", self.path]), 2)
 
     def test_wrong_shape_is_reported(self):
-        for bad in ('{"p": {}}', '{"p": 3}', '{"p": {"misses": "1", "last_key": null, "last_flag": null}}',
-                    '{"p": {"misses": 1, "last_key": 5, "last_flag": null}}',
-                    '{"p": {"misses": 1, "last_key": null, "last_flag": "x"}}'):
+        for bad in ('{"p": {}}', '{"p": 3}', '{"p": {"misses": "1", "seen": [], "last_flag": null}}',
+                    '{"p": {"misses": 1, "seen": 5, "last_flag": null}}',
+                    '{"p": {"misses": 1, "seen": [5], "last_flag": null}}',
+                    '{"p": {"misses": 1, "seen": [], "last_flag": "x"}}'):
             with open(self.path, "w") as f:
                 f.write(bad)
             st, warn = nc.load_state(self.path)
@@ -198,10 +221,43 @@ class NoData(unittest.TestCase):
         return self.canary(fake_run)
 
     def test_no_panes_is_exit_2(self):
-        for terminals in ([], [{"handle": "t1", "title": "powershell"}], [{"title": "no handle"}]):
+        for terminals in ([], [{"handle": "t1", "title": "powershell"}]):
             rc, out = self.orca(terminals)
             self.assertEqual(rc, 2, terminals)
             self.assertIn("WARN orca: no panes to read", out)
+
+    def test_partial_or_broken_list_is_exit_2(self):
+        row = {"handle": "t1", "title": "worker"}
+        read = {"result": {"terminal": {"source": "screen", "tail": [B + " Zaal, hi"]}}}
+        for listed in ({"terminals": [row], "truncated": True}, {"terminals": [row, {"title": "x"}]},
+                       {"terminals": [row, "junk"]}, {"terminals": None}, {}, None):
+            def fake_run(cmd, timeout=30, listed=listed):
+                return json.dumps({"result": listed} if cmd[2] == "list" else read)
+            rc, out = self.canary(fake_run)
+            self.assertEqual(rc, 2, listed)
+            self.assertIn("SKIP orca: could not read", out, listed)
+
+    def test_list_asks_for_up_to_1000(self):
+        calls = []
+
+        def fake_run(cmd, timeout=30):
+            calls.append(cmd)
+            return json.dumps({"result": {"terminals": []}})
+        self.canary(fake_run)
+        self.assertEqual(calls[0][3:5], ["--limit", "1000"])
+
+    def test_pane_text_is_never_printed(self):
+        def fake_run(cmd, timeout=30):
+            if cmd[2] == "list":
+                return json.dumps({"result": {"terminals": [{"handle": "t1", "title": "worker"}]}})
+            return json.dumps({"result": {"terminal": {"tail": tail}}})
+        tail = [B + " token is hunter2"]
+        out = self.canary(fake_run)[1]
+        tail = [B + " token is hunter2", B + " hunter3"]
+        out += self.canary(fake_run)[1]
+        self.assertIn("MISS orca:t1", out)
+        self.assertIn("FLAG orca:t1", out)
+        self.assertNotIn("hunter", out)
 
     def test_tmux_host_with_no_panes_is_exit_2(self):
         rc, out = self.canary(lambda cmd, timeout=30: "", "--source", "tmux:ansuz")
@@ -239,7 +295,7 @@ class Hosts(unittest.TestCase):
                 nc.check_host(h)
 
     def test_normal_hosts_pass(self):
-        for h in ("zaal@ansuz", "zaal@100.86.220.18", "ansuz"):
+        for h in ("zaal@ansuz", "zaal@192.0.2.10", "ansuz"):
             self.assertEqual(nc.check_host(h), h)
 
     def test_bad_host_exits_2_without_running_ssh(self):

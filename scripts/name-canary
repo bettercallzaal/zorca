@@ -32,8 +32,8 @@ was unreadable, so a broken read is never mistaken for calm.
 Known limits:
   - Only what is on the rendered screen is seen. A reply that scrolled off
     between two runs is not counted either way.
-  - Two replies with the same first line and the same 3 lines above it share
-    one key, so the second is not counted as new.
+  - A new reply with the same first line as the last one, on a screen where the
+    old one has already scrolled off, is not counted as new.
   - tmux sessions whose names have spaces or other characters outside
     [A-Za-z0-9_.-] are skipped.
 """
@@ -51,10 +51,17 @@ TAG = "Zaal,"
 BULLETS = ("\u25cf", "\u23fa")  # the reply bullet on Windows/Linux and on the Mac
 # A bullet line that is not a text reply: a tool call such as "Bash(" or
 # "notion-fetch(", a background notice from the harness, or a collapsed tool
-# summary. Shapes only: a reply that merely opens with "Read " or "Update " is
+# summary such as "Ran 3 commands" or "Explored 1 file (x)". Shapes only: a reply that merely opens with "Read " or "Update " is
 # still a reply.
 NOT_REPLY = re.compile(
     r"^(?:[A-Za-z_][\w.:-]*\("
+    r"|Web Search\("
+    r"|[\w.:-]+ - [^()]*\(MCP\)"
+    r"|Update Todos$"
+    r"|Ran \("
+    r"|(?:Ran|Read|Explored|Checked|Searched for|Listed) \d+ (?:shell )?(?:commands?|files?|tasks?|patterns?|director(?:y|ies))"
+    r"(?:, (?:ran|read|explored|checked|killed|listed|searched for) \d+ (?:shell )?(?:commands?|files?|tasks?|patterns?|director(?:y|ies)))*"
+    r"(?: \(|$)"
     r"|(?:Agent|Task|Shell) \""
     r"|Background (?:command|task|agent|shell) \""
     r"|(?:Read|Write|Edit|Update) \d+ (?:files?|lines?)$)"
@@ -64,7 +71,6 @@ ELAPSED = re.compile(r"\u00b7 (?:\d+h )?(?:\d+m )?\d+s\b")
 SKIP_TITLE = re.compile(r"codex|cmd\.exe|powershell|bash$", re.I)
 HOST = re.compile(r"[A-Za-z0-9_][\w.-]*(?:@[A-Za-z0-9_][\w.-]*)?", re.ASCII)  # used with fullmatch
 TMUX_TARGET = re.compile(r"[\w.-]+:\d+\.\d+", re.ASCII)  # used with fullmatch
-CONTEXT = 3  # lines above a reply that go into its key
 HOUR = 3600
 
 
@@ -74,53 +80,60 @@ def replies(lines):
     A reply's first line carries the bullet at column 0; indented bullets belong
     to the status bar. Tool calls and harness notices (which end in
     " \u00b7 <elapsed>") also carry the bullet and are skipped. The key hashes
-    the reply line with the lines above it, so two replies with the same first
-    line are still told apart.
+    the reply line alone, so it stays the same when the screen scrolls.
     """
     out = []
-    for i, s in enumerate(lines):
+    for s in lines:
         if ELAPSED.search(s):
             continue
         for b in BULLETS:
             if s.startswith(b):
                 body = s[len(b):].strip()
                 if body and not NOT_REPLY.search(body):
-                    ctx = "\n".join(lines[max(0, i - CONTEXT):i + 1])
-                    out.append((hashlib.sha1(ctx.encode("utf-8")).hexdigest()[:16], body))
+                    out.append((hashlib.sha1(body.encode("utf-8")).hexdigest()[:16], body))
                 break
     return out
 
 
-def new_replies(lines, last_key):
-    """The replies after the one last seen; all of them when it is gone."""
-    rs = replies(lines)
+def new_replies(rs, seen):
+    """(new replies, keys to remember), given the keys on screen last time.
+
+    Screens are lined up in order: the longest tail of the last one that starts
+    this one is old, what follows it is new. Identical lines are told apart by
+    their place. A screen that only shows part of the last one (the bottom is
+    covered) has nothing new.
+    """
     keys = [k for k, _ in rs]
-    if last_key in keys:
-        return rs[keys.index(last_key) + 1:]
-    return rs
+    for n in range(min(len(seen), len(keys)), 0, -1):
+        if seen[-n:] == keys[:n]:
+            return rs[n:], keys
+    if any(seen[i:i + len(keys)] == keys for i in range(len(seen))):
+        return [], seen
+    return rs, keys
 
 
 def step(state, pane, lines, now, tag=TAG):
     """Update one pane's state from one screen.
 
-    Returns (kind, latest_first_line, flag). kind is ok, miss or noreply.
-    flag is True when the pane has two or more untagged replies in a row and
-    was not flagged in the last hour.
+    Returns (kind, flag). kind is ok, miss, seen or noreply. flag is True when
+    the pane has two or more untagged replies in a row and was not flagged in
+    the last hour.
     """
-    st = state.setdefault(pane, {"misses": 0, "last_key": None, "last_flag": None})
-    rs = new_replies(lines, st["last_key"])
+    st = state.setdefault(pane, {"misses": 0, "seen": [], "last_flag": None})
+    on_screen = replies(lines)
+    if not on_screen:
+        return "noreply", False
+    rs, st["seen"] = new_replies(on_screen, st["seen"])
     if not rs:
-        return ("noreply" if not replies(lines) else "seen"), None, False
-    for key, body in rs:
-        st["last_key"] = key
+        return "seen", False
+    for _, body in rs:
         st["misses"] = 0 if body.startswith(tag) else st["misses"] + 1
-    latest = rs[-1][1]
-    kind = "ok" if latest.startswith(tag) else "miss"
+    kind = "ok" if rs[-1][1].startswith(tag) else "miss"
     flag = False
     if st["misses"] >= 2 and (st["last_flag"] is None or now - st["last_flag"] >= HOUR):
         st["last_flag"] = now
         flag = True
-    return kind, latest, flag
+    return kind, flag
 
 
 def shape_error(data):
@@ -130,15 +143,15 @@ def shape_error(data):
     for pane, st in data.items():
         if not isinstance(st, dict):
             return "pane %r is not an object" % pane
-        m, k, f = st.get("misses"), st.get("last_key", 0), st.get("last_flag", 0)
+        m, k, f = st.get("misses"), st.get("seen"), st.get("last_flag", 0)
         if type(m) is not int or m < 0:
             return "pane %r has no valid misses count" % pane
-        if not (k is None or isinstance(k, str)):
-            return "pane %r has a bad last_key" % pane
+        if not (isinstance(k, list) and all(isinstance(x, str) for x in k)):
+            return "pane %r has a bad seen list" % pane
         if not (f is None or type(f) is int):
             return "pane %r has a bad last_flag" % pane
-        if "last_key" not in st or "last_flag" not in st:
-            return "pane %r is missing last_key or last_flag" % pane
+        if "last_flag" not in st:
+            return "pane %r is missing last_flag" % pane
     return None
 
 
@@ -191,13 +204,19 @@ def usable(lines):
 
 
 def panes_orca():
-    data = json.loads(run(["orca", "terminal", "list", "--json"]))
-    res = data.get("result", data)
-    terms = res.get("terminals", []) if isinstance(res, dict) else res
+    data = json.loads(run(["orca", "terminal", "list", "--limit", "1000", "--json"]))
+    res = data.get("result") if isinstance(data, dict) else None
+    terms = res.get("terminals") if isinstance(res, dict) else None
+    if not isinstance(terms, list):
+        raise RuntimeError("orca terminal list: no terminals array")
+    if res.get("truncated"):
+        raise RuntimeError("orca terminal list: the list was truncated, so not every pane was read")
+    if not all(isinstance(t, dict) and isinstance(t.get("handle"), str) and t["handle"] for t in terms):
+        raise RuntimeError("orca terminal list: a terminal row has no handle")
     for t in terms:
         title = t.get("title") or t.get("name") or ""
-        handle = t.get("handle")
-        if not handle or SKIP_TITLE.search(title):
+        handle = t["handle"]
+        if SKIP_TITLE.search(title):
             continue
         out = json.loads(run(["orca", "terminal", "read", "--terminal", handle, "--screen", "--json"]))
         res = out.get("result") if isinstance(out, dict) else None
@@ -252,13 +271,12 @@ def main(argv=None):
                     broken += 1
                     print("WARN %s (%s): no usable screen text" % (pane, title))
                     continue
-                kind, latest, flag = step(state, pane, lines, now, a.tag)
+                kind, flag = step(state, pane, lines, now, a.tag)
                 if flag:
-                    print("FLAG %s (%s): %d replies in a row without %r; latest: %s"
-                          % (pane, title, state[pane]["misses"], a.tag, (latest or "")[:80]))
+                    print("FLAG %s (%s): %d replies in a row without %r"
+                          % (pane, title, state[pane]["misses"], a.tag))
                 elif kind == "miss":
-                    print("MISS %s (%s): %d in a row; latest: %s"
-                          % (pane, title, state[pane]["misses"], (latest or "")[:80]))
+                    print("MISS %s (%s): %d in a row" % (pane, title, state[pane]["misses"]))
                 elif kind == "ok":
                     print("OK %s (%s)" % (pane, title))
                 elif kind == "seen":
