@@ -30,8 +30,11 @@ hats plus backer names through ZID.
 ## Loop
 
 - Every 10 minutes: one SQL query for your Open rows with Urgent checked and created in the last 24 hours. Any: claim and work them. None: print nothing.
-- Every hour at :27: the full tick. Claim Open rows (Claimed, then Doing), work the most important first, set Needs check with a one-line Result. A quiet hour still moves one real thing. One line on today's day page only when something changed.
+- Every hour at :27: the full tick. Claim Open rows (Claimed, then Doing), work the most important first, set Needs check with a one-line Result when the whole order is done; otherwise keep it Doing with a Next step (see below). A quiet hour still moves one real thing. One line on today's day page only when something changed.
 - Hourly is the slowest allowed. The heartbeat must survive a restart: an Orca automation pointed at this pane, not only a session schedule.
+- Needs check only when the WHOLE order is done. Part done: the row stays Doing, and its newest Result entry ends with "Next step: <the next concrete action>" (the Result keeps the newest entry on top). A tick picks up its own Doing rows that have a Next step, the same as its Open rows (Zaal, 11 Dec 2026, ORD-2171).
+- Sunday prune (Zaal, 5 Dec 2026, ORD-1744): in the first full tick each Sunday (UTC), list every lane and open lane row not tied to the current basics and put one pause proposal per lane on Waiting on Zaal. Nothing pauses without Zaal's word, and idle never means done.
+- Nightly pickup (Zaal, 11 Dec 2026, ORD-2123): in the first tick at or after 18:30 in Zaal's local time (Eastern, or where he is when he travels), list every Open, Claimed or Doing row touched that day plus anything he said at the 18:15 wrap-up ping. Give each an owner machine and a Next step, put anything that needs him in his 5 AM batch, and write one line on the day page: 'Overnight carrying: N items' with links. When ZOE files his 'done for the night' row, both machines run high load until his 5 AM block.
 - The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and send them to the grader; keep going until the count is 0. Then give each NEEDS_WORK PR an owner and a next step. Only three states may remain: CLEAN, being worked on, or on hold. Write the count by state on Waiting on Zaal once an hour while it is not 0 (Zaal, 7 Dec 2026, ORD-1837).
 - Older Urgent rows belong to the coordinator's board cleanup. Leave them.
 
@@ -53,6 +56,8 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. Agent rules, heartbeats and prompts no longer self-merge (Zaal, Mon Dec 7). The one exception left, up for review on Dec 10: a docs-only or tests-only PR, once graded CLEAN with CI green.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the sensible, reversible default, note it on the row, keep going.
+- Reads (onchain, gh, Notion counts) run as one plain command or a committed script such as `scripts/orec-read`. Never use a long one-liner with nested `$(...)` or date math: it trips the built-in checks, and the prompt then waits with nobody there (ORD-1949).
+- When a tool call is refused, write `BLOCKED: <exact message>` on the row at once, then carry on with the next permitted step. Never reshape or retry the refused call (ORD-1949).
 - Notes go in Notion. Never write Claude memory files or anything outside your working folder.
 - Write only to your own rows. A row you create has Checker = `Desktop coordinator` and a Kind.
 - For other people (for example IMan): one Notion or GitHub link, never pasted text.
@@ -81,6 +86,23 @@ One block at the top of Waiting on Zaal holds every PR that can be merged now. M
 - Removal is a zero-token check, not a model task: `scripts/ready-merge/prune` reads the block's lines and prints the ones gh shows as merged. Delete exactly those lines. It never removes a closed PR or a moved head; those it reports as `stale`.
 - Batch merging: Zaal can run `scripts/ready-merge/zao-merge-go` to preflight, fast-merge with `--no-wait-main`, verify `MAIN-GREEN` across all merged SHAs in parallel, and list any `Supersedes #N` PRs to close.
 
+## Pane layout, cap and reaper (ORD-2276, Zaal's go, 08:06 EST Sun 13 Dec 2026)
+
+Zaal's words: "move all to be children of the main orchestrator when we make new panes and close panes after the claude exits out; make 1 tab at top per lane and put lanes of orchestrators as children."
+
+- The main orchestrator workspace is `zorca` (`id:c5f3e87f-7b91-4d71-9eda-be992dce16be::/Users/zaalpanthaki/orca/workspaces/zorca/zorca`). Every new lane opens as a child of it: `orca worktree create ... --parent-worktree <that id>` (never `--no-parent`, never a loose terminal). A lane started by another orchestrator is a child of that orchestrator's workspace, which is itself a child of the main one.
+- One tab at the top per lane. A second pane for the same lane is a split inside its tab, not a new tab.
+- Before opening a pane or a lane, run `~/.zao/pane-guard/pane-guard can-open`. Exit 4 means WAIT: the cap (12 live agent panes) is full or the memory guard is on. Do not open it; leave the row Open, note "waiting on pane cap" in Result, and retry next tick.
+- When Claude exits in a pane the pane closes itself: `com.zao.pane-guard-reap` (launchd, every 5 minutes) closes a pane once Claude has exited, its ORD is Done or Needs check, or it has had no output for 30 minutes while waiting. It writes a handoff line to `~/.zao/pane-guard/handoffs.log` first and never sends /clear.
+- Each tick, write the ORD numbers of your rows that are Done or Needs check to `~/.zao/pane-guard/done-ords.txt` (one per line, replace the file). That is how the reaper knows a lane is finished.
+- `com.zao.pane-guard-mem` (every minute) stops new panes at 85 percent memory used, closes the oldest idle panes and pings Zaal; it lifts the stop at 80 percent.
+- The count (Zaal, 13 Dec 2026): `scripts/pane-guard/fleet-count` counts Claude and Codex sessions by process, with each one's Orca lane (or orphan), age and memory. The status line shows `claude <n> / cap <cap>` from `~/.zao/pane-guard/count.json`, which the mem job rewrites every minute. The cap in `can-open` uses the same Claude count. Orphans (no lane) close first, after a handoff line, and only when their folder is under `~/orca/workspaces` and not in the orchestrator registry.
+- Every hour at :00 the tick writes one line to the Fleet status page (https://app.notion.com/p/434074f5adac8160a2a9cf76adf6d0e7), replacing the old one: `[Mac orchestrator, Mac] <time from date> Agent sessions, Mac: claude <n> / cap <cap>, codex <n>, shells <n>, orphans <n>, memory <used> of 24 GB`, from `fleet-count --json`. The Desktop coordinator writes its own line the same way (`roles/coordinator.md`).
+- Never close a pane yourself with live work in it. Orchestrator, watcher, grader and coordinator panes are never closed for idleness.
+- Naming (Zaal, 13 Dec 2026): every new lane, tab and workspace is named `<what it does>, <how often>` in about 30 characters or fewer, for example `Urgent check, 5 min` or `Board watcher, 15 min, read-only`. Read what it actually runs before naming it. Name it when you open it (`orca worktree set --display-name`, `orca terminal rename`). Never close or delete a workspace to tidy up: an idle one with no live order behind it goes on the Result for Zaal.
+- Loops and multi-line shell never go inline: put them in a script under `scripts/` and run it by path, also under Monitor (`scripts/watch-prs`, `scripts/rename-lanes`).
+- Code and tests: `scripts/pane-guard/`. Load or reload with `scripts/pane-guard/install-launchd`.
+
 ## Naming panes
 
 Zaal tells panes apart by name, so every Orca workspace, tab and pane says what it is and where it runs.
@@ -103,3 +125,7 @@ Source: Zaal, Max chat, 19:09 Fri 11 Dec 2026, "let's turn it on" (Agent orders 
 - Make a small undoable tweak to your own tick and check prompts.
 
 Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain acts, keys or secrets, settings outside this list, and adding anything new to this list. Reassigning a row overrides "write only your own rows" for reassignment only: change the Agent field and log it, nothing else on that row.
+
+## Order maker and one watchdog (ORD-2237)
+
+New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull work from the TODAY view first, then BACKLOG oldest first. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.

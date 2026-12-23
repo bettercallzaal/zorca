@@ -14,24 +14,42 @@ coordinator, or a cron wrapper) deletes them from the page.
 
 Per line, one of:
   remove      gh says the PR is MERGED. Delete the line.
-  keep        the PR is OPEN and its head still matches the line.
+  keep        the PR is OPEN, its head still matches the line, AND its latest
+              verdict comment is CLEAN naming that same full 40-character head.
+  not_ready   the PR is OPEN at the line's head but is not Ready (ORD-2289):
+              no verdict, latest verdict NEEDS_WORK, a short-head verdict only
+              (SHORT_SHA), or a verdict at a different full head. Never
+              auto-removed; reported with a reason, like stale.
   stale       the PR is CLOSED unmerged, or its head moved. Never auto-removed:
               the line is no longer safe to run, so it is reported for a person.
   unreadable  line malformed or gh failed. Never removed on a guess.
 
 Output, JSON on stdout:
   {"checked": N, "remove": [line...], "keep": [line...],
-   "stale": [{line, reason}], "unreadable": [{line, reason}]}
+   "stale": [{line, reason}], "not_ready": [{line, reason}],
+   "unreadable": [{line, reason}]}
 
 Exit codes: 0 = nothing to remove. 1 = at least one line to remove.
 2 = could not run (gh missing, no READY lines, or every line unreadable).
+not_ready and stale lines do not change the exit code (they are never
+auto-removed); read the JSON for them.
+
+Mode `prune --check-line "<READY line>"` (a writer runs it BEFORE adding a
+READY line to Waiting on Zaal): exit 0 only when the line is Ready (PR OPEN,
+head matches, latest verdict is a full-head CLEAN at that head). Exit 1 when
+it is not Ready (reason on stderr, the line's outcome as JSON on stdout).
+Exit 2 when it could not be checked (gh missing, malformed line, gh failed).
 """
 import argparse
 import json
 import re
 import shutil
+import os
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from verdict_parser import classify_pr_verdict  # noqa: E402
 
 VIEW_TIMEOUT = 45
 LINE = re.compile(
@@ -59,7 +77,7 @@ def real_run(cmd, timeout):
 
 
 def view(repo, num, run):
-    rc, out = run(["gh", "pr", "view", str(num), "--repo", repo, "--json", "state,headRefOid"], VIEW_TIMEOUT)
+    rc, out = run(["gh", "pr", "view", str(num), "--repo", repo, "--json", "state,headRefOid,comments"], VIEW_TIMEOUT)
     if rc != 0:
         raise ValueError("pr view failed (exit %s)" % rc)
     data = json.loads(out)
@@ -68,34 +86,56 @@ def view(repo, num, run):
     return data
 
 
+def not_ready_reason(data, head):
+    """None when the latest verdict is a full-head CLEAN at head, else the reason."""
+    status, pinned, sha = classify_pr_verdict(data.get("comments") or [], head)
+    if status == "CLEAN" and pinned:
+        return None
+    if status == "UNGRADED":
+        return "no verdict"
+    if status == "NEEDS_WORK":
+        return "latest verdict is NEEDS_WORK"
+    if status.startswith("SHORT_SHA"):
+        return "SHORT_SHA: verdict names a short head (%s), not the full 40 characters" % sha
+    return "verdict at a different head (%s)" % sha
+
+
+def classify_line(line, run):
+    """Return (outcome, reason) for one READY line. Raises ValueError/OSError/TimeoutExpired."""
+    repo, num, head = parse_line(line)
+    data = view(repo, num, run)
+    state = data["state"].upper()
+    if state == "MERGED":
+        return "remove", None
+    if state == "OPEN":
+        if str(data.get("headRefOid", "")).lower() != head:
+            return "stale", "head moved"
+        reason = not_ready_reason(data, head)
+        return ("keep", None) if reason is None else ("not_ready", reason)
+    if state == "CLOSED":
+        return "stale", "closed without merge"
+    return "unreadable", "unknown state"
+
+
 def prune(lines, run):
-    res = {"checked": 0, "remove": [], "keep": [], "stale": [], "unreadable": []}
+    res = {"checked": 0, "remove": [], "keep": [], "stale": [], "not_ready": [], "unreadable": []}
     for raw in lines:
         line = raw.rstrip("\r\n")
         if not line.strip().startswith("READY"):
             continue
         res["checked"] += 1
         try:
-            repo, num, head = parse_line(line)
-            data = view(repo, num, run)
+            outcome, reason = classify_line(line, run)
         except subprocess.TimeoutExpired:
             res["unreadable"].append({"line": line, "reason": "pr view timed out"})
             continue
         except (ValueError, OSError) as e:
             res["unreadable"].append({"line": line, "reason": str(e) or type(e).__name__})
             continue
-        state = data["state"].upper()
-        if state == "MERGED":
-            res["remove"].append(line)
-        elif state == "OPEN":
-            if str(data.get("headRefOid", "")).lower() == head:
-                res["keep"].append(line)
-            else:
-                res["stale"].append({"line": line, "reason": "head moved"})
-        elif state == "CLOSED":
-            res["stale"].append({"line": line, "reason": "closed without merge"})
+        if outcome in ("remove", "keep"):
+            res[outcome].append(line)
         else:
-            res["unreadable"].append({"line": line, "reason": "unknown state"})
+            res[outcome].append({"line": line, "reason": reason})
     return res
 
 
@@ -104,7 +144,27 @@ def main(argv=None, run=None, which=None, stdin=None, out=None, err=None):
     run, which = run or real_run, which or shutil.which
     ap = argparse.ArgumentParser(prog="prune", description="list merged PRs to drop from the Ready to merge block (read only)")
     ap.add_argument("--file", default=None, help="read the block's lines from this file (default: stdin)")
+    ap.add_argument("--check-line", default=None, metavar="LINE",
+                    help="check one READY line; exit 0 only when it is Ready (full-head CLEAN at the live head)")
     args = ap.parse_args(argv)
+    if args.check_line is not None:
+        if which("gh") is None:
+            err.write("prune: gh not found\n")
+            return 2
+        try:
+            outcome, reason = classify_line(args.check_line.strip(), run)
+        except subprocess.TimeoutExpired:
+            err.write("prune: pr view timed out\n")
+            return 2
+        except (ValueError, OSError) as e:
+            err.write("prune: %s\n" % (str(e) or type(e).__name__))
+            return 2
+        json.dump({"outcome": outcome, "reason": reason}, out)
+        out.write("\n")
+        if outcome == "keep":
+            return 0
+        err.write("prune: NOT READY (%s)%s\n" % (outcome, ": " + reason if reason else ""))
+        return 1
     try:
         if which("gh") is None:
             raise CannotRun("gh not found")
