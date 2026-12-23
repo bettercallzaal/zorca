@@ -53,7 +53,8 @@ never fetch a whole page to decide.
    recommended pick and a direct link to the row. Do not change the row.
 4. **One line, only when the count moved.** On today's day page: open count
    before and after, rows closed, rows joined as duplicates, rows waiting on
-   Zaal. If nothing moved, output exactly `NO_REPLY` and write nothing.
+   Zaal. If nothing moved, write nothing there, and
+   say in one line what you checked.
 
 ## What never happens
 
