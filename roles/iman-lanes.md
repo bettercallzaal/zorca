@@ -7,10 +7,12 @@ Desktop lanes".
 
 ## Only this file handles these rows
 
-A row whose title starts `[IMan] OPEN LANE:` or `[IMan] CLOSE LANE:` is handled only by
-this file, whatever its status. No other tick step claims it, works it or acts on a Quick
-answer on it, even when a stall or row check lists it. `scripts/open-rows.sql`,
-`scripts/urgent-check.sql` and `scripts/quick-answers.sql` leave these rows out.
+A row with Agent `Desktop coordinator` whose title starts `[IMan] OPEN LANE:` or
+`[IMan] CLOSE LANE:` is handled only by this file, whatever its status. No other tick step
+claims it, works it or acts on a Quick answer on it, even when a stall or row check lists
+it. `scripts/open-rows.sql`, `scripts/urgent-check.sql` and `scripts/quick-answers.sql`
+leave these rows out. A row with such a title and another Agent is an ordinary row of that
+agent.
 
 ## The rows
 
@@ -77,10 +79,8 @@ and starts with a letter or digit. No spaces, quotes or other characters.
 
 Every tick, run `scripts/iman-lanes.sql` and act on each row it returns, oldest first.
 It returns up to 20 rows per tick; any more wait for later ticks (41 rows take 3 ticks).
-A title with no name after the colon and space (`[IMan] OPEN LANE:` or
-`[IMan] OPEN LANE:foo`), or with a name that breaks the rule in "The lane name" (a
-space, a second space after the colon, a quote), is not returned. It stays Open and
-nothing acts on it until the filer fixes the title.
+Each row comes with `Problem`. Empty: the row fits, so follow OPEN LANE or CLOSE LANE.
+Not empty: see "Rows that do not fit".
 
 One tick at a time: ticks run in the seat's own session, one after another, so two
 ticks never act together. As a guard all the same, re-read the row just before
@@ -93,12 +93,22 @@ Fields it reads, all on Agent orders:
 - `Order ID`: the row's number (ORD-n), for Result lines.
 - `Order`: the title, which starts `[IMan] OPEN LANE: ` or `[IMan] CLOSE LANE: `.
 - `Status`: it returns only `Open` rows, so a row this tick claimed is never picked again.
-- `Agent`, `Kind`, `Who`: must be `Desktop coordinator`, `Lane` and `IMan + agent`.
+- `Agent`: must be `Desktop coordinator`, or the query does not return the row.
+- `Kind`, `Who`: must be `Lane` and `IMan + agent`, or the row does not fit.
 - `Details`: for OPEN, the lane's brief; step 3 gives it to the new pane.
 - `Created`: the row's creation time, for oldest first and for the filer check.
 - `url`: the row's page link, to write Result and read who created it.
 
 `Done`, `Archived` and `Blocked` are Status values, not fields.
+
+## Rows that do not fit
+
+The query returns every Open lane-titled row of the Desktop coordinator, so a mistyped
+one is not left with nobody. A row does not fit when its `Kind` is not `Lane`, its `Who`
+is not `IMan + agent` (empty counts), or its title has no valid name (`[IMan] OPEN LANE:`,
+`[IMan] OPEN LANE:foo`, a name with a space or a quote). Claim it as in step 1 of OPEN
+LANE, then set it Blocked with "not a lane row: <Problem>" and stop. Open and close
+nothing. A Blocked row is not retried: the filer files a new row by hand.
 
 ## OPEN LANE
 
@@ -146,7 +156,9 @@ Fields it reads, all on Agent orders:
 - Pushes only to a new branch named `iman/<name>`, in the one repo the brief names, and
   only in the bettercallzaal or ZAODEVZ GitHub accounts. Never push to main, never
   force-push. PRs go through the normal grade, and merges stay with Zaal.
-- No sends, posts, merges, spends, deletes, onchain acts or keys. Those stay with Zaal (Tier C).
+- No send, merge, post, signing, delete, money, onchain, key or secret, deploy, migration,
+  environment, settings or permission change, and no new bot or autonomous loop. Each still
+  needs Zaal's explicit typed go per item (Tier C).
 - No message to IMan, from the lane or the coordinator, without Zaal's go. Report on
   the row only.
 - A lane brief that asks for any of those, or names no repo: set the row Blocked with
