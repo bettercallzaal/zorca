@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Weekly mirror of every repo in bettercallzaal and ZAODEVZ into the GitLab group "ZAO CreatorZ" (ORD-2210, ORD-1590).
-# Private repos stay private on GitLab. Token comes from the Mac keychain item gitlab-backup-token, never from chat, Notion or git.
+# Every GitLab project is private, public GitHub repos too: a backup never needs to be public. Token comes from the Mac keychain item gitlab-backup-token, never from chat, Notion or git.
 # Usage: gitlab-backup [--dry-run]   (dry-run lists the repos and touches nothing)
 # Needs: gh (logged in), git, curl, jq.
 # Git LFS: NOT mirrored. A mirror push carries git history only; LFS objects need a separate "git lfs push --all". Known gap.
@@ -34,13 +34,13 @@ for org in "${ORGS[@]}"; do
     [ -n "$name" ] || continue
     total=$((total+1))
     if [ "$DRY" = 1 ]; then echo "would mirror $org/$name private=$priv"; continue; fi
-    vis=$([ "$priv" = false ] && echo public || echo private)   # private unless GitHub clearly says otherwise
     slug="$org-$name"
-    # create the project if missing, then set visibility every run so a repo made private later is private on GitLab too
-    api POST projects --data-urlencode "name=$slug" --data-urlencode "path=$slug" --data "namespace_id=$GID&visibility=$vis" >/dev/null 2>&1 || true
+    # create the project if missing, then set private every run. Never widen it: this runs before the checks that the
+    # GitHub repo is still the one backed up, so a new public repo under an old name must not expose the old private code
+    api POST projects --data-urlencode "name=$slug" --data-urlencode "path=$slug" --data "namespace_id=$GID&visibility=private" >/dev/null 2>&1 || true
     pid="$(api GET "projects/$(jq -rn --arg p "$GROUP_PATH/$slug" '$p|@uri')" 2>/dev/null | jq -r .id 2>/dev/null)"
     if [ -z "$pid" ] || [ "$pid" = null ]; then fail=$((fail+1)); echo "FAILED $slug (project)" >&2; continue; fi
-    api PUT "projects/$pid" --data "visibility=$vis" >/dev/null 2>&1 || { fail=$((fail+1)); echo "FAILED $slug (visibility)" >&2; continue; }
+    api PUT "projects/$pid" --data "visibility=private" >/dev/null 2>&1 || { fail=$((fail+1)); echo "FAILED $slug (visibility)" >&2; continue; }
     d="$WORK/$slug.git"
     if [ -d "$d" ]; then
       # must be a bare repo itself; a plain folder would make git act on a parent repo

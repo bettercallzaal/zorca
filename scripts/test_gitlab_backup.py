@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Offline tests for scripts/gitlab-backup/gitlab-backup.
+
+Real git against local repos; gh, curl and the macOS `security` command are
+stand-ins, so nothing leaves the machine.
+
+Supports `--against FILE` for red-control verification.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TARGET = os.path.join(HERE, "gitlab-backup", "gitlab-backup")
+
+# Plays gh, curl and security. State (GitHub repo list, GitLab visibility) is
+# in the JSON file named by STUB_STATE.
+STUB = r'''
+import json, os, subprocess, sys, urllib.parse
+from pathlib import Path
+
+tool, args = sys.argv[1], sys.argv[2:]
+path = Path(os.environ["STUB_STATE"])
+state = json.loads(path.read_text())
+
+if tool == "security":
+    print("stub-token")
+elif tool == "gh" and args[:2] == ["repo", "list"]:
+    for r in state["repos"]:
+        if r["org"] == args[2]:
+            print("\t".join([r["name"], "true" if r["private"] else "false", r["id"]]))
+elif tool == "gh" and args[:2] == ["repo", "clone"]:
+    url = "https://github.com/%s.git" % args[2]
+    sys.exit(subprocess.call(["git", "clone", "-q", "--mirror", url, args[3]]))
+elif tool == "curl":
+    sys.stdin.read()
+    method = args[args.index("-X") + 1]
+    url = args[-1] if args[-1].startswith("https://") else next(a for a in args if a.startswith("https://"))
+    route = url.split("/api/v4/", 1)[1]
+    data = {}
+    for i, a in enumerate(args):
+        if a in ("--data", "--data-urlencode"):
+            for pair in args[i + 1].split("&"):
+                k, v = pair.split("=", 1)
+                data[k] = v
+    projects = state["projects"]
+    if route.startswith("groups/"):
+        print(json.dumps({"id": 1}))
+    elif method == "POST":
+        if data["path"] in projects:
+            sys.exit(22)
+        projects[data["path"]] = data["visibility"]
+        state["seen"].append(data["visibility"])
+    else:
+        slug = urllib.parse.unquote(route.split("/", 1)[1]).split("/")[-1]
+        if slug not in projects:
+            sys.exit(22)
+        if method == "PUT":
+            projects[slug] = data["visibility"]
+            state["seen"].append(data["visibility"])
+        print(json.dumps({"id": urllib.parse.quote(state["group"] + "/" + slug, safe="")}))
+    path.write_text(json.dumps(state))
+else:
+    sys.exit("unexpected stub call: %s %s" % (tool, args))
+'''
+
+
+class Sandbox:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.github = self.root / "github"
+        self.gitlab = self.root / "gitlab"
+        self.work = self.root / "work"
+        self.state = self.root / "state.json"
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        stub = self.root / "stub.py"
+        stub.write_text(STUB)
+        for tool in ("gh", "curl", "security"):
+            f = self.bin / tool
+            f.write_text(
+                '#!/usr/bin/env bash\nexec "%s" "%s" %s "$@"\n'
+                % (Path(sys.executable).as_posix(), stub.as_posix(), tool),
+                newline="\n",
+            )
+            f.chmod(0o755)
+        cfg = self.root / "gitconfig"
+        cfg.write_text(
+            "[user]\n\tname = t\n\temail = t@example.invalid\n"
+            '[url "%s/"]\n\tinsteadOf = https://github.com/\n'
+            '[url "%s/"]\n\tinsteadOf = https://gitlab.com/zao-creatorz/\n'
+            % (self.github.as_posix(), self.gitlab.as_posix())
+        )
+        self.env = dict(
+            os.environ,
+            GIT_CONFIG_GLOBAL=str(cfg),
+            GIT_CONFIG_NOSYSTEM="1",
+            GITLAB_BACKUP_DIR=self.work.as_posix(),
+            STUB_STATE=str(self.state),
+        )
+        self.env.pop("GITLAB_GROUP", None)
+        self.save({"group": "zao-creatorz", "repos": [], "projects": {}, "seen": []})
+
+    def load(self):
+        return json.loads(self.state.read_text())
+
+    def save(self, state):
+        self.state.write_text(json.dumps(state))
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", *args], env=self.env, check=True, capture_output=True, text=True
+        ).stdout
+
+    def make_repo(self, name, repo_id, private, content="one"):
+        """Create (or recreate) a GitHub repo with one commit, plus its empty GitLab remote."""
+        src = self.root / ("src-" + repo_id)
+        self.git("init", "-q", "-b", "main", str(src))
+        (src / "f").write_text(content)
+        self.git("-C", str(src), "add", "f")
+        self.git("-C", str(src), "commit", "-qm", content)
+        bare = self.github / "bettercallzaal" / (name + ".git")
+        self.git("clone", "-q", "--bare", str(src), str(bare))
+        dest = self.gitlab / ("bettercallzaal-%s.git" % name)
+        if not dest.exists():
+            self.git("init", "-q", "--bare", str(dest))
+        state = self.load()
+        state["repos"].append(
+            {"org": "bettercallzaal", "name": name, "id": repo_id, "private": private}
+        )
+        self.save(state)
+
+    def backup_head(self, name):
+        dest = self.gitlab / ("bettercallzaal-%s.git" % name)
+        return self.git("-C", str(dest), "log", "-1", "--format=%s", "main").strip()
+
+    def run(self):
+        # Set PATH inside bash so the stand-ins win on every platform.
+        return subprocess.run(
+            [shutil.which("bash"), "-c", 'PATH="$(cd "$1" && pwd):$PATH" exec bash "$2"',
+             "_", self.bin.as_posix(), Path(TARGET).as_posix()],
+            env=self.env, capture_output=True, text=True, timeout=300,
+        )
+
+
+class GitlabBackupVisibilityTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.box = Sandbox(tmp.name)
+
+    def first_private_backup(self):
+        self.box.make_repo("app", "R1", private=True, content="secret")
+        res = self.box.run()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.box.backup_head("app"), "secret")
+
+    def assert_backup_kept_and_never_public(self, res):
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("FAILED bettercallzaal-app ", res.stderr)
+        self.assertEqual(self.box.backup_head("app"), "secret")
+        state = self.box.load()
+        self.assertEqual(state["projects"]["bettercallzaal-app"], "private")
+        self.assertNotIn("public", state["seen"])
+
+    def replace_with_public(self):
+        shutil.rmtree(self.box.github / "bettercallzaal" / "app.git", onerror=_force)
+        self.box.make_repo("app", "R2", private=False, content="other")
+
+    def test_public_github_repo_is_private_on_gitlab(self):
+        self.box.make_repo("app", "R1", private=False)
+        res = self.box.run()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.box.load()["projects"]["bettercallzaal-app"], "private")
+        self.assertNotIn("public", self.box.load()["seen"])
+
+    def test_replaced_by_public_repo_does_not_publish_old_backup(self):
+        self.first_private_backup()
+        state = self.box.load()
+        state["repos"] = []
+        self.box.save(state)
+        self.replace_with_public()
+        self.assert_backup_kept_and_never_public(self.box.run())
+
+    def test_renamed_and_name_reused_by_public_repo_does_not_publish_old_backup(self):
+        self.first_private_backup()
+        old = self.box.github / "bettercallzaal" / "app.git"
+        old.rename(old.with_name("app-old.git"))
+        state = self.box.load()
+        state["repos"][0]["name"] = "app-old"
+        self.box.save(state)
+        self.box.git("init", "-q", "--bare",
+                     str(self.box.gitlab / "bettercallzaal-app-old.git"))
+        self.box.make_repo("app", "R2", private=False, content="other")
+        self.assert_backup_kept_and_never_public(self.box.run())
+
+    def test_emptied_then_public_repo_does_not_publish_old_backup(self):
+        self.first_private_backup()
+        bare = self.box.github / "bettercallzaal" / "app.git"
+        self.box.git("-C", str(bare), "update-ref", "-d", "refs/heads/main")
+        state = self.box.load()
+        state["repos"][0]["private"] = False
+        self.box.save(state)
+        self.assert_backup_kept_and_never_public(self.box.run())
+
+
+def _force(func, path, _exc):
+    # git marks object files read-only, which blocks rmtree on Windows
+    os.chmod(path, 0o700)
+    func(path)
+
+
+if __name__ == "__main__":
+    if "--against" in sys.argv:
+        i = sys.argv.index("--against")
+        TARGET = os.path.abspath(sys.argv[i + 1])
+        del sys.argv[i:i + 2]
+    unittest.main()
