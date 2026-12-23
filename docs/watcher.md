@@ -121,7 +121,8 @@ reading the screens again.
   permission dialog (`Do you want to proceed?`), the Codex command approval
   dialog, the two "context left" wordings, and every `OLD_CHILD` row shape. Treat
   those as unverified until a real capture is added to `fixtures/`.
-- Not yet run on Windows.
+- Run on the Windows desktop on 23 Dec 2026: the tests pass and a live read-only
+  run read all 12 panes on that host.
 
 ## PR 2: the phone ping
 
@@ -343,10 +344,48 @@ still exits 2.
 - The idle-prompt reader is proven on the Claude Code and Codex fixtures in
   `fixtures/` only. Not yet run on Windows.
 
+## The Codex watcher (ORD-2248)
+
+`scripts/watcher/watch` is the loop. What Codex may do is in `roles/watcher.md`.
+
+```sh
+python scripts/watcher/watch --until 07:00 --lead <lead handle> --from <sender handle>
+python scripts/watcher/test_watch.py
+```
+
+Run it in its own tab from the repo root. Handles come from
+`orca terminal list --json`. `--until` takes `HH:MM` (the next time the clock
+shows it) or `YYYY-MM-DDTHH:MM`, at most 24 hours ahead. It stops by itself
+then; Ctrl-C stops it sooner. Nothing starts it for you.
+
+| When | What happens |
+|---|---|
+| Every 5 minutes | `detect` runs, with the approval limit at 4 minutes. No model call |
+| A flag, or a tab that cannot be read | One Codex turn for that tab, at most 3 a look. The same catch again only after an hour |
+| At start, then hourly | One Codex turn reads the board and sets the last-looked time on ORD-2248 |
+| Board finding | A second turn writes the line. Each finding once per run |
+
+The script, not Codex, applies the board rules: a Claimed or Doing row with no
+edit for over an hour, one pull request on two rows, and an Open row for this
+machine while the lead is seen idle. So a tab problem is caught within two
+looks, and a board problem at the next board check, up to an hour later.
+
+Without `--lead` the lead is the one handle for the role in
+`standing-panes.json`, and with neither, idle is never judged. Without `--from`
+no wake line is ever sent.
+
+A Codex turn runs `codex exec` in a read-only sandbox with the shell, apps,
+plugins, browser, computer use, sub-agents and every tool server but `notion`
+switched off. The one-row-line limits on Notion writes are the role file's
+words only; nothing in code enforces them.
+
+Not yet proven: the loop against live tabs, a Notion write from a `codex exec`
+turn, a real wake line, and a real Claude Code permission or Codex approval
+screen.
+
 ## What comes next
 
-- **The scheduler.** Run `notify --send` every 2 to 5 minutes on the Mac and the
-  Windows desktop. `nudge --send` joins it only after a first supervised send.
+- **The phone ping.** `notify --send` is separate and is not run by `watch`.
 
 ## Dropped grades (ORD-2013 C)
 
