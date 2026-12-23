@@ -13,14 +13,15 @@ is read by zao-merge-ready and zao-merge themselves, so the tools cannot disagre
 A PR is READY only when every line below is true. Anything missing, malformed or unreadable
 skips it, and every reason is printed.
   open         not a draft, no HOLD/WIP/DO NOT MERGE title, no hold label, no hold, "Waits on"
-               or "Depends on" line in the text, no hold in a comment, no GitHub review asking for changes
+               or "Depends on" line in the text, no hold in a comment or in the text of a review, no GitHub
+               review asking for changes
   hold list    not in ~/.zao/ready-hold.txt. A missing file or a line that is not OWNER/REPO#N
                stops the whole merge, so a hold is never silently dropped
   verdict      newest verdict is the exact form, CLEAN, at the full current head, no grader has given
                any other word at that head, nor NEEDS_WORK, FAIL or BLOCK after that CLEAN with no head
   independent  the PR names "Author lane:", the verdict names "Grading lane:", and they differ
   two grades   a code change needs CLEAN from Codex and from Claude; docs-only and tests-only (.md, docs/,
-               *-test) need one, unless they touch auth, money, onchain or Respect
+               *-test) need one, from Codex or from Claude, unless they touch auth, money, onchain or Respect
   checker      a PR that names an order (title, body or branch) carries "Checker: <name>". Zaal's own acceptance is his y.
                Any other checker comments: Checker acceptance (<name>), head <40 hex>: **ACCEPTED**
   checks       every check finished and passed. A repo with no workflows shows NO CI
@@ -54,7 +55,7 @@ import verdict_parser as vp  # noqa: E402
 OWNERS = ("bettercallzaal", "ZAODEVZ")
 SEARCH_LIMIT = 1000
 PR_FIELDS = ("number,title,url,state,isDraft,headRefOid,mergeable,mergeStateStatus,"
-             "labels,body,headRefName,latestReviews,statusCheckRollup,files,changedFiles")
+             "labels,body,headRefName,latestReviews,reviews,statusCheckRollup,files,changedFiles")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 # Holds are read loosely: a false hit costs one skip with its reason, a miss merges a held PR.
 # No pattern knows every wording, so the hold list stays the sure way to hold a PR.
@@ -88,8 +89,11 @@ _ACCEPT = re.compile(r"^Checker acceptance \(([^)\n]+)\), head ([0-9a-f]{40}): \
 _CLEAN = re.compile(r"^Seat evaluator (?:re-)?verdict(?: \([^\n]*\))?, head ([0-9a-f]{40}): \*\*CLEAN\*\*[ .]*$")
 _NOBODY = ("", "none", "unknown", "tbd", "n/a", "na", "?")
 _NEG = re.compile(r"\b(?:NEEDS[_ -]WORK|CHANGES[_ -](?:NEEDED|REQUESTED))\b", re.I)
+_BAD = r"(?:fail(?:ed|s)?|block(?:ed)?)"
+# FAIL or BLOCK counts after a verdict word ("Re-grade: BLOCKED") or in bold, not as a word in a sentence.
 _NEG_LINE = re.compile(r"^\W*(?:verdict\W*)?" + _NEG.pattern +
-                       r"|^\W*(?:seat evaluator (?:re-)?verdict\b[^\n]*?:|verdict\b)\W*(?:fail(?:ed)?|block(?:ed)?)\b", re.I)
+                       r"|^[^\n:]*?\b(?:verdict|re ?grade|re-grade|grade|re-?review|result)\b(?:[^\n]*?:)?\W*" + _BAD + r"\b"
+                       r"|^[^\n]*?\*\*(?:\W*" + _BAD + r"[ .!]*\*\*|\W*(?-i:FAIL(?:ED|S)?|BLOCK(?:ED)?)\b)", re.I)
 _HEX = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 # The model is the first word in the verdict's parenthesis (laws.md, two grades).
 _FIRST_WORD = re.compile(r"^Seat evaluator (?:re-)?verdict \(\W*([A-Za-z]+)")
@@ -366,6 +370,10 @@ def evaluate(gh, gate, ready, repo, number, holds):
         said = held_by_comment(head, comments)
         if said:
             why.append("held by a comment: %s" % said[:60])
+        reviews = [((r.get("author") or {}).get("login"), r.get("body") or "") for r in pr.get("reviews") or []]
+        said = held_by_comment(head, reviews)
+        if said:
+            why.append("held by a review: %s" % said[:60])
         word, detail = ready.judge(gate, head, comments)
         negative = needs_work_at(gate, head, comments)
         if negative:
@@ -398,6 +406,8 @@ def evaluate(gh, gate, ready, repo, number, holds):
                 what = "auth, money or Respect change (%s)" % hit[:50] if hit else "code change (%s)" % code_file[:50]
                 why.append("%s needs CLEAN from two models, Codex and Claude, has %s"
                            % (what, ", ".join(sorted(models)) or "none named"))
+            elif not models:
+                why.append("a docs or tests change needs an independent CLEAN from Codex or Claude, has none")
             row["grader"] += " (%s)" % "+".join(sorted(models)) if models else ""
 
         ok, row["checker"] = check_checker(gate, pr, head, comments)

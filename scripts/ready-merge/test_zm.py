@@ -453,6 +453,38 @@ class SecurityFindings(Base):
                 self.zm(FakeGitHub([pr(files=[{"path": path}])], {1: [claude]}))
                 self.assertEqual(len(self.runner.merges()), 1)
 
+    def test_docs_and_tests_need_a_clean_from_codex_or_claude(self):
+        for who in ("Gemini", "a second reader", "fresh-context subagent, Claude"):
+            for path in ("README.md", "bin/zao-merge-test"):
+                with self.subTest(who=who, path=path):
+                    self.skipped(FakeGitHub([pr(files=[{"path": path}])], {1: [verdict(who=who)]}), "Codex or Claude")
+        bare = (ME, "Seat evaluator verdict, head %s: **CLEAN**\n\nGrading lane: codex-w1\n" % H)
+        self.skipped(FakeGitHub([pr()], {1: [bare]}), "Codex or Claude")
+
+    def test_a_hold_in_the_text_of_a_review(self):
+        for state in ("COMMENTED", "APPROVED"):
+            for body in ("HOLD - do not merge", "Looks fine.\nPlease wait to merge"):
+                with self.subTest(state=state, body=body):
+                    review = {"author": {"login": "anyone"}, "state": state, "body": body}
+                    self.skipped(FakeGitHub([pr(reviews=[review])]), "held by a review")
+        self.zm(FakeGitHub([pr(reviews=[{"author": None, "state": "APPROVED", "body": ""}])]))
+        self.assertEqual(len(self.runner.merges()), 1)
+        self.assertIn("reviews", ZM.PR_FIELDS.split(","))
+
+    def test_a_later_fail_or_block_in_any_form(self):
+        for bad in ("Codex verdict: FAIL", "**FAIL**", "**Fail**", "Re-grade: BLOCKED", "Regrade: **BLOCK**",
+                    "Codex re-review: failed", "Result: **FAIL** - two blockers", "Looked again.\n\nThis is a **BLOCK**.",
+                    "Claude verdict at %s: BLOCKED" % H[:8], "Grade (Codex): FAILS"):
+            with self.subTest(bad=bad):
+                self.skipped(FakeGitHub([pr()], {1: [verdict(), (ME, bad)]}), "NEEDS_WORK at this head")
+
+    def test_control_fail_words_that_are_not_a_verdict(self):
+        for note in ("Red control: without the check, three tests fail.", "The build failed once and passed on a rerun.",
+                     "Codex verdict: FAIL at %s" % H2, "The **blocker** from last time is fixed.", "Blocked users page looks right."):
+            with self.subTest(note=note):
+                self.zm(FakeGitHub([pr()], {1: [("x", note), verdict()]} if "verdict" in note else {1: [verdict(), ("x", note)]}))
+                self.assertEqual(len(self.runner.merges()), 1)
+
 
 class Checks(Base):
     def test_anything_not_passed(self):
