@@ -36,6 +36,8 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - Two grades (Zaal, 13 Dec 2026, ORD-2389 item 2b): a code PR goes on Waiting on Zaal as READY only with two CLEAN verdicts at its live 40-character head, one Codex grade and one Claude grade. The Codex grade is a verdict on the seat form (`Seat evaluator verdict (...), head <40-hex>: **CLEAN**`, posted by bettercallzaal) whose parenthesis opens with `Codex`; the Claude grade is a verdict on that form whose parenthesis opens with Claude, Sonnet, Opus or Haiku. The model is always the first word: a form verdict whose first word is neither model is neither grade. This is exactly what `zao-merge` checks (zaal-dotfiles#1125); docs-only and tests-only PRs (only `.md`, `docs/` or `*-test` files) keep one CLEAN (Zaal, ORD-2389 2b), and Zaal still merges them (Zaal, 17 Dec 2026). Arrange the missing grade, never write the line with one.
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
 - Never wait on a prompt or a question. Take the reversible default, note it on the row, keep going.
+- Reads (onchain, gh, Notion counts) run as one plain command or a committed script such as `scripts/orec-read`. Never use a long one-liner with nested `$(...)` or date math: it trips the built-in checks, and the prompt then waits with nobody there (ORD-1949).
+- When a tool call is refused, write `BLOCKED: <exact message>` on the row at once, then carry on with the next permitted step. Never reshape or retry the refused call (ORD-1949).
 - Write only to your own rows. Never edit the Mac orchestrator's row; answer on yours or file a new one with Kind set.
 - Never force-push, never push to main.
 - Log your own mistakes and good catches in the Agentic Error Log.
