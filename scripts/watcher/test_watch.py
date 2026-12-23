@@ -156,6 +156,32 @@ class CatchTests(Base):
             self.looks(w, 1)
         self.assertEqual(fake.events("tab"), [])
 
+    def test_a_tab_that_just_became_busy_does_not_inherit_its_idle_age(self):
+        above = ["\u273b said hello", "\u2500" * 40, "\u276f", "\u2500" * 40]
+        fake = Fake({LEAD: BUSY, WORK: above + ["  ctx 20%"]})
+        w = fake.watcher(self.state)
+        self.looks(w, 2)
+        fake.screens[WORK] = above + ["  esc to interrupt"]     # only the footer moved
+        self.looks(w, 1)
+        self.assertEqual(fake.events("tab"), [])
+        self.looks(w, 1)                                        # busy and unchanged for one look
+        self.assertEqual(len(fake.events("tab")), 1)
+        self.assertIn("not changed for 5 minutes", fake.events("tab")[0])
+
+    def test_a_reread_that_turns_busy_is_not_frozen(self):
+        fake = Fake({LEAD: BUSY, WORK: IDLE})
+        reads, run = [], fake.run
+
+        def then_busy(argv, timeout):
+            if argv[1:3] == ["terminal", "read"] and WORK in argv:
+                reads.append(fake.now)
+                # a second read inside one look finds a turn that has just started
+                fake.screens[WORK] = BUSY[:] if reads.count(fake.now) > 1 else IDLE
+            return run(argv, timeout)
+        fake.run = then_busy
+        self.looks(fake.watcher(self.state), 3)
+        self.assertEqual(fake.events("tab"), [])
+
     def test_second_different_permission_prompt_is_not_dropped(self):
         def dialog(command):
             return [" Bash command", "   " + command, " Do you want to proceed?", " \u276f 1. Yes", "   2. No"]
@@ -376,16 +402,20 @@ class CodexCommandTests(unittest.TestCase):
         self.assertEqual(asked, [False, True])
 
 
-def event(status, line="L", tool="notion-update-page", error=None):
+def event(status, line="L", tool="notion-update-page", error=None, page=W.HOME_PAGE, field="Result",
+          command="update_properties"):
     """The shape `codex exec --json` 0.178.0 printed for an MCP call."""
     return json.dumps({"type": "item.completed", "item": {
-        "type": "mcp_tool_call", "server": "notion", "tool": tool, "arguments": {"Result": "old\n" + line},
+        "type": "mcp_tool_call", "server": "notion", "tool": tool,
+        "arguments": {"page_id": page, "command": command, "properties": {field: "old\n" + line}},
         "error": {"message": error} if error else None, "status": status}})
 
 
 class WriteRecordTests(unittest.TestCase):
+    LINE = "[watcher, Desktop] tab t could not be read"
+
     def test_only_a_completed_update_with_the_line_counts_as_written(self):
-        line = "[watcher, Desktop] tab t could not be read"
+        line = self.LINE
         self.assertEqual(W.write_failure(event("completed", line), line), "")
         self.assertEqual(W.write_failure(event("completed", line.replace("[", "\\[")), line), "")
         refused = "MCP tool call requires approval, but approval policy is never"
@@ -394,6 +424,17 @@ class WriteRecordTests(unittest.TestCase):
                        event("completed", line, tool="notion-fetch"), "", "not json\n[1]",
                        '{"type":"item.completed","item":{"type":"agent_message","text":"Written."}}'):
             self.assertNotEqual(W.write_failure(events, line), "", events)
+
+    def test_the_line_must_go_to_the_result_of_the_home_page(self):
+        line, page = self.LINE, W.HOME_PAGE
+        dashed = "-".join((page[:8], page[8:12], page[12:16], page[16:20], page[20:]))
+        for same in (dashed, "https://app.notion.com/p/%s?pvs=204" % page):
+            self.assertEqual(W.write_failure(event("completed", line, page=same), line), "", same)
+        for events in (event("completed", line, field="Order"),
+                       event("completed", line, page="0" * 32),
+                       event("completed", line, page="https://app.notion.com/p/%s?from=%s" % ("0" * 32, page)),
+                       event("completed", line, command="insert_content")):
+            self.assertIn("without the line in ORD-2248's Result", W.write_failure(events, line), events)
 
 
 class NotionWriteTests(Base):
@@ -490,6 +531,18 @@ class PromptIdentityTests(Base):
             fake.screens[WORK] = self.dialog("timeout %s make test" % seconds)
             self.looks(w, 2)
         self.assertEqual(len(fake.events("tab")), 3)
+
+    def test_a_changed_target_far_above_the_menu_is_a_different_prompt(self):
+        def tall(target):
+            shared = ["   shared setting %d" % n for n in range(23)]
+            return [" Bash command", "   rm -r " + target] + shared + PROMPT[1:]
+        fake = Fake({LEAD: BUSY, WORK: tall("build")})
+        w = fake.watcher(self.state)
+        self.looks(w, 2)                                        # A A
+        fake.screens[WORK] = tall("src")
+        self.looks(w, 2)                                        # B B
+        self.assertEqual(len(fake.events("tab")), 2)
+        self.assertIn("rm -r src", fake.events("tab")[1])
 
     def test_a_moving_spinner_or_cursor_is_the_same_prompt(self):
         first = self.dialog("make test", "1m 1s")

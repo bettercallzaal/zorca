@@ -368,8 +368,9 @@ then; Ctrl-C stops it sooner. Nothing starts it for you.
 Codex turns run beside the looks, so a long turn does not delay the next one.
 
 **Tabs are caught within two looks.** A frozen busy tab is one whose bottom
-lines still offer `esc to interrupt` while the screen above the status line has
-not changed since the last look. `NO_OUTPUT` never starts a turn, so an idle or
+lines offer `esc to interrupt` on two looks while the screen above the status
+line has not changed between them. Time it sat idle on that screen does not
+count. `NO_OUTPUT` never starts a turn, so an idle or
 finished tab is quiet. The cost: a hung shell, or a dialog the matchers do not
 know, with no busy hint on screen, is not caught.
 
@@ -407,8 +408,9 @@ the pane handle, order numbers and pull request names. Screen text, tab titles,
 row text and model words are not put in it. The write turn is given that line
 and the row, and nothing from a screen.
 
-A write counts only when Codex's own record shows a completed update-page call
-carrying the line. Otherwise the watcher prints and logs `NOT WRITTEN` with the
+A write counts only when Codex's own record shows a completed
+`update_properties` call on the ORD-2248 page with the line in its `Result`
+property. Otherwise the watcher prints and logs `NOT WRITTEN` with the
 reason. The finding is not counted as told and is tried again: a tab at the next
 look (after 3 failures it rests an hour), a board finding at the next board
 read, the last-looked time at the next board read.
@@ -435,8 +437,10 @@ newer Codex can add tools, so check the list again after an upgrade.
 any page the Notion account can edit. "One line, this field, this row" is the
 role file's words. The write turn also has to read ORD-2248 to keep what the
 field holds, and that row holds text other agents wrote, so text on that row
-reaches a turn that can write. The script checks that the line went in, not
-that nothing else changed. The board read turn reads rows other agents wrote;
+reaches a turn that can write. The script checks that the line was sent to that
+row's `Result`. It does not check that the old text of the field was kept, that
+the same call changed no other property, or that no other call changed another
+page. The board read turn reads rows other agents wrote;
 it has no write tool.
 
 Checked with the real Codex 0.178.0, a fake model and a fake Notion server on

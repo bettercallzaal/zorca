@@ -79,6 +79,7 @@ APPROVAL_MIN = 4
 AGENTS = {"coordinator": "Desktop coordinator", "orchestrator": "Orca orchestrator"}
 MACHINES = {"coordinator": "Desktop", "orchestrator": "Mac"}
 HOME_ROW = "ORD-2248"   # the only row a write turn is ever pointed at
+HOME_PAGE = "435074f5adac81e28b95efd3c807a689"      # that row's page
 LOG_NAME = "watch-log.txt"
 BOARD = "collection://41f074f5-adac-813b-98fe-000b6b8e7180"
 
@@ -266,10 +267,22 @@ def codex_turn(codex, prompt, schema, timeout, extra=()):
     return doc if isinstance(doc, dict) else None
 
 
+def _in_result(args, line):
+    """Did this update-page call set the Result property of HOME_PAGE to text
+    holding `line`? The page may be an id or a URL, with or without dashes."""
+    if not isinstance(args, dict) or args.get("command") != "update_properties":
+        return False
+    page = re.split(r"[?#]", str(args.get("page_id") or ""))[0].rstrip("/").replace("-", "").lower()
+    props = args.get("properties")
+    result = props.get("Result") if isinstance(props, dict) else None
+    return (page.endswith(HOME_PAGE) and isinstance(result, str)
+            and line.replace("\\", "") in result.replace("\\", ""))
+
+
 def write_failure(events, line):
-    """Pure. `codex exec --json` output -> "" when a Notion update carrying
-    `line` completed, else why it cannot be counted as written. Codex's record
-    of the call decides, never what the model says."""
+    """Pure. `codex exec --json` output -> "" when an update of HOME_ROW's Result
+    carrying `line` completed, else why it cannot be counted as written. Codex's
+    record of the call decides, never what the model says."""
     why = "the turn made no update-page call"
     for raw in (events or "").splitlines():
         try:
@@ -279,10 +292,9 @@ def write_failure(events, line):
         except (ValueError, AttributeError):
             continue
         if item.get("status") == "completed" and not item.get("error"):
-            sent = json.dumps(item.get("arguments"), ensure_ascii=False).replace("\\", "")
-            if line.replace("\\", "") in sent:
+            if _in_result(item.get("arguments"), line):
                 return ""
-            why = "an update-page call went through without the line in it"
+            why = "an update-page call went through without the line in %s's Result" % HOME_ROW
         elif item.get("status") != "in_progress":
             err = item.get("error")
             err = err.get("message") if isinstance(err, dict) else err
@@ -343,10 +355,10 @@ _CURSOR = re.compile(r"^[\u276f\u203a>]\s*(?=\d\.\s)")
 
 def prompt_hash(lines):
     """Tells one prompt from another, the command shown above the question
-    included, with its arguments ("timeout 5s" is not "timeout 2h"). Timers are
+    included however far up the screen it sits, with its arguments ("timeout 5s" is not "timeout 2h"). Timers are
     dropped only from the footer under the menu. detect's own signature is the
     question and options, which two different permission dialogs can share."""
-    text = [l.strip() for l in D._trim(lines) if l.strip() and not _SPINNER.match(l)][-D.PROMPT_WINDOW:]
+    text = [l.strip() for l in D._trim(lines) if l.strip() and not _SPINNER.match(l)]
     last = max((i for i, l in enumerate(text) if _OPTION_LINE.match(l)), default=len(text))
     text = [_CURSOR.sub("", l) if i <= last else _TICKING.sub("", l) for i, l in enumerate(text)]
     return hashlib.sha256("\n".join(text).encode("utf-8")).hexdigest()[:12]
@@ -371,6 +383,8 @@ class Watcher:
         self.reported = {}          # catch key -> when Codex was last told
         self.failed = {}            # catch key -> (failures, not before)
         self.next_board = 0
+        self.screens = {}           # pane id -> screen the detector read at this look
+        self.busy = {}              # pane id -> (screen hash, first seen busy with it)
 
     def say(self, text):
         self.out.write("%s watch: %s\n" % (
@@ -456,11 +470,21 @@ class Watcher:
     # -- looks
 
     def look(self):
-        """One detector run. -> its JSON document."""
-        out = io.StringIO()
+        """One detector run. -> its JSON document. Keeps the screens it read."""
+        out, self.screens = io.StringIO(), {}
+
+        def run(argv, timeout):
+            rc, text = self.run(argv, timeout)
+            if argv[1:3] == ["terminal", "read"] and rc == 0:
+                with contextlib.suppress(D.CannotRun):
+                    lines, source = D.parse_screen(text)
+                    if source == "screen":
+                        self.screens[argv[argv.index("--terminal") + 1]] = lines
+            return rc, text
+
         D.main(["--state", os.path.join(self.state_dir, "watch-detect-state.json"),
                 "--approval-min", str(APPROVAL_MIN), "--orca", self.orca],
-               run=self.run, which=lambda name: name, now=self.clock, out=out)
+               run=run, which=lambda name: name, now=self.clock, out=out)
         return json.loads(out.getvalue())
 
     def screen(self, pane_id):
@@ -476,7 +500,7 @@ class Watcher:
 
     def found(self, doc):
         """[(pane id or None, key, sentence)] for everything wrong at this look."""
-        found = []
+        found, busy = [], {}
         for f in doc["flags"]:
             if f["flag"] == "NO_OUTPUT":        # idle and finished tabs sit still; FROZEN is below
                 continue
@@ -489,13 +513,20 @@ class Watcher:
             if not p["read"]:
                 found.append((p["pane_id"], "READ|%s" % p["pane_id"], "the detector could not read this tab"))
                 continue
-            if (p.get("unchanged_min") or 0) < APPROVAL_MIN:
+            # The age counts only looks that saw it busy: time spent idle on the
+            # same screen is not time spent frozen.
+            lines = self.screens.get(p["pane_id"])
+            if lines is None or not looks_busy(lines):
                 continue
-            lines = self.screen(p["pane_id"])[0]
-            if lines is not None and looks_busy(lines):
-                found.append((p["pane_id"], "FROZEN|%s|%s" % (p["pane_id"], D.screen_hash(lines)),
+            seen, since = D.screen_hash(lines), self.clock()
+            if self.busy.get(p["pane_id"], ("",))[0] == seen:
+                since = self.busy[p["pane_id"]][1]
+            busy[p["pane_id"]] = (seen, since)
+            if self.clock() - since >= APPROVAL_MIN * 60:
+                found.append((p["pane_id"], "FROZEN|%s|%s" % (p["pane_id"], seen),
                               "FROZEN says it is working, but the screen has not changed for %g minutes"
-                              % p["unchanged_min"]))
+                              % round((self.clock() - since) / 60.0, 1)))
+        self.busy = busy
         if doc["status"] == "unknown" and all(p["read"] for p in doc["panes"]):
             found.append((None, "READ|-", "the detector failed: %s" % "; ".join(doc["errors"])[:300]))
         return found
