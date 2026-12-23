@@ -55,6 +55,12 @@ class Classify(unittest.TestCase):
         for t in ("Mac orchestrator hourly tick ORD-9", "Idle watchdog ORD-9", "grader, Codex (Mac)"):
             self.assertIsNone(PG.classify(pane(title=t, last_min=99), IDLE, NOW, {9})[0], t)
 
+    def test_the_two_leads_are_protected_by_their_new_names(self):
+        for t in ("Mac: LEAD", "Desktop: LEAD", "\u2733 Mac: LEAD", "Mac: LEAD, ORD-9"):
+            self.assertIsNone(PG.classify(pane(title=t, last_min=99), IDLE, NOW, {9})[0], t)
+        for t in ("Mac: lead form", "Mac: leads list", "Mac: find the lead"):
+            self.assertTrue(PG.classify(pane(title=t, last_min=99), IDLE, NOW, set())[0], t)
+
     def test_protected_roles_skip_the_exited_path_too(self):
         for t in ("grader, Codex (Mac)", "Mac orchestrator hourly tick", "Idle watchdog", "Stall watchdog, 10 min"):
             self.assertIsNone(PG.classify(pane(title=t, agent=None, orphaned=True), EXITED, NOW, set())[0], t)

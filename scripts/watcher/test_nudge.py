@@ -442,14 +442,15 @@ class OnlyATickLineFromTheAllowlist(Harness):
                             ("Mac orchestrator schedules and ORD-1776 resume", "orchestrator"),
                             ("coordinator", "coordinator"), ("coordinator (PC)", "coordinator"),
                             ("coordinator (Desktop)", "coordinator"), ("Desktop coordinator", "coordinator"),
-                            ("desktop Coordinator board cleanup", "coordinator")):
+                            ("desktop Coordinator board cleanup", "coordinator"),
+                            ("Mac: LEAD", "orchestrator"), ("Desktop: LEAD", "coordinator")):
             self.assertEqual(G.role_for(title, G.TITLE_ROLES, G.TITLE_STARTS), role, title)
         self.assertEqual(set(G.TITLE_ROLES.values()), set(G.ROLE_FILES))
         self.assertEqual(G.TITLE_STARTS, (("mac orchestrator", "orchestrator"), ("desktop coordinator", "coordinator")))
 
     def test_a_role_word_in_the_middle_of_a_worker_title_does_not_match(self):
         for title in ("grader for orchestrator", "grader for Mac orchestrator", "ORD-1 fix for Desktop coordinator",
-                      "Send task status | orchestrator3"):
+                      "Send task status | orchestrator3", "Mac: leads list", "Mac: LEAD notes"):
             self.assertIsNone(G.role_for(title, G.TITLE_ROLES, G.TITLE_STARTS), title)
 
     def test_the_live_mac_orchestrator_title_is_nudged(self):

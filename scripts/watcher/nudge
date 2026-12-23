@@ -106,6 +106,8 @@ TITLE_ROLES = {
     "coordinator": "coordinator",
     "coordinator (pc)": "coordinator",
     "coordinator (desktop)": "coordinator",
+    "mac: lead": "orchestrator",       # the two leads' tab names since ORD-2550
+    "desktop: lead": "coordinator",
 }
 TITLE_STARTS = (
     ("mac orchestrator", "orchestrator"),

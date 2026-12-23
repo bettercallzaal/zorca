@@ -85,11 +85,11 @@ Zaal tells panes apart by name. On 23 Dec a Mac tab was called "ORD-2525 Desktop
 
 ### A paste for the other machine
 
-Every paste starts with its machine, like `FOR THE DESKTOP:` or `FOR THE MAC:`. This is the Desktop. If a paste is marked for the Mac, or it is clearly a job only the Mac can do, do not start any of it. Answer with this one line and nothing else:
+Every paste starts with its machine, like `FOR THE DESKTOP:` or `FOR THE MAC:`. This is the Desktop. If a paste is marked for the Mac, do not start any of it. Answer with this one line and nothing else:
 
 > This is the Desktop. Paste it in Mac: LEAD.
 
-A paste with no machine on it that fits this machine is yours. A job from Zaal that says to message or check the Mac is still yours: the test is which machine he is talking to, not whether the other one is mentioned.
+A paste with no machine on it is yours. If it needs something only the Mac has, ask in one line which machine it is for before you start. A job from Zaal that says to message or check the Mac is still yours: the test is which machine he is talking to, not whether the other one is mentioned.
 
 ## Standing go list (ORD-2169, Zaal's go, Fri 11 Dec 2026)
 
