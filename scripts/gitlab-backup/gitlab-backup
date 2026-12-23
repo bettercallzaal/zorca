@@ -4,7 +4,9 @@
 # Usage: gitlab-backup [--dry-run]   (dry-run lists the repos and touches nothing)
 # Needs: gh (logged in), git, curl, jq.
 # Git LFS: NOT mirrored. A mirror push carries git history only; LFS objects need a separate "git lfs push --all". Known gap.
-# Exit: 0 all mirrored, 1 some repo or repo list failed (summary still printed), 2 cannot run (no token, or the GitLab group is unreadable).
+# A repo with no branches, or one that is not the repo the local copy was cloned from, is FAILED and left as it is.
+# One real run at a time: the lock is the folder $WORK/.lock. A run killed hard can leave it behind; remove it by hand.
+# Exit: 0 all mirrored, 1 some repo or repo list failed (summary still printed), 2 cannot run (lock held, no token, or the GitLab group is unreadable).
 set -uo pipefail
 DRY=0; [ "${1:-}" = "--dry-run" ] && DRY=1
 GROUP_PATH="${GITLAB_GROUP:-zao-creatorz}"   # confirm the group path slug on first run; display name is ZAO CreatorZ
@@ -17,20 +19,22 @@ api() { # api METHOD PATH [curl args]; token goes in via a stdin config, never a
 }
 if [ "$DRY" = 0 ]; then
   mkdir -p "$WORK"   # only a real run touches disk; --dry-run creates nothing
+  mkdir "$WORK/.lock" 2>/dev/null || { echo "UNKNOWN: lock $WORK/.lock is held or cannot be made; if no other run is going, remove it" >&2; exit 2; }
+  trap 'rmdir "$WORK/.lock"' EXIT
   TOKEN="$(security find-generic-password -s gitlab-backup-token -w 2>/dev/null || true)"
   [ -n "$TOKEN" ] || { echo "UNKNOWN: no gitlab-backup-token in keychain; Zaal must add it" >&2; exit 2; }
   GID="$(api GET "groups/$(jq -rn --arg p "$GROUP_PATH" '$p|@uri')" | jq -r .id)" || GID=""
   [ -n "$GID" ] && [ "$GID" != null ] || { echo "UNKNOWN: GitLab group $GROUP_PATH not readable with this token" >&2; exit 2; }
 fi
 for org in "${ORGS[@]}"; do
-  list="$(gh repo list "$org" --limit 1000 --json name,isPrivate -q '.[] | [.name,(.isPrivate|tostring)] | @tsv')" \
+  list="$(gh repo list "$org" --limit 1000 --json name,isPrivate,id -q '.[] | [.name,(.isPrivate|tostring),.id] | @tsv')" \
     || { echo "UNKNOWN: gh repo list $org failed; list may be cut short" >&2; fail=$((fail+1)); continue; }
   # fd 0 is the repo list: every gh/git command in this loop takes </dev/null so it cannot swallow the rest of it
-  while IFS=$'\t' read -r name priv; do
+  while IFS=$'\t' read -r name priv id; do
     [ -n "$name" ] || continue
     total=$((total+1))
     if [ "$DRY" = 1 ]; then echo "would mirror $org/$name private=$priv"; continue; fi
-    vis=$([ "$priv" = true ] && echo private || echo public)
+    vis=$([ "$priv" = false ] && echo public || echo private)   # private unless GitHub clearly says otherwise
     slug="$org-$name"
     # create the project if missing, then set visibility every run so a repo made private later is private on GitLab too
     api POST projects --data-urlencode "name=$slug" --data-urlencode "path=$slug" --data "namespace_id=$GID&visibility=$vis" >/dev/null 2>&1 || true
@@ -41,6 +45,14 @@ for org in "${ORGS[@]}"; do
     if [ -d "$d" ]; then
       # must be a bare repo itself; a plain folder would make git act on a parent repo
       [ "$(git -C "$d" rev-parse --git-dir </dev/null 2>/dev/null)" = . ] || { fail=$((fail+1)); echo "FAILED $slug (folder is not a git mirror: $d)" >&2; continue; }
+      # check before fetching: --prune would copy an emptied or replaced repo over the backup
+      case "$(git -C "$d" config --get remote.origin.url </dev/null | tr '[:upper:]' '[:lower:]')" in
+        *github.com[:/]"$(printf '%s' "$org/$name" | tr '[:upper:]' '[:lower:]')"|*github.com[:/]"$(printf '%s' "$org/$name" | tr '[:upper:]' '[:lower:]')".git) ;;
+        *) fail=$((fail+1)); echo "FAILED $slug (origin is not $org/$name: $d)" >&2; continue ;;
+      esac
+      [ "$(git -C "$d" config --get zao.repoid </dev/null)" = "$id" ] || { fail=$((fail+1)); echo "FAILED $slug (not the repo this copy was cloned from, or no id recorded: $d)" >&2; continue; }
+      heads="$(git -C "$d" ls-remote --heads origin </dev/null 2>/dev/null)" || { fail=$((fail+1)); echo "FAILED $slug (fetch)" >&2; continue; }
+      [ -n "$heads" ] || { fail=$((fail+1)); echo "FAILED $slug (GitHub repo has no branches; backup kept)" >&2; continue; }
       git -C "$d" remote update --prune </dev/null >/dev/null 2>&1 || { fail=$((fail+1)); echo "FAILED $slug (fetch)" >&2; continue; }
     elif [ -e "$d" ] || [ -L "$d" ]; then
       # exists but is not a directory: never clone over it, never delete it
@@ -48,7 +60,9 @@ for org in "${ORGS[@]}"; do
     else
       # $d did not exist before this clone, so a leftover partial dir is ours to remove
       gh repo clone "$org/$name" "$d" -- --mirror </dev/null >/dev/null 2>&1 || { rm -rf "$d"; fail=$((fail+1)); echo "FAILED $slug (clone)" >&2; continue; }
+      git -C "$d" config zao.repoid "$id" </dev/null || { fail=$((fail+1)); echo "FAILED $slug (record id)" >&2; continue; }
     fi
+    [ -n "$(git -C "$d" for-each-ref --count=1 refs/heads </dev/null)" ] || { fail=$((fail+1)); echo "FAILED $slug (local copy has no branches)" >&2; continue; }
     # token via environment config, not argv, so ps cannot show it
     # git over HTTPS uses HTTP Basic (username oauth2, token as password), built in-process
     basic="$(printf 'oauth2:%s' "$TOKEN" | base64 | tr -d '\n')"
