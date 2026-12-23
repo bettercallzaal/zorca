@@ -894,9 +894,13 @@ function renderAll(){{
   const circ = 2 * Math.PI * 34;
   const offset = circ * (1 - Math.min(100, wk) / 100);
   const ringCol = wk >= 80 ? "var(--bad)" : (wk >= 55 ? "var(--warn)" : "var(--ok)");
+  // Desktop mode: an unreachable machine is not zero panes, so the totals are partial.
+  const macDown = s.local === "desktop" && !s.mac.reachable;
+  const partial = s.local === "desktop" && !(s.mac.reachable && s.desktop.reachable);
+  const partialNote = partial ? " (partial)" : "";
   const fleetHeadline = s.total_working > 0
-    ? `${{s.total_working}} agent${{s.total_working > 1 ? 's' : ''}} actively working`
-    : `Fleet standing by (all panes idle)`;
+    ? `${{s.total_working}} agent${{s.total_working > 1 ? 's' : ''}} actively working${{partialNote}}`
+    : (partial ? `No working panes seen (partial)` : `Fleet standing by (all panes idle)`);
   document.getElementById("heroCard").innerHTML = `
     <div class="ring-wrap">
       <svg viewBox="0 0 80 80">
@@ -908,7 +912,7 @@ function renderAll(){{
     </div>
     <div class="hero-info">
       <h2>${{fleetHeadline}}</h2>
-      <div class="sub">Mac: ${{s.mac.panes.length}} panes (${{s.mac.working_count}} working) · Desktop: ${{s.desktop.reachable ? s.desktop.panes.length + ' panes (' + s.desktop.working_count + ' working)' : 'offline'}}</div>
+      <div class="sub">Mac: ${{macDown ? 'offline' : s.mac.panes.length + ' panes (' + s.mac.working_count + ' working)'}} · Desktop: ${{s.desktop.reachable ? s.desktop.panes.length + ' panes (' + s.desktop.working_count + ' working)' : 'offline'}}</div>
       <div class="hero-meta">
         <span class="pill ${{sys.zoe === 'active' ? 'ok' : 'bad'}}">ZOE: ${{esc(sys.zoe)}}</span>
         <span class="pill acc">${{prs.ready.length}} ready to merge</span>
@@ -922,7 +926,7 @@ function renderAll(){{
   const ssdCol = (ssd.avail_gb !== null && ssd.avail_gb < 50) ? "var(--warn)" : "var(--ok)";
   document.getElementById("kpiGrid").innerHTML = `
     <div class="kpi" onclick="setTab('prs')" style="cursor:pointer"><div class="lab">Ready to Merge</div><div class="val" style="color:var(--ok)">${{prs.ready.length}}<span class="mini">of ${{esc(prs.total_open)}} open</span></div></div>
-    <div class="kpi" onclick="setTab('agents')" style="cursor:pointer"><div class="lab">Active Panes</div><div class="val">${{s.mac.panes.length + s.desktop.panes.length}}<span class="mini">${{s.total_working}} busy</span></div></div>
+    <div class="kpi" onclick="setTab('agents')" style="cursor:pointer"><div class="lab">Active Panes</div><div class="val">${{s.mac.panes.length + s.desktop.panes.length}}<span class="mini">${{s.total_working}} busy${{partial ? ', partial' : ''}}</span></div></div>
     <div class="kpi"><div class="lab">${{localName}} SSD Free</div><div class="val">${{esc(ssd.avail || '?')}}<span class="mini">of ${{esc(ssd.size || '?')}}</span></div><div class="bar"><i style="width:${{usedPct}}%;background:${{ssdCol}}"></i></div></div>
     <div class="kpi" onclick="setTab('inbox')" style="cursor:pointer"><div class="lab">Auto-Orders</div><div class="val">${{ao.inbox.length}}<span class="mini">${{ao.done.length}} done</span></div></div>`;
 

@@ -9,6 +9,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -164,6 +166,52 @@ class TailscaleDashboardTests(unittest.TestCase):
         self.assertNotIn(">Mac load ", page)
         self.assertIn("${localName} SSD Free", page)
         self.assertIn("${localName} load ", page)
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the page script")
+    def test_desktop_page_says_mac_offline_and_marks_totals_partial(self):
+        def page_text(local, down):
+            def runner(args, env=None, timeout=12):
+                if "terminal" in args and "list" in args:
+                    target = (env or {}).get("ORCA_ENVIRONMENT") or local
+                    if target in down:
+                        return 1, "", target + " offline"
+                    return 0, json.dumps({"result": {"terminals": []}}), ""
+                return 1, "", "unhandled"
+
+            with tempfile.TemporaryDirectory() as home:
+                with mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}):
+                    os.environ.pop("ORCA_ENVIRONMENT", None)
+                    cache = td.StateCache(enable_gh=False, run=runner, local=local)
+                    snap = cache.snapshot(sync_gh=False, now=datetime.datetime(2026, 12, 23, 12, 0, 0))
+            script = td.render_html(snap).split("<script>")[1].split("</script>")[0]
+            stub = """
+const els = {};
+const el = () => ({innerHTML: "", textContent: "", style: {}, classList: {add(){}, remove(){}, toggle(){}}});
+globalThis.document = {getElementById: id => els[id] || (els[id] = el()), querySelectorAll: () => []};
+globalThis.localStorage = {getItem: () => null, setItem(){}};
+globalThis.window = globalThis;
+globalThis.setInterval = () => 0;
+"""
+            dump = 'process.stdout.write(els.heroCard.innerHTML + els.kpiGrid.innerHTML);'
+            proc = subprocess.run([shutil.which("node"), "-"], input=stub + script + dump,
+                                  capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout
+
+        out = page_text("desktop", {"mac"})
+        self.assertIn("Mac: offline", out)
+        self.assertNotIn("Mac: 0 panes", out)
+        self.assertIn("No working panes seen (partial)", out)
+        self.assertIn("0 busy, partial", out)
+
+        out = page_text("desktop", set())
+        self.assertIn("Mac: 0 panes (0 working)", out)
+        self.assertNotIn("partial", out)
+
+        # The Mac view is left as it was.
+        out = page_text("mac", {"desktop"})
+        self.assertIn("Desktop: offline", out)
+        self.assertNotIn("partial", out)
 
     def test_run_cmd_decodes_child_output_as_utf8(self):
         code, out, _ = td.run_cmd([sys.executable, "-c",
