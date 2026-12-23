@@ -314,6 +314,34 @@ class Main(unittest.TestCase):
         self.assertIn("AMBIGUOUS     ORD-4  o/r#68 AMBIGUOUS", out)
         self.assertNotIn("1 CONFIRMED", out)
 
+    def test_confirmed_only_for_a_line_naming_exactly_one_pr(self):
+        # Seat NEEDS_WORK 8002259284: a line naming several PRs is never CONFIRMED.
+        answers = {"o/r#68": MERGED_OK, "o/r#69": MERGED_OK}
+        for text in (f"[PR 69]({PR2}) (tests) and [PR 68]({PR}) (fix) merged",
+                     f"{PR}; PRs 69 merged", f"{PR} waits, PR 69 merged<br />x", f"{PR} merged; #69 open",
+                     f"{PR} merged, see repo#69", f"{PR} merged, after pull request 69",
+                     f"{PR} and {PR2} merged", f"{PR} merged; PRs 68, 70 next"):
+            subprocess.run = gh_says(answers)
+            row = mcc.check([{"Order ID": "1", "Result": text}])[0]
+            self.assertNotIn("CONFIRMED", [c["verdict"] for c in row["claims"]], text)
+        # one PR, however often and however it is written
+        for text in (f"{PR} merged", f"[PR 68]({PR}) merged", f"[#68]({PR}) (o/r#68, PR#68, r#68) merged",
+                     f"{PR} merged<br />PR 69 is open"):
+            subprocess.run = gh_says(answers)
+            row = mcc.check([{"Order ID": "1", "Result": text}])[0]
+            self.assertEqual(row["verdict"], "CONFIRMED", text)
+
+    def test_one_pr_line_does_not_hide_a_later_line_naming_two(self):
+        subprocess.run = gh_says({"o/r#68": MERGED_OK})
+        for text in (f"{PR} merged<br />PR 69 and {PR} merged", f"PR 69 and {PR} merged<br />{PR} merged"):
+            row = mcc.check([{"Order ID": "1", "Result": text}])[0]
+            self.assertEqual(row["verdict"], "AMBIGUOUS", text)
+
+    def test_the_other_verdicts_stand_on_a_line_naming_two(self):
+        subprocess.run = gh_says({"o/r#68": OPEN, "o/r#69": MERGED_OK})
+        row = mcc.check([{"Order ID": "1", "Result": f"{PR} and {PR2} merged"}])[0]
+        self.assertEqual([c["verdict"] for c in row["claims"]], ["NOT-MERGED", "AMBIGUOUS"])
+
     def test_gh_stderr_is_trimmed_to_its_first_line(self):
         subprocess.run = gh_says({"o/r#68": ("err", "first line\nsecond line with more")})
         state, how = mcc.gh_pr("o/r", 68, 1)

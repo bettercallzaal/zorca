@@ -42,12 +42,19 @@ it), that sha must begin the PR's head sha or its merge commit sha.
 If it names a branch ("merged into main", "merged to master", "into `x`", or a
 name with "/", "-" or "_"), that must be the branch the PR was merged into.
 
+ONE PR PER LINE. CONFIRMED is said only for a line that names exactly one PR,
+counting pull links, "#69", "repo#69", "PR 69" and "pull request 69" ("PRs 69"
+is always more than one). On a line naming more, a claim that would be CONFIRMED
+is AMBIGUOUS; the other verdicts stand. A number written with no such marker
+("68 (fix), 69 (tests)") is not read as a PR.
+
 VERDICT PER CLAIM (read only, through `gh api repos/O/R/pulls/N`):
   CONFIRMED        GitHub says merged, and the named sha and branch (if any) match
   NOT-MERGED       GitHub says the PR is open or closed without a merge
   BRANCH-MISMATCH  merged, but into another branch than the one named
   SHA-MISMATCH     merged, but at neither the head nor the merge commit named
-  AMBIGUOUS        it cannot be told which PR the "merged" belongs to
+  AMBIGUOUS        it cannot be told which PR the "merged" belongs to, or the line
+                   names more than one PR
   UNKNOWN          gh could not read it (404, auth, rate limit, timeout): never
                    CONFIRMED. A 404 is also what a private repo gh cannot read
                    answers, so it does not show the PR is unmerged.
@@ -107,6 +114,9 @@ LINE_SPLIT = re.compile(r"<br\s*/?>|\n")
 ORDER = {"NOT-MERGED": 0, "BRANCH-MISMATCH": 1, "SHA-MISMATCH": 2, "AMBIGUOUS": 3, "UNKNOWN": 4, "CONFIRMED": 5}
 # a bare PR number in text: "#69", "PR 69", "PR #69", or with its repo, "owner/repo#69"
 BARE_REF = re.compile(r"(?:(?<![\w./-])([\w.-]+/[\w.-]+)#|(?<![\w/])#|\bPR\s*#?\s*)(\d+)\b", re.I)
+# any way a line names a PR, for counting them; the "PR" forms come first so that
+# "PR#68" is not read as a repo called "PR"
+NAMED_REF = re.compile(r"(?:\b(?:PR(s)?|pull(?:\s+request)?)\s*#?\s*|([\w./-]*)#)(\d+)\b", re.I)
 TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})")
 
 
@@ -117,6 +127,20 @@ def lines_of(result):
 def plain(text):
     """Text without markdown emphasis, so "is **not** merged" reads as "is not merged"."""
     return re.sub(r"[*~]|__", "", text)
+
+
+def names_several(line):
+    """Whether the line names more than one PR."""
+    links = {(f"{m.group(1)}/{m.group(2)}".lower(), int(m.group(3))) for m in PULL.finditer(line)}
+    named = set(links)
+    for m in NAMED_REF.finditer(PULL.sub(" ", line)):
+        if m.group(1):  # "PRs"
+            return True
+        prefix, number = (m.group(2) or "").lower(), int(m.group(3))
+        if not any(n == number and (not prefix or repo == prefix or repo.endswith("/" + prefix))
+                   for repo, n in links):
+            named.add((prefix, number))
+    return len(named) > 1
 
 
 def claimed_at(text):
@@ -189,8 +213,8 @@ def listed_bare(text, repo, number):
 
 
 def claims_in(result):
-    """[(repo, number, sha or None, the line, ambiguous, branch or None)] for every
-    merge claim in a Result.
+    """[(repo, number, sha or None, the line, ambiguous, branch or None, several)]
+    for every merge claim in a Result. "several": the line names more than one PR.
 
     Each PR owns the text after its link up to the next link to a different PR.
     The text before its link counts only when no other PR link comes earlier on
@@ -203,9 +227,10 @@ def claims_in(result):
     out = []
 
     def add(repo, number, sha, line, ambiguous, branch):
-        key = (repo, number, sha, line, ambiguous, branch)
+        key = (repo, number, sha, line, ambiguous, branch, names_several(line))
         for c in out:
-            if c[:2] != key[:2] or (branch and c[5] != branch):
+            # a one-PR line never absorbs a claim from a line naming several
+            if c[:2] != key[:2] or c[6] != key[6] or (branch and c[5] != branch):
                 continue
             if c[2] == sha or (c[2] and sha and (c[2].startswith(sha) or sha.startswith(c[2]))):
                 return
@@ -392,13 +417,15 @@ def check(rows, reader=None, workers=4, timeout=30):
     out = []
     for r, cs in per_row:
         items = []
-        for repo, n, sha, line, ambiguous, branch in cs:
+        for repo, n, sha, line, ambiguous, branch, several in cs:
             if ambiguous:
                 state, how = None, "cannot tell whether the 'merged' is about this PR"
                 verdict = "AMBIGUOUS"
             else:
                 state, how = states[(repo, n)]
                 verdict = judge(sha, state, branch)
+                if several and verdict == "CONFIRMED":
+                    verdict, how = "AMBIGUOUS", "the line names more than one PR"
             items.append({"pr": f"{repo}#{n}", "sha": sha, "verdict": verdict, "how": how,
                           "merged_at": (state or {}).get("merged_at"), "head": (state or {}).get("head"),
                           "branch": branch, "base": (state or {}).get("base")})
