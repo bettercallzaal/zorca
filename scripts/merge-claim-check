@@ -21,31 +21,42 @@ link targets, so it is not accepted as complete proof of anything.
 WHAT IS A MERGE CLAIM. A github.com pull link (owner/repo/pull/N) whose own
 stretch of its line says "merged". A PR's stretch is the text after its link up
 to the next link to a different PR or the next bare PR number ("#69", "PR 69"),
-at most 120 characters; the first state word
-there (merged, open, closed, draft) decides. Text before the link counts only
-when no other PR link and no other bare PR number comes earlier on the line.
-A "merged" that sits past another PR number ("pull/68; #69 merged", "#69
-merged; pull/68") is not credited to the link: that claim is AMBIGUOUS.
-A "merged" is ignored if the words right before it negate it ("not merged",
-"unmerged", "nothing merged", "has not been merged", "can't be merged"), put it
-in the future ("will be merged", "to be merged") or make it a condition ("once
-merged", "if merged", "once <link> is merged"). Other phrasings are not read
-and still count as a claim.
-If the stretch names a sha after "at" or "head" (7 to 40 hex), that sha must
-be a prefix of the PR's head sha or its merge commit sha.
+at most 120 characters. A state word there ("opened Monday") does not hide a
+later "merged". Text before the link counts only when the stretch has no state
+word (merged, open, opened, closed, draft) and no other PR link and no other
+bare PR number comes earlier on the line.
+PRs listed together ("<link> and <link> merged", joined by "and", "plus", ",",
+"&", "+" or "/") share the claim, so every one is judged. A bare number in such a
+list cannot be looked up, so it is AMBIGUOUS. A "merged" that sits past another
+PR number ("pull/68; #69 merged", "#69 merged; pull/68") is not credited to the
+link: that claim is AMBIGUOUS. So is a "merged" on the line after a link whose
+own line makes no claim, when no PR is named before it there.
+A "merged" is ignored if the words around it negate it ("not merged", "is **not**
+merged", "unmerged", "without being merged", "merged: no"), put it in the future
+("will be merged", "will be reviewed and merged", "to be merged"), make it a
+condition ("once merged", "after <link> is merged") or ask it ("Is <link>
+merged?"). Other phrasings are not read and still count as a claim.
+If the stretch names a sha after "at", "head", "as" or "commit" (4 to 40 hex, any
+case; under 7 it needs both a digit and a letter unless "head" or "commit" leads
+it), that sha must begin the PR's head sha or its merge commit sha.
+If it names a branch ("merged into main", "merged to master", "into `x`", or a
+name with "/", "-" or "_"), that must be the branch the PR was merged into.
 
 VERDICT PER CLAIM (read only, through `gh api repos/O/R/pulls/N`):
-  CONFIRMED     GitHub says merged, and the named sha (if any) matches
-  NOT-MERGED    GitHub says the PR is open or closed without a merge
-  SHA-MISMATCH  merged, but at neither the head nor the merge commit named
-  AMBIGUOUS     the only "merged" near the link belongs past another PR number
-  UNKNOWN       gh could not read it (auth, rate limit, timeout): never CONFIRMED
+  CONFIRMED        GitHub says merged, and the named sha and branch (if any) match
+  NOT-MERGED       GitHub says the PR is open or closed without a merge
+  BRANCH-MISMATCH  merged, but into another branch than the one named
+  SHA-MISMATCH     merged, but at neither the head nor the merge commit named
+  AMBIGUOUS        it cannot be told which PR the "merged" belongs to
+  UNKNOWN          gh could not read it (404, auth, rate limit, timeout): never
+                   CONFIRMED. A 404 is also what a private repo gh cannot read
+                   answers, so it does not show the PR is unmerged.
 
-ROW VERDICT. The worst of its claims, in the order NOT-MERGED, SHA-MISMATCH,
-AMBIGUOUS, UNKNOWN, CONFIRMED. A row with no merge claim is NO-CLAIM and is not flagged.
+ROW VERDICT. The worst of its claims, in the order NOT-MERGED, BRANCH-MISMATCH,
+SHA-MISMATCH, AMBIGUOUS, UNKNOWN, CONFIRMED. A row with no merge claim is NO-CLAIM and is not flagged.
 
 EXIT. 0 every claim CONFIRMED (or no claims). 1 at least one claim is NOT-MERGED,
-SHA-MISMATCH, AMBIGUOUS or UNKNOWN. 2 could not run: bad input, no rows, a partial row set.
+BRANCH-MISMATCH, SHA-MISMATCH, AMBIGUOUS or UNKNOWN. 2 could not run: bad input, no rows, a partial row set.
 Report only: it changes no row and posts nothing.
 """
 import argparse
@@ -62,19 +73,38 @@ MERGED = re.compile(r"\bmerged\b", re.I)
 # words right before "merged" that make it no claim: negated ("has not been"),
 # future or possible ("will be", "can't be", "to be") or conditional ("once")
 NEGATION = re.compile(
-    r"(?:(?:\b(?:not|never|nothing|no|cannot|will|shall|would|should|could|can|may|might|must"
+    r"(?:(?:\b(?:not|never|nothing|nobody|none|no|without|cannot|will|shall|would|should|could|can|may|might|must"
     r"|once|when|if|until|unless|before|to\s+(?:be|get))|n['\u2019]t|['\u2019]ll)"
     r"(?:\s+(?:it|they|this|be|been|being|is|are|was|were|get|gets|have|has"
-    r"|yet|ever|actually|soon|then|also|fully))*\s*|\bun)$",
+    r"|yet|ever|actually|soon|then|also|fully|both|probably))*\s*|\bun)$",
     re.I)
+# "will be reviewed and merged", "not reviewed or merged"
+JOINED_LATER = re.compile(
+    r"(?:(?:\b(?:will|shall|would|should|could|can|may|might|must|to)|['\u2019]ll)\s+(?:\w+ly\s+)?(?:be|get|have)\b"
+    r"[^.;:!?]{0,50}?\b(?:and|then|or)\s+(?:(?:then|be|get)\s+)*"
+    r"|(?:\bnot|n['\u2019]t)\s+(?:yet\s+)?[\w-]+\s+(?:or|nor)\s+"
+    r"|(?:\b(?:will|shall)|['\u2019]ll)\s+(?:\w+ly\s+)?(?:be|get|have)\s+(?:[\w-]+\s+){0,3})$", re.I)
 # "once <link> is merged": the condition sits before the link, the verb after it
-CONDITION_BEFORE = re.compile(r"\b(?:once|when|if|until|unless)\W*$", re.I)
-PRESENT_MERGED = re.compile(r"^\W*(?:is|are|gets?)\s+merged\b", re.I)
-NOT_MERGED_LATER = re.compile(r"\bmerged\s+nothing\b", re.I)
-SHA_NEAR = re.compile(r"\b(?:at|head)\s+(?:sha\s+)?`?([0-9a-f]{7,40})\b")
+CONDITION_BEFORE = re.compile(r"\b(?:once|when|if|until|unless|after)\W*$", re.I)
+PRESENT_MERGED = re.compile(r"^\W*(?:is|are|gets?)\s+(?:both\s+)?\W*merged\b", re.I)
+# "merged nothing", "merged: no", and a branch sync ("merged origin/main in")
+NOT_MERGED_LATER = re.compile(
+    r"merged(?:\s+nothing\b|\s*[:=?]\s*(?:no|not\s+yet|false|nope)\b(?=\s*(?:$|[.,;)(<|]))"
+    r"|\s+(?:origin/[\w./-]+|(?:main|master)\s+(?:in|into)\b))", re.I)
+# a question: "Is <link> merged?" or "<link> merged?" (unless answered yes)
+ASKED = re.compile(
+    r"(?:^|(?<=[.!;?] ))(?:[^\w\[]|\[[^\]]*\])*(?:is|are|was|were|has|have|had|did|does|do|can|could|will|would|should)\b"
+    r"[^.!?;]*(?:[.](?!\s|$)[^.!?;]*)*\?(?!\s*yes\b)", re.I)
+SHA_NEAR = re.compile(r"\b(at|head|as|commit)\s+(?:(?:sha|commit)\s+)?`?([0-9a-f]{4,40})\b(?![-:])", re.I)
+INTO = re.compile(r"\bmerged\b[^.;!?]{0,60}?\b(?:into|onto|to(?=\s+(?:the\s+)?`?(?:origin/)?(?:main|master)\b))"
+                  r"\s+(?:the\s+)?(`?)(?:origin/)?([\w./-]+)", re.I)
+BRANCHES = {"main", "master", "develop", "dev", "staging", "prod", "production"}
+# between two PRs of one list
+LIST_GAP = re.compile(r"(?:[\s\[\]()<>*_`]|,|&|\+|/|\band\b|\bplus\b)*", re.I)
+REF_LABEL = re.compile(r"\[(?:(?:[\w./-]*#)|PR\s*#?\s*)?\d+\]\(", re.I)
 WINDOW = 120
 LINE_SPLIT = re.compile(r"<br\s*/?>|\n")
-ORDER = {"NOT-MERGED": 0, "SHA-MISMATCH": 1, "AMBIGUOUS": 2, "UNKNOWN": 3, "CONFIRMED": 4}
+ORDER = {"NOT-MERGED": 0, "BRANCH-MISMATCH": 1, "SHA-MISMATCH": 2, "AMBIGUOUS": 3, "UNKNOWN": 4, "CONFIRMED": 5}
 # a bare PR number in text: "#69", "PR 69", "PR #69", or with its repo, "owner/repo#69"
 BARE_REF = re.compile(r"(?:(?<![\w./-])([\w.-]+/[\w.-]+)#|(?<![\w/])#|\bPR\s*#?\s*)(\d+)\b", re.I)
 TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})")
@@ -84,19 +114,58 @@ def lines_of(result):
     return [ln for ln in LINE_SPLIT.split(result or "") if ln.strip()]
 
 
-def merged_said(text):
-    """True if text has a "merged" that is not negated, future or conditional."""
+def plain(text):
+    """Text without markdown emphasis, so "is **not** merged" reads as "is not merged"."""
+    return re.sub(r"[*~]|__", "", text)
+
+
+def claimed_at(text):
+    """Where the first "merged" that is not negated, future or conditional starts, or None."""
+    text = plain(text)
     for m in MERGED.finditer(text):
-        before = text[max(0, m.start() - 40):m.start()]
-        if NEGATION.search(before):
+        before = text[max(0, m.start() - 80):m.start()]
+        if NEGATION.search(before) or JOINED_LATER.search(before):
             continue
         if NOT_MERGED_LATER.match(text[m.start():]):
             continue
-        return True
-    return False
+        return m.start()
+    return None
+
+
+def merged_said(text):
+    return claimed_at(text) is not None
 
 
 STATE_WORD = re.compile(r"\b(merged|open|opened|closed|draft)\b", re.I)
+
+
+def unasked(line):
+    """The line with every "merged" that is only asked about blanked out."""
+    flat = PULL.sub(lambda m: "x" * len(m.group(0)), line)  # URLs hold dots and "?"
+    spans = [m.span() for m in ASKED.finditer(flat)]
+    spans += [m.span() for m in re.finditer(r"\bmerged[*_]*\s*\?(?!\s*yes\b)", flat, re.I)]
+    chars = list(line)
+    for m in MERGED.finditer(flat):
+        if any(a <= m.start() < b for a, b in spans):
+            chars[m.start():m.end()] = "asked_"
+    return "".join(chars)
+
+
+def named_sha(text):
+    for m in SHA_NEAR.finditer(text):
+        word, sha = m.group(1).lower(), m.group(2).lower()
+        # short all-digit or all-letter runs are years and words, not shas
+        if len(sha) >= 7 or word in ("head", "commit") or (re.search(r"\d", sha) and re.search("[a-f]", sha)):
+            return sha
+    return None
+
+
+def named_branch(text):
+    for m in INTO.finditer(plain(text)):
+        name = m.group(2).rstrip("./-")
+        if m.group(1) or name.lower() in BRANCHES or re.search(r"[/_-]", name):
+            return name.lower() if name.lower() in BRANCHES else name
+    return None
 
 
 def other_refs(text, repo, number):
@@ -106,55 +175,110 @@ def other_refs(text, repo, number):
             if int(m.group(2)) != number or (m.group(1) and m.group(1).lower() != repo.lower())]
 
 
+def listed_bare(text, repo, number):
+    """Bare PR numbers listed right before a link, as in "#68 and <link>"."""
+    text = REF_LABEL.sub("", text)
+    out = []
+    while True:
+        last = [m for m in BARE_REF.finditer(text) if LIST_GAP.fullmatch(text[m.end():])]
+        if not last:
+            return out
+        if other_refs(last[-1].group(0), repo, number):
+            out.append((last[-1].group(1) or repo, int(last[-1].group(2))))
+        text = text[:last[-1].start()]
+
+
 def claims_in(result):
-    """[(repo, number, sha or None, the line, ambiguous)] for every merge claim in a Result.
+    """[(repo, number, sha or None, the line, ambiguous, branch or None)] for every
+    merge claim in a Result.
 
     Each PR owns the text after its link up to the next link to a different PR.
     The text before its link counts only when no other PR link comes earlier on
     the line, so "#496 MERGED, #497 OPEN" never makes #497 a merge claim.
-    The first state word after the link (merged, open, closed, draft) decides.
     A bare PR number ("#69", "PR 69") also ends a PR's stretch. When the only
     "merged" near a link sits past such a number, as in "pull/68; #69 merged", it
     is not credited to the link: the claim is AMBIGUOUS, which is flagged.
+    PRs listed together share one claim.
     """
     out = []
-    for ln in lines_of(result):
-        ms = list(PULL.finditer(ln))
+
+    def add(repo, number, sha, line, ambiguous, branch):
+        key = (repo, number, sha, line, ambiguous, branch)
+        for c in out:
+            if c[:2] != key[:2] or (branch and c[5] != branch):
+                continue
+            if c[2] == sha or (c[2] and sha and (c[2].startswith(sha) or sha.startswith(c[2]))):
+                return
+        out.append(key)
+
+    lines = lines_of(result)
+    for at, original in enumerate(lines):
+        ln = unasked(original)
         # group back-to-back matches of the same PR ([url](url) markdown gives two)
         groups = []
-        for m in ms:
+        for m in PULL.finditer(ln):
             pr = (f"{m.group(1)}/{m.group(2)}", int(m.group(3)))
             if groups and groups[-1][0] == pr and not ln[groups[-1][2]:m.start()].strip(" []()"):
                 groups[-1][2] = m.end()
             else:
                 groups.append([pr, m.start(), m.end()])
-        for i, (pr, start, end) in enumerate(groups):
-            stop = groups[i + 1][1] if i + 1 < len(groups) else len(ln)
-            window = ln[end:min(stop, end + WINDOW)]
-            cut = other_refs(window, *pr)
-            after = window[:cut[0].start()] if cut else window
-            whole_before = ln[max(0, start - WINDOW):start] if i == 0 else ""
-            back = other_refs(whole_before, *pr)
-            before = "" if back else whole_before  # after "#69", the text is #69's
-            ambiguous = False
-            first = STATE_WORD.search(after)
-            if first:
-                said = first.group(1).lower() == "merged" and merged_said(after[:first.end() + 20])
-                if said and CONDITION_BEFORE.search(ln[:start].rstrip(" [(<")) and PRESENT_MERGED.match(after):
-                    said = False
+        runs = []  # groups listed together
+        for i, (_, start, _end) in enumerate(groups):
+            if runs and LIST_GAP.fullmatch(REF_LABEL.sub("", ln[groups[i - 1][2]:start])):
+                runs[-1].append(i)
             else:
-                said = merged_said(before)
-                if not said and ((cut and merged_said(window)) or (back and merged_said(whole_before))):
-                    said = ambiguous = True
-            if not said:
+                runs.append([i])
+        for run in runs:
+            first_start = groups[run[0]][1]
+            read = []
+            for i in run:
+                pr, start, end = groups[i]
+                stop = groups[i + 1][1] if i + 1 < len(groups) else len(ln)
+                window = ln[end:min(stop, end + WINDOW)]
+                cut = other_refs(window, *pr)
+                after = window[:cut[0].start()] if cut else window
+                whole_before = ln[max(0, start - WINDOW):start] if i == 0 else ""
+                back = other_refs(whole_before, *pr)
+                before = "" if back else whole_before  # after "#69", the text is #69's
+                ambiguous = False
+                state = STATE_WORD.search(plain(after))
+                said = merged_said(after)
+                if said and CONDITION_BEFORE.search(ln[:first_start].rstrip(" [(<*_")) and PRESENT_MERGED.match(after):
+                    said = False
+                if not said and not state:
+                    said = merged_said(before)
+                    if not said and ((cut and merged_said(window)) or (back and merged_said(whole_before))):
+                        said = ambiguous = True
+                text = after if merged_said(after) else before
+                sha = None if ambiguous or not said else (named_sha(after) or named_sha(before))
+                branch = None if ambiguous or not said else named_branch(text)
+                read.append({"pr": pr, "said": said, "ambiguous": ambiguous, "sha": sha,
+                             "branch": branch, "state": state})
+            # "<link> and <link> merged" or "Merged: <link>, <link>": every one is claimed
+            shared = None
+            if read[-1]["said"]:
+                shared, takers = read[-1], read[:-1]
+            elif read[0]["said"] and not merged_said(ln[groups[run[0]][2]:groups[run[-1]][1]]):
+                shared, takers = read[0], read[1:]
+            if shared:
+                for r in takers:
+                    if not r["said"] and not r["state"]:
+                        r.update(said=True, ambiguous=shared["ambiguous"], branch=shared["branch"])
+            # a "merged" on the next line, with no PR named before it, may be this one's
+            if not any(r["said"] for r in read) and run[-1] == len(groups) - 1 and at + 1 < len(lines):
+                nxt = unasked(lines[at + 1])
+                pos = claimed_at(nxt)
+                if pos is not None and pos < WINDOW and not PULL.search(nxt[:pos]) \
+                        and not other_refs(nxt[:pos], *read[-1]["pr"]):
+                    for r in read:
+                        r.update(said=True, ambiguous=True)
+            if not any(r["said"] for r in read):
                 continue
-            sha = None if ambiguous else (SHA_NEAR.search(after) or SHA_NEAR.search(before))
-            key = (pr[0], pr[1], sha.group(1) if sha else None, ln.strip(), ambiguous)
-            same = [c for c in out if c[:2] == key[:2]]
-            if any(c[2] and key[2] and (c[2].startswith(key[2]) or key[2].startswith(c[2])) for c in same) \
-                    or any(c[2] == key[2] for c in same):
-                continue
-            out.append(key)
+            for r in read:
+                if r["said"]:
+                    add(*r["pr"], r["sha"], original.strip(), r["ambiguous"], r["branch"])
+            for repo, number in listed_bare(ln[:first_start], *groups[run[0]][0]):
+                add(repo, number, None, original.strip(), True, None)
     return out
 
 
@@ -163,14 +287,14 @@ def gh_pr(repo, number, timeout):
     try:
         p = subprocess.run(
             ["gh", "api", f"repos/{repo}/pulls/{number}", "--jq",
-             "{merged: .merged, state: .state, head: .head.sha, merge_commit: .merge_commit_sha, merged_at: .merged_at}"],
+             "{merged: .merged, state: .state, head: .head.sha, merge_commit: .merge_commit_sha, merged_at: .merged_at, base: .base.ref}"],
             capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, f"gh could not run: {e.__class__.__name__}"
     if p.returncode != 0:
         err = (p.stderr or "").strip().splitlines()
         how = "gh: " + (TOKEN.sub("[token]", err[0])[:120] if err else f"rc {p.returncode}")
-        if re.search(r"HTTP (404|410)\b", p.stderr or ""):
+        if re.search(r"HTTP 410\b", p.stderr or ""):
             return {"missing": True}, how
         return None, how
     try:
@@ -179,12 +303,17 @@ def gh_pr(repo, number, timeout):
         return None, "gh: unreadable answer"
 
 
-def judge(sha, state):
-    """Claim verdict from the named sha (or None) and the gh state (or None)."""
+def judge(sha, state, branch=None):
+    """Claim verdict from the named sha and branch (or None) and the gh state (or None)."""
     if state is None:
         return "UNKNOWN"
     if state.get("missing") or not state.get("merged"):
         return "NOT-MERGED"
+    if branch:
+        if not state.get("base"):
+            return "UNKNOWN"
+        if state["base"] != branch:
+            return "BRANCH-MISMATCH"
     if sha:
         known = [s for s in (state.get("head"), state.get("merge_commit")) if s]
         if not any(s.startswith(sha) for s in known):
@@ -263,22 +392,23 @@ def check(rows, reader=None, workers=4, timeout=30):
     out = []
     for r, cs in per_row:
         items = []
-        for repo, n, sha, line, ambiguous in cs:
+        for repo, n, sha, line, ambiguous, branch in cs:
             if ambiguous:
-                state, how = None, "the 'merged' sits past another PR number, so it is not credited here"
+                state, how = None, "cannot tell whether the 'merged' is about this PR"
                 verdict = "AMBIGUOUS"
             else:
                 state, how = states[(repo, n)]
-                verdict = judge(sha, state)
+                verdict = judge(sha, state, branch)
             items.append({"pr": f"{repo}#{n}", "sha": sha, "verdict": verdict, "how": how,
-                          "merged_at": (state or {}).get("merged_at"), "head": (state or {}).get("head")})
+                          "merged_at": (state or {}).get("merged_at"), "head": (state or {}).get("head"),
+                          "branch": branch, "base": (state or {}).get("base")})
         verdict = min((i["verdict"] for i in items), key=ORDER.get) if items else "NO-CLAIM"
         out.append({"order": str(r.get("Order ID") or r.get("url") or "?"), "verdict": verdict, "claims": items})
     return out
 
 
 def report(results):
-    rank = {**ORDER, "NO-CLAIM": 4}
+    rank = {**ORDER, "NO-CLAIM": len(ORDER)}
     counts = {k: 0 for k in rank}
     lines = []
     for x in sorted(results, key=lambda x: (rank[x["verdict"]], x["order"])):
@@ -287,6 +417,7 @@ def report(results):
             continue
         detail = "; ".join(
             f"{c['pr']} {c['verdict']}" + (f" (named {c['sha']}, head {(c['head'] or '?')[:12]})" if c["sha"] else "")
+            + (f" (named branch {c['branch']}, base {c['base'] or '?'})" if c["branch"] else "")
             + ("" if c["verdict"] == "CONFIRMED" else f" [{c['how']}]")
             for c in x["claims"])
         lines.append(f"{x['verdict']:<13} ORD-{x['order']}  {detail}")

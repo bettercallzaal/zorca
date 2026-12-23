@@ -22,6 +22,12 @@ _loader.exec_module(mcc)
 HEAD = "0170a8e6d38ed27d025d3651fa842fbca75b34b9"
 MERGE = "2096e8e0000000000000000000000000000000aa"
 PR = "https://github.com/o/r/pull/68"
+PR2 = "https://github.com/o/r/pull/69"
+
+
+def read(text):
+    """[(number, ambiguous)] in number order, for the claims in a Result."""
+    return sorted((c[1], c[4]) for c in mcc.claims_in(text))
 
 
 def gh_says(answers):
@@ -45,7 +51,8 @@ def gh_says(answers):
     return run
 
 
-MERGED_OK = {"merged": True, "state": "closed", "head": HEAD, "merge_commit": MERGE, "merged_at": "2026-12-14T01:00:00Z"}
+MERGED_OK = {"merged": True, "state": "closed", "head": HEAD, "merge_commit": MERGE, "merged_at": "2026-12-14T01:00:00Z",
+             "base": "main"}
 OPEN = {"merged": False, "state": "open", "head": HEAD, "merge_commit": None, "merged_at": None}
 
 
@@ -131,6 +138,53 @@ class Claims(unittest.TestCase):
         # its own repo and number is the same PR
         self.assertEqual([x[4] for x in mcc.claims_in(f"{PR} (o/r#68) merged")], [False])
 
+    def test_every_pr_in_a_list_is_judged(self):
+        both = [(68, False), (69, False)]
+        for text in (f"{PR} and {PR2} merged", f"{PR}, {PR2} merged", f"{PR} + {PR2} are both merged",
+                     f"Merged: {PR}, {PR2}", f"[#68]({PR}) and [#69]({PR2}) merged"):
+            self.assertEqual(read(text), both, text)
+        # a bare number in the list cannot be looked up, so it is flagged
+        self.assertEqual(read(f"#68 and {PR2} merged"), [(68, True), (69, False)])
+        self.assertEqual(read(f"o/r#70, #68 and {PR2} merged"), [(68, True), (69, False), (70, True)])
+        for text in (f"once {PR} and {PR2} are merged", f"{PR} and {PR2} not merged"):
+            self.assertEqual(read(text), [], text)
+        # a member with its own state is not given the other's claim
+        self.assertEqual(read(f"Merged: {PR}, {PR2} open"), [(68, False)])
+
+    def test_merged_after_another_state_word_or_on_the_next_line(self):
+        self.assertEqual(read(f"{PR} opened Monday, merged Tuesday"), [(68, False)])
+        self.assertEqual(read(f"{PR} open Monday; merged Tuesday"), [(68, False)])
+        for text in (f"{PR}\nmerged Tuesday", f"{PR} opened Monday<br />Merged Tuesday"):
+            self.assertEqual(read(text), [(68, True)], text)
+        for text in (f"{PR}\nnot merged", f"{PR}\n{PR2} is open", f"{PR} open; merged origin/main in"):
+            self.assertEqual(read(text), [], text)
+
+    def test_sha_after_as_in_capitals_or_short(self):
+        for text, sha in ((f"{PR} merged as deadbeef1", "deadbeef1"), (f"{PR} merged at DEADBEEF1", "deadbeef1"),
+                          (f"{PR} Merged At dead1", "dead1"), (f"{PR} merged as commit `ab12`", "ab12"),
+                          (f"{PR} merged, head 1234", "1234")):
+            self.assertEqual(mcc.claims_in(text)[0][2], sha, text)
+        for text in (f"{PR} merged at 2026-12-14", f"{PR} merged at 1400", f"{PR} merged as a fix"):
+            self.assertIsNone(mcc.claims_in(text)[0][2], text)
+
+    def test_named_branch_is_read(self):
+        for text, branch in ((f"{PR} merged into main", "main"), (f"{PR} merged to `Master`", "master"),
+                             (f"{PR} merged at 0170a8e6 into origin/main.", "main"),
+                             (f"Merged into release/2: {PR}", "release/2"),
+                             (f"{PR} merged into one commit", None), (f"{PR} merged to unblock it", None)):
+            self.assertEqual(mcc.claims_in(text)[0][5], branch, text)
+
+    def test_honest_wording_from_the_dec_23_review_is_not_a_claim(self):
+        for text in (f"Is {PR} merged?", f"{PR} merged?", f"- Has [{PR}]({PR}) been merged yet?",
+                     f"after {PR} is merged", f"{PR} will be reviewed and merged",
+                     f"{PR} will probably be merged", f"{PR} is **not** merged", f"{PR} is not **merged**",
+                     f"{PR} merged: no", f"{PR} **Merged:** no.", f"{PR} closed without being merged",
+                     f"{PR} open, not reviewed or merged"):
+            self.assertEqual(mcc.claims_in(text), [], text)
+        for text in (f"{PR} merged? yes", f"{PR} merged: no conflicts", f"{PR} merged (why is CI red?)",
+                     f"Is CI green? {PR} merged.", f"{PR} merged; CI will be rerun and watched"):
+            self.assertEqual(read(text), [(68, False)], text)
+
     def test_no_claim(self):
         self.assertEqual(mcc.claims_in("Done, checked live."), [])
         self.assertEqual(mcc.claims_in(None), [])
@@ -145,6 +199,9 @@ class Judge(unittest.TestCase):
         self.assertEqual(mcc.judge(None, OPEN), "NOT-MERGED")
         self.assertEqual(mcc.judge(None, {"missing": True}), "NOT-MERGED")
         self.assertEqual(mcc.judge(None, None), "UNKNOWN")
+        self.assertEqual(mcc.judge(None, MERGED_OK, "main"), "CONFIRMED")
+        self.assertEqual(mcc.judge(None, dict(MERGED_OK, base="dev"), "main"), "BRANCH-MISMATCH")
+        self.assertEqual(mcc.judge(None, dict(MERGED_OK, base=None), "main"), "UNKNOWN")
 
 
 class RealGhPath(unittest.TestCase):
@@ -163,8 +220,18 @@ class RealGhPath(unittest.TestCase):
     def test_merged(self):
         self.assertEqual(self.state(MERGED_OK)["merged"], True)
 
-    def test_404_is_missing(self):
-        self.assertEqual(self.state(("err", "gh: Not Found (HTTP 404)")), {"missing": True})
+    def test_404_is_unknown(self):
+        # also what a private repo gh cannot read answers
+        self.assertIsNone(self.state(("err", "gh: Not Found (HTTP 404)")))
+
+    def test_410_is_missing(self):
+        self.assertEqual(self.state(("err", "gh: Gone (HTTP 410)")), {"missing": True})
+
+    def test_the_base_branch_is_asked_for(self):
+        seen = []
+        subprocess.run = lambda cmd, **kw: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "{}", "")
+        mcc.gh_pr("o/r", 68, 1)
+        self.assertIn("base: .base.ref", seen[0][-1])
 
     def test_rate_limit_auth_and_timeout_are_unknown(self):
         self.assertIsNone(self.state(("err", "gh: API rate limit exceeded (HTTP 403)")))
@@ -215,6 +282,21 @@ class Main(unittest.TestCase):
             {"Order ID": "5", "Result": f"{PR} merged at deadbeef1"}], "has_more": False}], {"o/r#68": MERGED_OK})
         self.assertEqual(rc, 1)
         self.assertIn("SHA-MISMATCH", out)
+
+    def test_open_first_of_a_list_is_red(self):
+        rc, out, _ = self.run_main([{"results": [
+            {"Order ID": "7", "Result": f"{PR} and {PR2} merged"}], "has_more": False}],
+            {"o/r#68": OPEN, "o/r#69": MERGED_OK})
+        self.assertEqual(rc, 1)
+        self.assertIn("o/r#68 NOT-MERGED", out)
+
+    def test_other_branch_is_red(self):
+        rc, out, _ = self.run_main([{"results": [
+            {"Order ID": "8", "Result": f"{PR} merged into main"}], "has_more": False}],
+            {"o/r#68": dict(MERGED_OK, base="dev")})
+        self.assertEqual(rc, 1)
+        self.assertIn("BRANCH-MISMATCH ORD-8", out)
+        self.assertIn("(named branch main, base dev)", out)
 
     def test_unknown_is_red_never_confirmed(self):
         rc, out, _ = self.run_main([{"results": [
