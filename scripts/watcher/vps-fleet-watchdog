@@ -18,7 +18,14 @@ when:
      that are due, plus "+N more" for the rest, and every due PR is marked
      sent (or, if the send fails, every due PR's cooldown is restored). A PR
      list that is not a complete read (no list, nothing inspected, or fewer
-     rows than inspected) does not reset any stall timer.
+     rows than inspected) does not reset any stall timer. A list can look
+     complete and still be short (one owner's search failed), so a PR in
+     neither the ready nor the attention list keeps its timer and cooldown
+     for 4 hours after it was last seen on the ready list.
+
+A time in the future is not trusted: a snapshot dated more than 60 seconds
+ahead is not fresh, a future last-sent time counts as expired, and a future
+PR timer restarts from now.
 
 Zero LLM calls. Zero secrets printed. Meant to be run by cron; this file sets
 no schedule. The stall threshold defaults to 7200 seconds and --pr-stall-seconds
@@ -40,6 +47,11 @@ DEFAULT_TG_ENV = os.path.expanduser("~/.zao/private/tg.env")
 # there is no built-in address.
 DASHBOARD_URL_ENV = "ZAO_FLEET_DASHBOARD_URL"
 PR_STALL_PREFIX = "ready_pr_stalled:"
+# How long a PR that a complete-looking read did not show keeps its stall timer.
+PR_UNSEEN_KEEP_SECONDS = 14400
+# The snapshot may be written just after the clock is read; more than this is
+# a wrong clock or file time.
+FUTURE_SLACK_SECONDS = 60
 
 # Accepts a bare number or a unit as G, Gi, GB or GiB (macOS df -h prints "18Gi").
 # All four are read as the same 1 GB: the code does not tell decimal from binary.
@@ -154,6 +166,7 @@ def evaluate_snapshot(
     prev_sent = dict(state.get("last_sent") or {})
     prev_active = dict(state.get("active") or {})
     prev_pr_first = dict(state.get("ready_first_seen") or {})
+    prev_pr_last = dict(state.get("ready_last_seen") or {})
     desk_misses = int(state.get("desktop_offline_streak") or 0)
     desk_reading = state.get("desktop_reading_mtime")
 
@@ -163,7 +176,8 @@ def evaluate_snapshot(
 
     def should_send(key, severity="warn"):
         last = float(prev_sent.get(key) or 0)
-        return (now - last) >= cooldown_seconds
+        # A send time in the future (the clock moved back) counts as expired.
+        return last > now or (now - last) >= cooldown_seconds
 
     def record_alert(key, severity, message):
         new_active[key] = True
@@ -180,18 +194,22 @@ def evaluate_snapshot(
             alerts.append({"key": f"{key}_recovered", "severity": "info", "message": recovery_message})
 
     # 1. Mac bridge freshness
-    age = None if snapshot_mtime is None else max(0.0, now - snapshot_mtime)
+    future = snapshot_mtime is not None and snapshot_mtime - now > FUTURE_SLACK_SECONDS
+    age = None if snapshot_mtime is None or future else max(0.0, now - snapshot_mtime)
     if snapshot is None or age is None or age > stale_seconds:
         mins = int(age // 60) if age is not None else None
         detail = f"{mins}m old" if mins is not None else "missing"
         message = f"[FLEET WATCHDOG] Mac bridge snapshot is {detail} (threshold {stale_seconds // 60}m). Mac may be asleep, offline, or zoe-bridge-sync stopped."
         if age is not None and age <= stale_seconds:
             message = "[FLEET WATCHDOG] Mac bridge snapshot is unreadable or not a JSON object. Check zoe-bridge-sync."
+        if future:
+            message = "[FLEET WATCHDOG] Mac bridge snapshot is dated in the future, so its age is unknown. Check the clock and the file time."
         record_alert("bridge_stale", "crit", message)
         return alerts, {
             "last_sent": new_sent,
             "active": new_active,
             "ready_first_seen": prev_pr_first,
+            "ready_last_seen": prev_pr_last,
             "desktop_offline_streak": desk_misses,
             "desktop_reading_mtime": desk_reading,
             "checked_at": now,
@@ -268,16 +286,15 @@ def evaluate_snapshot(
     due_keys = []
     due_labels = []
     new_pr_first = {}
-    if not complete:
-        new_pr_first = dict(prev_pr_first)
-        current_stall_keys = {k for k in (*new_active, *new_sent) if k.startswith(PR_STALL_PREFIX)}
+    new_pr_last = {}
     for p in ready_list:
         repo = p.get("repo") or "?"
         num = p.get("number")
         head = (p.get("head") or "")[:8]
         pkey = f"{repo}#{num}@{head}"
-        first_seen = float(prev_pr_first.get(pkey) or now)
+        first_seen = min(float(prev_pr_first.get(pkey) or now), now)
         new_pr_first[pkey] = first_seen
+        new_pr_last[pkey] = now
         if (now - first_seen) >= pr_stall_seconds:
             skey = f"{PR_STALL_PREFIX}{pkey}"
             current_stall_keys.add(skey)
@@ -287,8 +304,27 @@ def evaluate_snapshot(
                 due_keys.append(skey)
                 due_labels.append(f"{repo}#{num} ({hrs:.1f}h)")
 
-    # A PR that left the ready list or stopped stalling drops its keys, so the
-    # state file does not grow without bound.
+    # A PR this read did not show keeps its timer and cooldown: always on an
+    # incomplete read, else for a set time. A PR seen with a new head, or in the
+    # attention list, was seen, so its old timer goes now.
+    seen_prs = {
+        f"{p.get('repo') or '?'}#{p.get('number')}"
+        for p in (*ready_list, *(prs.get("attention") or []))
+    }
+    for pkey, first_seen in prev_pr_first.items():
+        if pkey in new_pr_first:
+            continue
+        last_seen = min(float(prev_pr_last.get(pkey) or now), now)
+        if complete and (pkey.rsplit("@", 1)[0] in seen_prs or now - last_seen >= PR_UNSEEN_KEEP_SECONDS):
+            continue
+        new_pr_first[pkey] = first_seen
+        new_pr_last[pkey] = last_seen
+        skey = f"{PR_STALL_PREFIX}{pkey}"
+        if skey in new_active or skey in new_sent:
+            current_stall_keys.add(skey)
+
+    # A PR whose timer was dropped, or that is not stalling, drops its keys, so
+    # the state file does not grow without bound.
     for table in (new_active, new_sent):
         for k in [k for k in table if k.startswith(PR_STALL_PREFIX) and k not in current_stall_keys]:
             del table[k]
@@ -311,6 +347,7 @@ def evaluate_snapshot(
         "last_sent": new_sent,
         "active": new_active,
         "ready_first_seen": new_pr_first,
+        "ready_last_seen": new_pr_last,
         "desktop_offline_streak": desk_misses,
         "desktop_reading_mtime": desk_reading,
         "checked_at": now,

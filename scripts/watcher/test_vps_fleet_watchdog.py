@@ -25,7 +25,8 @@ def load_mod(path):
     return mod
 
 
-wd = None
+# Loaded on import, so test discovery works. --against reloads it below.
+wd = load_mod(TARGET)
 
 
 def healthy_snapshot():
@@ -109,7 +110,8 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         self.assertEqual([a["key"] for a in a2], ["ready_pr_stalled"])
         self.assertIn("bettercallzaal/poidhz#274", a2[0]["message"])
 
-        # Left the ready list (list empty) -> clears tracking
+        # Left the ready list (now listed under attention) -> clears tracking
+        snap["prs"]["attention"] = snap["prs"]["ready"]
         snap["prs"]["ready"] = []
         a3, s3 = wd.evaluate_snapshot(snap, now + 7550, s2, now + 7560, pr_stall_seconds=7200)
         self.assertEqual(a3, [])
@@ -154,6 +156,7 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         self.assertIn("bettercallzaal/zorca#2", a4[0]["message"])
         self.assertNotIn("bettercallzaal/zorca#1 ", a4[0]["message"])
         # Both left the ready list: their keys leave the state.
+        snap["prs"]["attention"] = [a_pr, b_pr]
         snap["prs"]["ready"] = []
         _, s5 = wd.evaluate_snapshot(snap, now + 15000, s4, now + 15010)
         self.assertEqual([k for k in s5["last_sent"] if k.startswith("ready_pr_stalled:")], [])
@@ -361,6 +364,68 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         _, s6 = wd.evaluate_snapshot(left, now + 7590, s5, now + 7600)
         self.assertEqual(s6["ready_first_seen"], {})
         self.assertEqual([k for k in s6["last_sent"] if k.startswith("ready_pr_stalled:")], [])
+
+    def test_future_snapshot_time_is_not_fresh(self):
+        now = 1_700_000_000.0
+        alerts, state = wd.evaluate_snapshot(healthy_snapshot(), now + 86400, {}, now)
+        self.assertEqual([a["key"] for a in alerts], ["bridge_stale"])
+        self.assertIn("in the future", alerts[0]["message"])
+        self.assertTrue(state["active"]["bridge_stale"])
+        # A file written just after the clock was read is still fresh.
+        alerts, _ = wd.evaluate_snapshot(healthy_snapshot(), now + 2, {}, now)
+        self.assertEqual(alerts, [])
+
+    def test_future_state_times_do_not_hide_alerts(self):
+        # The clock moved back 18 hours: stored times are now in the future.
+        now = 1_700_000_000.0
+        ahead = now + 18 * 3600
+        pr = {"repo": "bettercallzaal/zorca", "number": 6, "head": "6666666666"}
+        pkey = "bettercallzaal/zorca#6@66666666"
+        state = {
+            "last_sent": {"bridge_stale": ahead},
+            "ready_first_seen": {pkey: ahead},
+        }
+        alerts, _ = wd.evaluate_snapshot(None, None, state, now)
+        self.assertEqual([a["key"] for a in alerts], ["bridge_stale"])
+        snap = healthy_snapshot()
+        snap["prs"]["ready"] = [pr]
+        _, s1 = wd.evaluate_snapshot(snap, now - 10, state, now)
+        self.assertEqual(s1["ready_first_seen"][pkey], now)
+        a2, _ = wd.evaluate_snapshot(snap, now + 7190, s1, now + 7200)
+        self.assertEqual([a["key"] for a in a2], ["ready_pr_stalled"])
+
+    def test_short_pr_list_keeps_unseen_timers_for_a_set_time(self):
+        # One owner's search failed: the list is short but looks complete.
+        now = 1_700_000_000.0
+        mine = {"repo": "bettercallzaal/zorca", "number": 9, "head": "9999999999"}
+        other = {"repo": "ZAODEVZ/zorca", "number": 4, "head": "4444444444"}
+        both = healthy_snapshot()
+        both["prs"] = {"inspected": 2, "ready": [mine, other], "attention": []}
+        short = healthy_snapshot()
+        short["prs"] = {"inspected": 1, "ready": [mine], "attention": []}
+        _, s1 = wd.evaluate_snapshot(both, now - 10, {}, now)
+        _, s2 = wd.evaluate_snapshot(short, now + 3590, s1, now + 3600)
+        a3, s3 = wd.evaluate_snapshot(both, now + 7190, s2, now + 7200)
+        self.assertIn("ZAODEVZ/zorca#4", a3[0]["message"])
+        # A short read after the alert keeps that PR's cooldown.
+        _, s4 = wd.evaluate_snapshot(short, now + 7290, s3, now + 7300)
+        a5, s5 = wd.evaluate_snapshot(both, now + 7390, s4, now + 7400)
+        self.assertEqual(a5, [])
+        # Unseen for the whole keep time: the timer and the cooldown are dropped.
+        gone = now + 7400 + wd.PR_UNSEEN_KEEP_SECONDS
+        _, s6 = wd.evaluate_snapshot(short, gone - 1, s5, gone)
+        self.assertEqual(list(s6["ready_first_seen"]), ["bettercallzaal/zorca#9@99999999"])
+        self.assertEqual(list(s6["ready_last_seen"]), ["bettercallzaal/zorca#9@99999999"])
+        self.assertEqual([k for k in s6["last_sent"] if "ZAODEVZ" in k], [])
+
+    def test_new_head_drops_the_old_head_timer_at_once(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        snap["prs"]["ready"] = [{"repo": "bettercallzaal/zorca", "number": 9, "head": "1111111111"}]
+        _, s1 = wd.evaluate_snapshot(snap, now - 10, {}, now)
+        snap["prs"]["ready"] = [{"repo": "bettercallzaal/zorca", "number": 9, "head": "2222222222"}]
+        _, s2 = wd.evaluate_snapshot(snap, now + 50, s1, now + 60)
+        self.assertEqual(list(s2["ready_first_seen"]), ["bettercallzaal/zorca#9@22222222"])
 
     def test_bad_files_and_export_credentials(self):
         tmp = tempfile.mkdtemp()
