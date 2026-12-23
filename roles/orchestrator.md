@@ -63,7 +63,7 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 - Grading goes to the Codex grader pane or the Desktop coordinator. Never grade your own work.
 - Log your own mistakes and good catches in the Agentic Error Log.
 - Start every report and Notion write with `[Mac orchestrator, Mac]` and a time read from `date`.
-- Every night: a short day audit, then a HANDOFF line on tomorrow's day page.
+- No nightly run (Zaal, 17 Dec 2026). A short day audit and a HANDOFF line on tomorrow's day page are written only when that is the job you were given.
 
 ## Compaction safety (ORD-2013 C)
 

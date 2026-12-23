@@ -7,17 +7,17 @@ it up. A state with no owner gets one here before anything else.
 
 | Status | Owner queue | Picks it up by |
 |--------|-------------|----------------|
-| Open | The row's Agent (Mac orchestrator or Desktop coordinator) | Hourly tick claims it; the 10-minute check for Urgent |
-| Claimed | The row's Agent | Moves it to Doing the same tick |
+| Open | The row's Agent (Mac orchestrator or Desktop coordinator) | A bounded job claims it (no hourly tick or 10-minute check, Zaal, 17 Dec 2026) |
+| Claimed | The row's Agent | Moves it to Doing in the same job |
 | Doing | The row's Agent | Works it, then sets Needs check with a one-line Result |
-| Needs check | The row's Checker (Desktop coordinator for Mac rows) | Hourly tick: Done, or back to Open with one line |
+| Needs check | The row's Checker (Desktop coordinator for Mac rows) | A checking job: Done, or back to Open with one line |
 | Blocked | The row's Agent | Names the blocker; if it needs Zaal, one line on Waiting on Zaal |
 
 ## Pull requests
 
 | State | Owner queue | Picks it up by |
 |-------|-------------|----------------|
-| No grade at the head (waiting on grade) | Grader (Codex pane or Desktop coordinator, never the author) | The grade queue, first each heartbeat |
+| No grade at the head (waiting on grade) | Grader (Codex pane or Desktop coordinator, never the author) | The grade queue, first in each grading job |
 | NEEDS_REGRADE (grade names an old head) | Grader | Same queue |
 | NEEDS_WORK | The builder who owns the PR | First rule below |
 | CLEAN, CI green | Zaal | One zao-merge line on Waiting on Zaal with the full 40-character head |

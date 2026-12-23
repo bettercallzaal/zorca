@@ -26,7 +26,10 @@ A pane is nudged only when ALL of this holds:
     nudged this run.
 
 THE ONLY TEXT THIS PROGRAM CAN SEND is a tick line: the one bullet under
-"## Loop" in roles/<role>.md of this repo that names "the full tick". It
+"## Loop" in roles/<role>.md of this repo that names "the full tick". A role
+whose Loop section opens a bullet with "No loop, no hourly tick, no
+heartbeat" has retired its tick (Zaal, 17 Dec 2026): it has no tick line, its
+panes are not nudged, and that is not an error. It
 cannot send "y", "yes", "allow", a number or a bare Enter, and it never
 closes, creates or renames a pane.
 
@@ -44,7 +47,8 @@ prompt wording or a folder path.
 
 Exit codes: 0 = nudged, or nothing to nudge. 1 = a send failed. 2 = could not
 run (bad or stale input, the detector's own exit 2, unreadable state, no orca,
-no sender identity, a role file that is missing or has no tick line).
+no sender identity, a role file that is missing, or has no tick line without
+saying the tick is retired).
 """
 import argparse
 import datetime
@@ -83,6 +87,7 @@ CAP = 3                 # nudges per run
 MAX_AGE_MIN = 10        # a detector answer older than this is not acted on
 TICK_MIN, TICK_MAX = 20, 400
 TICK_MARK = "the full tick"
+RETIRED_MARK = "No loop, no hourly tick, no heartbeat"
 STATE_VERSION = 1
 STATE_NAME = "nudge-state.json"
 PANES_NAME = "standing-panes.json"
@@ -129,21 +134,34 @@ def ok_text(text):
             and TICK_MARK in text)
 
 
-def tick_line(role_text):
-    """The tick line of one role file, or None.
-
-    It is the single "- " bullet under "## Loop" that names the full tick,
-    without the bullet mark. Zero or two such bullets is None: the file is
-    not guessed at.
-    """
+def loop_bullets(role_text):
+    """The "- " bullets under "## Loop", without the bullet mark."""
     found, in_loop = [], False
     for raw in str(role_text or "").splitlines():
         line = raw.strip()
         if line.startswith("#"):
             in_loop = bool(re.match(r"##\s+Loop\s*$", line))
             continue
-        if in_loop and line.startswith("- ") and TICK_MARK in line:
+        if in_loop and line.startswith("- "):
             found.append(line[2:].strip())
+    return found
+
+
+def is_retired(role_text):
+    """True when the role file says its tick is retired."""
+    return any(b.startswith(RETIRED_MARK) for b in loop_bullets(role_text))
+
+
+def tick_line(role_text):
+    """The tick line of one role file, or None.
+
+    It is the single "- " bullet under "## Loop" that names the full tick,
+    without the bullet mark. Zero or two such bullets is None: the file is
+    not guessed at. A retired role has no tick line, whatever else it says.
+    """
+    if is_retired(role_text):
+        return None
+    found = [b for b in loop_bullets(role_text) if TICK_MARK in b]
     return found[0] if len(found) == 1 and ok_text(found[0]) else None
 
 
@@ -163,6 +181,19 @@ def load_ticks(folder):
         if line:
             ticks[role] = line
     return ticks
+
+
+def load_retired(folder):
+    """The roles whose role file says the tick is retired."""
+    retired = set()
+    for role, name in ROLE_FILES.items():
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                if is_retired(f.read()):
+                    retired.add(role)
+        except (OSError, ValueError):
+            pass
+    return retired
 
 
 def role_for(title, mapping, starts=()):
@@ -299,11 +330,12 @@ def _checked_at(doc):
         return None
 
 
-def candidates(doc, mapping, ticks, starts=()):
+def candidates(doc, mapping, ticks, starts=(), retired=()):
     """Pure. The detector's answer -> ([(pane, role)], [(pane, reason)], bad).
 
     Only panes flagged NO_OUTPUT are listed at all. `bad` is the sorted roles
-    of panes that were otherwise fit but whose role file gave no tick line.
+    of panes that were otherwise fit but whose role file gave no tick line and
+    is not in `retired`.
     """
     flags = {}
     for f in doc["flags"]:
@@ -332,6 +364,8 @@ def candidates(doc, mapping, ticks, starts=()):
             reason = "other flags on it"
         elif not role_for(p.get("title"), mapping, starts):
             reason = "not a standing role"
+        elif role_for(p.get("title"), mapping, starts) in retired:
+            reason = "its role has no tick any more"
         elif role_for(p.get("title"), mapping, starts) not in ticks:
             reason = "no tick line for its role"
             bad.add(role_for(p.get("title"), mapping, starts))
@@ -436,9 +470,11 @@ def main(argv=None, sender=None, run=None, which=None, now=None, stdin=None, out
         return 2
 
     # 3. who is fit, on the detector's word
-    ticks = load_ticks(roles or roles_dir())
+    folder = roles or roles_dir()
+    ticks, retired = load_ticks(folder), load_retired(folder)
     # --map is a convenience for dry runs only; it cannot authorize a send.
-    fit, left, bad = candidates(doc, TITLE_ROLES if args.send else mapping, ticks, TITLE_STARTS)
+    fit, left, bad = candidates(doc, TITLE_ROLES if args.send else mapping, ticks, TITLE_STARTS,
+                                 retired)
     if args.send:
         authorized, refused = [], []
         for p, role in fit:

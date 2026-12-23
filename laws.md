@@ -17,7 +17,7 @@ Small pages with an index (Zaal, 7 Dec 2026, ORD-1844):
 
 - No Notion page goes over about 20,000 characters. A page that would grow past that becomes an index plus small child pages plus an archive.
 - Waiting on Zaal is a short index: people waiting, today's top 5, and links to four small pages (Merge batch, Front of deck, Back burner, Closed today). A new ask is one line at the top of the index with a direct link.
-- Every night, done lines move to that day's page under "Waiting on Zaal archive". Copy first, check nothing is lost, delete nothing, keep links working.
+- No nightly run (Zaal, 17 Dec 2026). When a job asks for it, done lines move to that day's page under "Waiting on Zaal archive". Copy first, check nothing is lost, delete nothing, keep links working.
 - Never fetch a long page whole to add one line. Insert the line, or read the index.
 
 Standing order (Zaal, 7 Dec 2026, ORD-1837), not yet on the laws page:
@@ -34,7 +34,7 @@ No orphan states (Zaal, 8 Dec 2026, ORD-1951), not yet on the laws page. Full ta
 Order maker, one watchdog, today and backlog (Zaal, 12 Dec 2026, ORD-2237 Q1, Q2, Q4, Q5), not yet on the laws page:
 
 - New orders are made in one place: the ORDER MAKER lane. Max chat, Mac and Desktop lanes, watchers, Muse, Hermes and the CRM router send it a request instead of filing orders directly. A lane still files its own send-back rows, rows for its own work and answer rows. Muse, Hermes and the CRM router are the existing Zaal-side bots; the lane gets an owners.md entry when it is created. It checks for an existing order first (fold in, never duplicate), merges duplicates, writes the order complete (who, what, done-when), sizes it, picks one owner machine and respects the cap of 3 in progress (count of Claimed plus Doing rows per machine, read from Agent orders Status). It merges only duplicates it finds while making an order; the standing-go-list item for agents stays for existing rows. It runs on the VPS if `claude auth status` there shows signed in, else on the Mac, and reports requests in, orders made, merged and refused in the morning brief.
-- One WATCHDOG on the live board, every 10 minutes around the clock, replaces Claude Watch, Codex Watch and the Antigravity watcher from the day it is running (date set by Zaal); until then the current watchers and scripts stay in force. It flags stalls on the day page and pages Telegram at most once an hour, only for a blocked basic or security.
+- One WATCHDOG on the live board, every 10 minutes around the clock, replaces Claude Watch, Codex Watch and the Antigravity watcher from the day it is running (date set by Zaal); until then the current watchers and scripts stay in force. Nothing in this repo starts it: whether the 17 Dec no-heartbeat rule (rule 7) cancels or excepts it is not decided here, so it does not start without Zaal's word. It flags stalls on the day page and pages Telegram at most once an hour, only for a blocked basic or security.
 - Agent orders gets two views: TODAY (created in the last 24 hours, or Urgent and not closed, or Status changed in the last 24 hours; UTC) and BACKLOG (everything else). Workers pull from TODAY first, then BACKLOG oldest first. TODAY is the pull view; `scripts/urgent-check.sql` stays as it is and runs only when a job asks for it (no ten-minute alarm, Zaal, 17 Dec 2026). Nothing is closed for age.
 - Max chat only talks with Zaal and sends requests to the order maker. It runs no board queries or checks, except reading what it needs to answer him.
 
