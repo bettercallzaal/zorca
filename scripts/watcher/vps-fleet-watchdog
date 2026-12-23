@@ -21,7 +21,20 @@ when:
      rows than inspected) does not reset any stall timer. A list can look
      complete and still be short (one owner's search failed), so a PR in
      neither the ready nor the attention list keeps its timer and cooldown
-     for 4 hours after it was last seen on the ready list.
+     for 4 hours after it was last seen on the ready list. A PR in the
+     attention list only because GitHub reports mergeable UNKNOWN keeps both.
+
+A recovery notice goes out only for an alert that was really sent and has not
+had its recovery yet.
+
+A snapshot must hold non-empty `system`, `desktop` and `prs` objects; without
+them it is reported like an unreadable one and claims no recovery.
+
+If the watchdog state file cannot be read or saved, one alert about that is
+sent (again after each cooldown) and nothing else. An unreadable file is left
+as it is, for a person to look at. A marker beside the state file, or in the
+temp directory, records that the alert went; if neither can be written, the
+alert repeats on each run rather than staying silent.
 
 A time in the future is not trusted: a snapshot dated more than 60 seconds
 ahead is not fresh, a future last-sent time counts as expired, and a future
@@ -29,13 +42,16 @@ PR timer restarts from now.
 
 Zero LLM calls. Zero secrets printed. Meant to be run by cron; this file sets
 no schedule. The stall threshold defaults to 7200 seconds and --pr-stall-seconds
-overrides it. Exits 1 if any alert could not be sent.
+overrides it. Exits 1 if any alert could not be sent or the state file is
+unusable.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -49,6 +65,8 @@ DASHBOARD_URL_ENV = "ZAO_FLEET_DASHBOARD_URL"
 PR_STALL_PREFIX = "ready_pr_stalled:"
 # How long a PR that a complete-looking read did not show keeps its stall timer.
 PR_UNSEEN_KEEP_SECONDS = 14400
+# Without these a snapshot says nothing: a failed fetch is pushed as {}.
+REQUIRED_BLOCKS = ("system", "desktop", "prs")
 # The snapshot may be written just after the clock is read; more than this is
 # a wrong clock or file time.
 FUTURE_SLACK_SECONDS = 60
@@ -80,12 +98,36 @@ def parse_size_gb(raw):
     return val * _UNIT_TO_GB.get(unit, 1.0)
 
 
-def load_json_safe(path, default):
+def load_state(path):
+    """Return (state, error). A missing file is a first run, not an error."""
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return default
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError) as err:
+        return {}, type(err).__name__
+    if not isinstance(data, dict):
+        return {}, "not a JSON object"
+    return data, None
+
+
+def usable_snapshot(snapshot):
+    return isinstance(snapshot, dict) and all(
+        isinstance(snapshot.get(k), dict) and snapshot[k] for k in REQUIRED_BLOCKS
+    )
+
+
+def merge_state_unknown(row):
+    """True when GitHub's mergeable UNKNOWN is all that took a PR off the ready list."""
+    return (
+        row.get("mergeable") == "UNKNOWN"
+        and row.get("verdict", "CLEAN") == "CLEAN"
+        and bool(row.get("verdict_pinned", True))
+        and row.get("ci", "GREEN") == "GREEN"
+        and not row.get("draft")
+        and "HOLD" not in str(row.get("title") or "").upper()
+    )
 
 
 def save_json_atomic(path, data):
@@ -179,11 +221,13 @@ def evaluate_snapshot(
         # A send time in the future (the clock moved back) counts as expired.
         return last > now or (now - last) >= cooldown_seconds
 
+    # active[key] means an alert went out and its recovery has not. A condition
+    # that returns inside the cooldown sends neither.
     def record_alert(key, severity, message):
-        new_active[key] = True
         if should_send(key, severity):
             alerts.append({"key": key, "severity": severity, "message": message})
             new_sent[key] = now
+            new_active[key] = True
 
     def clear_alert(key, recovery_message=None):
         was_active = bool(prev_active.get(key))
@@ -196,12 +240,12 @@ def evaluate_snapshot(
     # 1. Mac bridge freshness
     future = snapshot_mtime is not None and snapshot_mtime - now > FUTURE_SLACK_SECONDS
     age = None if snapshot_mtime is None or future else max(0.0, now - snapshot_mtime)
-    if snapshot is None or age is None or age > stale_seconds:
+    if not usable_snapshot(snapshot) or age is None or age > stale_seconds:
         mins = int(age // 60) if age is not None else None
         detail = f"{mins}m old" if mins is not None else "missing"
         message = f"[FLEET WATCHDOG] Mac bridge snapshot is {detail} (threshold {stale_seconds // 60}m). Mac may be asleep, offline, or zoe-bridge-sync stopped."
         if age is not None and age <= stale_seconds:
-            message = "[FLEET WATCHDOG] Mac bridge snapshot is unreadable or not a JSON object. Check zoe-bridge-sync."
+            message = "[FLEET WATCHDOG] Mac bridge snapshot is unreadable, not a JSON object or missing fields it needs. Check zoe-bridge-sync."
         if future:
             message = "[FLEET WATCHDOG] Mac bridge snapshot is dated in the future, so its age is unknown. Check the clock and the file time."
         record_alert("bridge_stale", "crit", message)
@@ -311,11 +355,19 @@ def evaluate_snapshot(
         f"{p.get('repo') or '?'}#{p.get('number')}"
         for p in (*ready_list, *(prs.get("attention") or []))
     }
+    # GitHub often reports UNKNOWN for a while after the base branch moves.
+    unknown_prs = {
+        f"{p.get('repo') or '?'}#{p.get('number')}@{(p.get('head') or '')[:8]}"
+        for p in prs.get("attention") or []
+        if merge_state_unknown(p)
+    }
     for pkey, first_seen in prev_pr_first.items():
         if pkey in new_pr_first:
             continue
         last_seen = min(float(prev_pr_last.get(pkey) or now), now)
-        if complete and (pkey.rsplit("@", 1)[0] in seen_prs or now - last_seen >= PR_UNSEEN_KEEP_SECONDS):
+        if pkey in unknown_prs:
+            last_seen = now
+        elif complete and (pkey.rsplit("@", 1)[0] in seen_prs or now - last_seen >= PR_UNSEEN_KEEP_SECONDS):
             continue
         new_pr_first[pkey] = first_seen
         new_pr_last[pkey] = last_seen
@@ -357,8 +409,8 @@ def evaluate_snapshot(
 def restore_failed_delivery(key, new_state, prior, keys=None):
     """Restore the prior cooldown for an alert whose Telegram send failed.
 
-    Normal alert: restore the prior cooldown so the next tick retries. Its
-    active flag stays set, because the condition is still true.
+    Normal alert: restore the prior cooldown so the next tick retries, and the
+    prior active flag, so an alert nobody got is never followed by a recovery.
     Recovery notice (key ends in _recovered): the condition was already
     marked inactive, so mark it active again (and restore its prior
     last_sent) so the next healthy check emits the recovery again.
@@ -380,6 +432,46 @@ def restore_failed_delivery(key, new_state, prior, keys=None):
         new_state.setdefault("last_sent", {})[key] = prior_sent[key]
     else:
         new_state.setdefault("last_sent", {}).pop(key, None)
+    prior_active = dict(prior.get("active") or {})
+    if key in prior_active:
+        new_state.setdefault("active", {})[key] = prior_active[key]
+    else:
+        new_state.setdefault("active", {}).pop(key, None)
+
+
+def report_state_problem(problem, args, now, opener):
+    """Send the one alert for an unusable state file. Returns the delivery rows."""
+    digest = hashlib.sha256(os.path.abspath(args.state).encode("utf-8")).hexdigest()[:12]
+    markers = (
+        f"{args.state}.unusable",
+        os.path.join(tempfile.gettempdir(), f"vps-fleet-watchdog-{digest}.unusable"),
+    )
+    for marker in markers:
+        try:
+            age = now - os.path.getmtime(marker)
+        except OSError:
+            continue
+        if -FUTURE_SLACK_SECONDS <= age < args.cooldown_seconds:
+            print(f"vps-fleet-watchdog: {problem}; already alerted", file=sys.stderr)
+            return []
+    alert = {
+        "key": "state_unusable",
+        "severity": "crit",
+        "message": f"[FLEET WATCHDOG] {problem}. No other alerts are sent until this is fixed. Check the watchdog state file, its permissions and the disk.",
+    }
+    if args.dry_run:
+        return [{**alert, "sent": False, "note": "dry-run"}]
+    ok, note = send_telegram(alert["message"], env_path=args.tg_env, opener=opener)
+    if ok:
+        for marker in markers:
+            try:
+                flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                os.close(os.open(marker, flags, 0o600))
+                os.utime(marker, (now, now))
+                break
+            except OSError:
+                continue
+    return [{**alert, "sent": ok, "note": note}]
 
 
 def main(argv=None, opener=None):
@@ -413,23 +505,31 @@ def main(argv=None, opener=None):
     if not isinstance(snapshot, dict):
         snapshot = None
 
-    prior = load_json_safe(args.state, {})
-    if not isinstance(prior, dict):
-        prior = {}
-    alerts, new_state = evaluate_snapshot(
-        snapshot,
-        mtime,
-        prior,
-        now,
-        stale_seconds=args.stale_seconds,
-        min_ssd_gb=args.min_ssd_gb,
-        pr_stall_seconds=args.pr_stall_seconds,
-        cooldown_seconds=args.cooldown_seconds,
-        dashboard_url=args.dashboard_url,
-    )
+    prior, state_error = load_state(args.state)
+    problem = f"Watchdog state file cannot be read ({state_error})" if state_error else None
+    alerts = []
+    if not problem:
+        alerts, new_state = evaluate_snapshot(
+            snapshot,
+            mtime,
+            prior,
+            now,
+            stale_seconds=args.stale_seconds,
+            min_ssd_gb=args.min_ssd_gb,
+            pr_stall_seconds=args.pr_stall_seconds,
+            cooldown_seconds=args.cooldown_seconds,
+            dashboard_url=args.dashboard_url,
+        )
+        # Saved before anything is sent: an alert that cannot be recorded would
+        # go out again on every run.
+        if not args.dry_run:
+            try:
+                save_json_atomic(args.state, new_state)
+            except OSError as err:
+                problem = f"Watchdog state file cannot be saved ({type(err).__name__})"
+                alerts = []
 
     delivery = []
-    prior_sent = dict(prior.get("last_sent") or {})
     for a in alerts:
         if args.dry_run:
             delivery.append({**a, "sent": False, "note": "dry-run"})
@@ -439,18 +539,25 @@ def main(argv=None, opener=None):
             if not ok:
                 restore_failed_delivery(a["key"], new_state, prior, keys=a.get("keys"))
 
-    if not args.dry_run:
-        save_json_atomic(args.state, new_state)
+    # Save again only to undo the cooldowns of failed sends.
+    if not problem and not args.dry_run and any(not d["sent"] for d in delivery):
+        try:
+            save_json_atomic(args.state, new_state)
+        except OSError as err:
+            problem = f"Watchdog state file cannot be saved ({type(err).__name__})"
+
+    if problem:
+        delivery += report_state_problem(problem, args, now, opener)
 
     if args.as_json:
         print(json.dumps({"alerts": delivery, "checked_at": now}, indent=2))
     else:
         if not delivery:
-            print("vps-fleet-watchdog: OK (0 alerts)")
+            print(f"vps-fleet-watchdog: {'NOT OK' if problem else 'OK'} (0 alerts)")
         else:
             for d in delivery:
                 print(f"{d['severity'].upper():4} {d['key']}: {d['note']} | {d['message']}")
-    if not args.dry_run and any(not d["sent"] for d in delivery):
+    if not args.dry_run and (problem or any(not d["sent"] for d in delivery)):
         return 1
     return 0
 

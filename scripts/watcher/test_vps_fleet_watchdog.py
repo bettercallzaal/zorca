@@ -12,6 +12,8 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.parse
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET = os.path.join(HERE, "vps-fleet-watchdog")
@@ -345,7 +347,7 @@ class VpsFleetWatchdogTests(unittest.TestCase):
         for name, prs in (
             ("loading", {"inspected": 0, "ready": [], "attention": []}),
             ("failed lookup", {"inspected": 1, "ready": [], "attention": []}),
-            ("no pr block", None),
+            ("no ready list", {"total_open": 1}),
         ):
             with self.subTest(name):
                 gap = healthy_snapshot()
@@ -442,13 +444,184 @@ class VpsFleetWatchdogTests(unittest.TestCase):
 
         for body in ("[1, 2]", "{not json"):
             with self.subTest(body=body):
-                for path, text in ((snap_path, body), (state_path, "[]")):
+                for path, text in ((snap_path, body), (state_path, "{}")):
                     with open(path, "w", encoding="utf-8") as fh:
                         fh.write(text)
                 rc = wd.main(["--snapshot", snap_path, "--state", state_path, "--tg-env", env_path], opener=broken_opener)
                 self.assertEqual(rc, 1)
                 self.assertIn(b"unreadable", sent[-1])
                 self.assertNotIn(b"0m+old", sent[-1])
+
+    def test_unknown_mergeable_keeps_timer_and_cooldown(self):
+        now = 1_700_000_000.0
+        pr = {"repo": "bettercallzaal/zorca", "number": 9, "head": "9999999999",
+              "mergeable": "MERGEABLE", "verdict": "CLEAN", "verdict_pinned": True,
+              "ci": "GREEN", "draft": False, "title": "fix"}
+        ready = healthy_snapshot()
+        ready["prs"] = {"inspected": 1, "ready": [pr], "attention": []}
+        unknown = healthy_snapshot()
+        unknown["prs"] = {"inspected": 1, "ready": [], "attention": [{**pr, "mergeable": "UNKNOWN"}]}
+        _, st = wd.evaluate_snapshot(ready, now - 10, {}, now)
+        # Two UNKNOWN reads before two hours: the clock keeps running.
+        for t in (3600, 3900):
+            alerts, st = wd.evaluate_snapshot(unknown, now + t - 10, st, now + t)
+            self.assertEqual(alerts, [])
+        alerts, st = wd.evaluate_snapshot(ready, now + 7190, st, now + 7200)
+        self.assertEqual([a["key"] for a in alerts], ["ready_pr_stalled"])
+        # One UNKNOWN read after the alert keeps its cooldown.
+        _, st = wd.evaluate_snapshot(unknown, now + 7490, st, now + 7500)
+        alerts, st = wd.evaluate_snapshot(ready, now + 7790, st, now + 7800)
+        self.assertEqual(alerts, [])
+        # UNKNOWN with red CI has left the ready list for a real reason.
+        red = healthy_snapshot()
+        red["prs"] = {"inspected": 1, "ready": [], "attention": [{**pr, "mergeable": "UNKNOWN", "ci": "RED(t)"}]}
+        _, st = wd.evaluate_snapshot(red, now + 7890, st, now + 7900)
+        self.assertEqual(st["ready_first_seen"], {})
+
+    def test_flapping_sends_one_alert_and_one_recovery(self):
+        now = 1_700_000_000.0
+        for name, key, bad, good in (
+            ("desktop", "desktop_offline", ("desktop", {"reachable": False}), ("desktop", {"reachable": True})),
+            ("ssd", "mac_ssd_low", ("system", {"ssd": {"avail": "19G"}}), ("system", {"ssd": {"avail": "20G"}})),
+        ):
+            with self.subTest(name):
+                st, keys, t = {}, [], now
+                for _ in range(6):
+                    for block, value in (bad, bad, good):
+                        t += 300
+                        snap = healthy_snapshot()
+                        snap[block] = value
+                        alerts, st = wd.evaluate_snapshot(snap, t - 10, st, t)
+                        keys += [a["key"] for a in alerts]
+                self.assertEqual(keys, [key, f"{key}_recovered"])
+
+    def test_alert_that_was_never_sent_gets_no_recovery(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        snap["system"]["ssd"]["avail"] = "10G"
+        alerts, st = wd.evaluate_snapshot(snap, now - 10, {}, now)
+        wd.restore_failed_delivery(alerts[0]["key"], st, {})
+        alerts, _ = wd.evaluate_snapshot(healthy_snapshot(), now + 290, st, now + 300)
+        self.assertEqual(alerts, [])
+
+    def test_snapshot_without_needed_fields_is_not_ok_and_claims_no_recovery(self):
+        now = 1_700_000_000.0
+        _, down = wd.evaluate_snapshot(None, None, {}, now)
+        partial = [{}]
+        for block in ("system", "desktop", "prs"):
+            snap = healthy_snapshot()
+            del snap[block]
+            partial.append(snap)
+        for snap in partial:
+            with self.subTest(keys=sorted(snap)):
+                alerts, _ = wd.evaluate_snapshot(snap, now - 10, {}, now)
+                self.assertEqual([a["key"] for a in alerts], ["bridge_stale"])
+                alerts, _ = wd.evaluate_snapshot(snap, now + 290, down, now + 300)
+                self.assertEqual(alerts, [])
+
+    def test_incomplete_read_keeps_timers_past_the_keep_time(self):
+        now = 1_700_000_000.0
+        pr = {"repo": "bettercallzaal/zorca", "number": 9, "head": "9999999999"}
+        full = healthy_snapshot()
+        full["prs"] = {"inspected": 1, "ready": [pr], "attention": []}
+        _, s1 = wd.evaluate_snapshot(full, now - 10, {}, now)
+        later = now + wd.PR_UNSEEN_KEEP_SECONDS + 3600
+        for name, prs in (
+            ("loading", {"inspected": 0, "ready": [], "attention": []}),
+            ("failed lookup", {"inspected": 1, "ready": [], "attention": []}),
+            ("no ready list", {"total_open": 1}),
+        ):
+            with self.subTest(name):
+                gap = healthy_snapshot()
+                gap["prs"] = prs
+                _, s2 = wd.evaluate_snapshot(gap, later - 10, s1, later)
+                self.assertEqual(s2["ready_first_seen"], s1["ready_first_seen"])
+
+    def test_stale_snapshot_keeps_pr_timers(self):
+        now = 1_700_000_000.0
+        snap = healthy_snapshot()
+        snap["prs"]["ready"] = [{"repo": "bettercallzaal/zorca", "number": 9, "head": "9999999999"}]
+        _, s1 = wd.evaluate_snapshot(snap, now - 10, {}, now)
+        _, s2 = wd.evaluate_snapshot(snap, now - 10, s1, now + 3600)
+        self.assertEqual(s2["ready_first_seen"], s1["ready_first_seen"])
+        self.assertEqual(s2["ready_last_seen"], s1["ready_last_seen"])
+        alerts, _ = wd.evaluate_snapshot(snap, now + 7190, s2, now + 7200)
+        self.assertIn("ready_pr_stalled", [a["key"] for a in alerts])
+
+    def _run_main(self, state_path, tmp, fail=False):
+        snap_path, env_path = os.path.join(tmp, "fleet.json"), os.path.join(tmp, "tg.env")
+        snap = healthy_snapshot()
+        snap["system"]["ssd"]["avail"] = "10G"
+        with open(snap_path, "w", encoding="utf-8") as fh:
+            json.dump(snap, fh)
+        with open(env_path, "w", encoding="utf-8") as fh:
+            fh.write("ZOE_BOT_TOKEN=000000:FAKE_TEST_TOKEN_NOT_REAL\nZAAL_TELEGRAM_ID=FAKE_TEST_CHAT_ID\n")
+        sent = []
+
+        class Reply:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def opener(req, timeout=15):
+            sent.append(urllib.parse.parse_qs(req.data.decode())["text"][0])
+            if fail:
+                raise OSError("network down")
+            return Reply()
+
+        rc = wd.main(["--snapshot", snap_path, "--state", state_path, "--tg-env", env_path], opener=opener)
+        return rc, sent
+
+    def _temp_dir(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        patcher = mock.patch.object(wd.tempfile, "gettempdir", return_value=tmp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return tmp
+
+    def test_unreadable_state_sends_one_alert_and_leaves_the_file(self):
+        for body in ("{not json", "[1]", ""):
+            with self.subTest(body=body):
+                tmp = self._temp_dir()
+                state_path = os.path.join(tmp, "state.json")
+                with open(state_path, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+                rc, sent = self._run_main(state_path, tmp)
+                self.assertEqual((rc, len(sent)), (1, 1))
+                self.assertIn("cannot be read", sent[0])
+                rc, sent = self._run_main(state_path, tmp)
+                self.assertEqual((rc, sent), (1, []))
+                with open(state_path, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), body)
+
+    def test_unsavable_state_sends_one_alert_and_nothing_else(self):
+        tmp = self._temp_dir()
+        # The parent of the state path is a file, so no save can succeed.
+        blocker = os.path.join(tmp, "blocker")
+        with open(blocker, "w", encoding="utf-8") as fh:
+            fh.write("x")
+        state_path = os.path.join(blocker, "state.json")
+        with mock.patch.object(wd, "load_state", return_value=({}, None)):
+            rc, sent = self._run_main(state_path, tmp)
+            self.assertEqual((rc, len(sent)), (1, 1))
+            self.assertIn("cannot be saved", sent[0])
+            self.assertNotIn("SSD", sent[0])
+            rc, sent = self._run_main(state_path, tmp)
+            self.assertEqual((rc, sent), (1, []))
+
+    def test_failed_state_alert_is_tried_again(self):
+        tmp = self._temp_dir()
+        state_path = os.path.join(tmp, "state.json")
+        with open(state_path, "w", encoding="utf-8") as fh:
+            fh.write("[]")
+        for _ in range(2):
+            rc, sent = self._run_main(state_path, tmp, fail=True)
+            self.assertEqual((rc, len(sent)), (1, 1))
 
     def test_send_telegram_error_never_leaks_bot_token(self):
         with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tf:
