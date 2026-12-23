@@ -64,6 +64,29 @@ class Replies(unittest.TestCase):
                   "Explored 1 file (SKILL.md)", "Checked 1 task", "Ran 6 commands, checked 1 task, killed 1 task (x"]
         self.assertEqual(nc.replies(screen(*shapes)), [])
 
+    def test_monitor_events_are_not_replies(self):
+        self.assertEqual(nc.replies(screen('Monitor event: "CI watch"', 'Monitor event: "merge of #1"')), [])
+
+    def test_survey_and_stop_hook_lines_are_not_replies(self):
+        shapes = ["How is Claude doing this session? (optional)", "Ran 1 stop hook", "Ran 8 stop hooks"]
+        self.assertEqual(nc.replies(screen(*shapes)), [])
+
+    def test_background_agent_launch_lines_are_not_replies(self):
+        shapes = ["1 background agent launched", "2 background agents launched",
+                  "3 background agents launched (\u2193 to manage)"]
+        self.assertEqual(nc.replies(screen(*shapes)), [])
+
+    def test_program_lines_after_a_tagged_reply_do_not_flag(self):
+        lines = ["Zaal, watching.", 'Monitor event: "a"', 'Monitor event: "b"']
+        st = {}
+        self.assertEqual(nc.step(st, "p", screen(*lines), 0), ("ok", False))
+        self.assertEqual(st["p"]["misses"], 0)
+
+    def test_sentences_like_program_lines_still_count(self):
+        said = ["Monitor event: the build finished.", "How is Claude doing this? Fine.",
+                "Ran 8 stop hooks and all passed.", "2 background agents launched, waiting on both."]
+        self.assertEqual([b for _, b in nc.replies(screen(*said))], said)
+
     def test_sentences_like_tool_summaries_still_count(self):
         said = ["Ran 25 tests, all pass.", "Ran 2 commands and both passed.", "Explored the file (it is fine).",
                 "Web Search is down.", "Update Todos is done."]
@@ -260,9 +283,9 @@ class NoData(unittest.TestCase):
         self.assertNotIn("hunter", out)
 
     def test_tmux_host_with_no_panes_is_exit_2(self):
-        rc, out = self.canary(lambda cmd, timeout=30: "", "--source", "tmux:ansuz")
+        rc, out = self.canary(lambda cmd, timeout=30: "", "--source", "tmux:example-host")
         self.assertEqual(rc, 2)
-        self.assertIn("WARN tmux:ansuz: no panes to read", out)
+        self.assertIn("WARN tmux:example-host: no panes to read", out)
 
     def test_read_without_usable_text_is_exit_2(self):
         for read in ({}, {"result": None}, {"result": {}}, {"result": {"terminal": {}}},
@@ -277,7 +300,7 @@ class NoData(unittest.TestCase):
     def test_blank_tmux_capture_is_exit_2(self):
         def fake_run(cmd, timeout=30):
             return "s1:0.0\n" if "list-panes" in cmd[-1] else "\n\n"
-        rc, out = self.canary(fake_run, "--source", "tmux:ansuz")
+        rc, out = self.canary(fake_run, "--source", "tmux:example-host")
         self.assertEqual(rc, 2)
         self.assertIn("no usable screen text", out)
 
@@ -290,12 +313,12 @@ class NoData(unittest.TestCase):
 
 class Hosts(unittest.TestCase):
     def test_dash_host_is_refused(self):
-        for h in ("-oProxyCommand=x", "-p", "a b", "zaal@host;rm", "ansuz\n", "zaal@ansuz\n", "ans\u00fcz"):
+        for h in ("-oProxyCommand=x", "-p", "a b", "user@host;rm", "example-host\n", "user@example-host\n", "h\u00f6st"):
             with self.assertRaises(ValueError):
                 nc.check_host(h)
 
     def test_normal_hosts_pass(self):
-        for h in ("zaal@ansuz", "zaal@192.0.2.10", "ansuz"):
+        for h in ("user@example-host", "user@192.0.2.10", "example-host"):
             self.assertEqual(nc.check_host(h), h)
 
     def test_bad_host_exits_2_without_running_ssh(self):
@@ -317,8 +340,8 @@ class Hosts(unittest.TestCase):
                 return "s1:0.0\ns1:0.1\ns2:1.0\nbad;target\n"
             return B + " Zaal, hi\n"
         with mock.patch.object(nc, "run", side_effect=fake_run):
-            got = [p for p, _, _ in nc.panes_tmux("zaal@ansuz")]
-        self.assertEqual(got, ["tmux:zaal@ansuz:s1:0.0", "tmux:zaal@ansuz:s1:0.1", "tmux:zaal@ansuz:s2:1.0"])
+            got = [p for p, _, _ in nc.panes_tmux("user@example-host")]
+        self.assertEqual(got, ["tmux:user@example-host:s1:0.0", "tmux:user@example-host:s1:0.1", "tmux:user@example-host:s2:1.0"])
         self.assertFalse(any("bad;target" in c for c in calls))
 
     def test_session_name_with_space_is_skipped_whole(self):
@@ -330,8 +353,8 @@ class Hosts(unittest.TestCase):
                 return "team work:0.0\nwork:0.0x\ns1:0.0\n"
             return B + " Zaal, hi\n"
         with mock.patch.object(nc, "run", side_effect=fake_run):
-            got = [p for p, _, _ in nc.panes_tmux("zaal@ansuz")]
-        self.assertEqual(got, ["tmux:zaal@ansuz:s1:0.0"])
+            got = [p for p, _, _ in nc.panes_tmux("user@example-host")]
+        self.assertEqual(got, ["tmux:user@example-host:s1:0.0"])
         self.assertFalse(any("work:0.0" in c for c in calls if "capture-pane" in c))
 
 
