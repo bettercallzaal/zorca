@@ -253,7 +253,8 @@ All of these must hold. One miss and the pane is left for the phone.
   that same role, by two short lists and nothing fuzzy.
   Case, extra spaces and a leading spinner are ignored.
   - Whole title: `orchestrator`, `orchestrator (Mac)`, `coordinator`,
-    `coordinator (PC)`, `coordinator (Desktop)`.
+    `coordinator (PC)`, `coordinator (Desktop)`, `Mac: LEAD` (the orchestrator),
+    `Desktop: LEAD` (the coordinator).
   - Opening words: a title that starts with `Mac orchestrator` is the
     orchestrator, one that starts with `Desktop coordinator` is the
     coordinator. The opening must end there or be followed by a space, so
@@ -265,7 +266,8 @@ All of these must hold. One miss and the pane is left for the phone.
   A worker pane is never nudged unless a person adds its current handle to the
   allowlist for that role. If two panes claim one role,
   neither is nudged. Do not give a worker pane a title that starts with
-  `Mac orchestrator` or `Desktop coordinator`.
+  `Mac orchestrator` or `Desktop coordinator`, or the title `Mac: LEAD` or
+  `Desktop: LEAD`.
 - **A fresh read of its screen, taken just before the send**, is a rendered
   screen, shows no approval or question prompt, and shows an idle agent prompt:
   an empty input box (or the Codex placeholder) with no `esc to interrupt`. A
