@@ -26,5 +26,7 @@ Source: Zaal, Max chat, 19:09 Fri 11 Dec 2026, "let's turn it on" (Agent orders 
 - Restart a stuck watcher.
 - Pause a lane whose tool is out of quota.
 - Make a small undoable tweak to your own tick and check prompts.
+- Restart your own machine's offline test runner. (Zaal's go, Wed 23 Dec 2026, ORD-2525.)
+- Stop work on a change that a newer decision of Zaal's replaces, and say which decision. (Zaal's go, Wed 23 Dec 2026, ORD-2525.)
 
 Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain acts, keys or secrets, settings outside this list, and adding anything new to this list. Reassigning a row overrides "write only your own rows" for reassignment only: change the Agent field and log it, nothing else on that row.
