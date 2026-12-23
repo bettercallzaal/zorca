@@ -14,8 +14,9 @@ Two checks, one run:
                   (default Desktop) OR whose Agent is --agent (default
                   Desktop coordinator); "--machine any" drops the filter.
   PANES_OVER_CAP  more live agent panes than --pane-cap (default 8: the seat
-                  plus 7 workers). A live pane holds an agent, is connected
-                  and is not orphaned, as `orca terminal list --json` says.
+                  plus 7 workers). A live pane holds an agent and has
+                  connected true and orphaned false, as `orca terminal list
+                  --json` says. An agent pane missing either is CANNOT_READ.
   CANNOT_READ     the board, the pane list or the state file could not be
                   read, or had the wrong shape (one bad pane entry is enough).
                   Never "all clear": it alerts like a catch and exits 2.
@@ -185,7 +186,7 @@ def live_panes(orca, run=run_cmd):
         if why:
             raise CannotRead("orca terminal list: entry %d %s" % (i, why))
     return [r for r in rows if r.get("agentIdentity")
-            and r.get("connected") is not False and not r.get("orphaned")]
+            and r.get("connected") is True and r.get("orphaned") is False]
 
 
 def bad_pane(row):
@@ -198,7 +199,12 @@ def bad_pane(row):
     if not isinstance(row.get("agentIdentity"), (str, type(None))):
         return "has an agentIdentity that is not text"
     for name in ("connected", "orphaned"):
-        if not isinstance(row.get(name), (bool, type(None))):
+        value = row.get(name)
+        if isinstance(value, bool):
+            continue
+        # An agent pane needs both said outright. A guess either way is wrong:
+        # counting it can start the reaper, skipping it can report all clear.
+        if value is not None or row.get("agentIdentity"):
             return "has a %s that is not true or false" % name
     return None
 

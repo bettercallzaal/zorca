@@ -414,6 +414,21 @@ class VerdictFour(Base):
             self.assertTrue(any("CANNOT_READ: panes: orca terminal list: entry 8" in m for m in self.mails(run)), bad)
             self.assertNotIn("nudge", run.kinds())
 
+    def test_agent_pane_without_connected_or_orphaned_is_not_counted_live(self):
+        for name in ("connected", "orphaned"):
+            missing = pane(9)
+            del missing[name]
+            for bad in (missing, dict(pane(9), **{name: None})):
+                run = FakeRun([pane(i) for i in range(8)] + [bad])
+                with self.assertRaises(sg.CannotRead) as err:
+                    sg.live_panes("orca", run=run)
+                self.assertIn("entry 8 has a %s" % name, str(err.exception))
+
+    def test_plain_shell_without_connected_or_orphaned_is_a_good_entry(self):
+        shell = {"handle": "term_9"}
+        run = FakeRun([pane(1), shell, dict(shell, connected=None, orphaned=None)])
+        self.assertEqual(len(sg.live_panes("orca", run=run)), 1)
+
     def test_plain_shell_without_agent_is_a_good_entry(self):
         shell = pane(9)
         del shell["agentIdentity"]
