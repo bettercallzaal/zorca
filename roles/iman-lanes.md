@@ -60,12 +60,20 @@ written here, IMan's lane rows are filed by Zaal.
 `Who` and the `[IMan]` title prefix are free text anyone can type; they are not proof
 of who filed the row.
 
+## The lane name
+
+`<name>` goes into a branch name (`iman/<name>`), a pane name and a quoted SQL string.
+It may hold only letters a-z and A-Z, digits, and hyphens, is 1 to 40 characters long,
+and starts with a letter or digit. No spaces, quotes or other characters.
+
 ## The query
 
 Every tick, run `scripts/iman-lanes.sql` and act on each row it returns, oldest first.
 It returns up to 20 rows per tick; any more wait for later ticks (41 rows take 3 ticks).
 A title with no name after the colon and space (`[IMan] OPEN LANE:` or
-`[IMan] OPEN LANE:foo`) is not returned. If IMan files one, it stays Open until he fixes it.
+`[IMan] OPEN LANE:foo`), or with a name that breaks the rule in "The lane name" (a
+space, a second space after the colon, a quote), is not returned. It stays Open and
+nothing acts on it until the filer fixes the title.
 
 One tick at a time: ticks run in the seat's own session, one after another, so two
 ticks never act together. As a guard all the same, re-read the row just before
@@ -110,11 +118,12 @@ Fields it reads, all on Agent orders:
 3. Find the matching OPEN row. `scripts/iman-lanes.sql` cannot, because it returns only
    Open rows and the OPEN row is Doing. Run this query instead, with `<name>` exactly as
    in the CLOSE title:
-   `SELECT "Order ID", url FROM "collection://41f074f5-adac-813b-98fe-000b6b8e7180"
+   `SELECT "Order ID", "Result", url FROM "collection://41f074f5-adac-813b-98fe-000b6b8e7180"
    WHERE "Order" = '[IMan] OPEN LANE: <name>' AND "Status" = 'Doing'
    AND "Agent" = 'Desktop coordinator' AND "Kind" = 'Lane' AND "Who" = 'IMan + agent'`.
-   Exactly one row must come back, and its Result must name the pane `iman <name>`.
-   None or more than one: set the CLOSE row Blocked with what was found and stop; do not
+   Exactly one row must come back, and its `Result` must name the pane `iman <name>`
+   (that exact name, not a longer one that starts with it).
+   None, more than one, or a Result that is empty or does not name that pane: set the CLOSE row Blocked with what was found and stop; do not
    close the pane.
 4. Tell the pane to finish its current step, push its branch, and write one handoff
    line (branch, last commit, what is left).
