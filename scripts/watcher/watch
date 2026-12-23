@@ -22,11 +22,12 @@ It stops by itself at --until. It never starts itself and schedules nothing.
 One watcher runs per state folder: a lock that goes stale when its holder stops
 refreshing it.
 
-THE ONLY THING IT CAN SEND is the lead's tick line from its role file, through
-nudge's mail sender, to the one lead handle of this machine, at most once an
-hour, and only when a fresh read shows that lead idle. A turn cannot send: it
-answers yes or no and this file decides. A tab catch a turn calls real is owed
-that line until it goes out or the catch is gone. It never types into a tab.
+THE ONLY THING IT CAN SEND is WAKE_LINE, its own fixed line (not a role file's
+tick line, which may be retired), through nudge's mail sender, to the one lead
+handle of this machine, at most once an hour, and only when a fresh read shows
+that lead idle. A turn cannot send: it answers yes or no and this file decides.
+A tab catch a turn calls real is owed that line until it goes out or the catch
+is gone. It never types into a tab.
 
 Python 3 standard library only. What a turn may do: roles/watcher.md.
 Exit codes: 0 = ran to the end time. 2 = could not start.
@@ -72,6 +73,8 @@ TICK_SEC = 5            # between looks, how often finished turns are picked up
 BOARD_SEC = 3600        # one board check an hour
 AGAIN_SEC = 3600        # the same tab catch wakes Claude again only after this
 WAKE_SEC = 3600         # at most one wake line an hour
+WAKE_LINE = ("The watcher found something for you (ORD-2248). Read its watch-log.txt and the board, "
+             "do that one job, then park.")
 STALE_SEC = 3600        # a claimed row with no news for over this long
 TURN_SEC = 600          # longest one Claude turn may take
 TABS_WAITING = 3        # tab turns running or queued at once; the rest wait
@@ -713,7 +716,7 @@ class Watcher:
 
     def can_wake(self):
         """False when no wake line can ever be sent this run."""
-        return bool(self.lead and self.sender_id and G.load_ticks(G.roles_dir()).get(self.role))
+        return bool(self.lead and self.sender_id)
 
     def wake_for(self, keys, board=False):
         """Wake the lead about board `keys`. A wake that did not go out releases them,
@@ -841,16 +844,15 @@ class Watcher:
             state, "\n".join("- " + t for _, t in new)), TAB_SCHEMA, then)
 
     def wake(self):
-        """Send the lead its tick line if every limit holds. -> what happened."""
+        """Send the lead the wake line if every limit holds. -> what happened."""
         path = os.path.join(self.state_dir, "wake-state.json")
 
         def refuse(why):
             self.say("no wake: " + why)
             return why
 
-        tick = G.load_ticks(G.roles_dir()).get(self.role)
-        if not self.lead or not self.sender_id or not tick:
-            return refuse("it needs a lead handle, a --from handle and a tick line in the role file")
+        if not self.can_wake():
+            return refuse("it needs a lead handle and a --from handle")
         try:
             sent = G.load_nudged(path)
         except N.CannotRun as e:
@@ -868,8 +870,8 @@ class Watcher:
             G.save_nudged(path, {self.lead: now})
         except OSError:
             return refuse("the once-an-hour memory could not be written")
-        send = G.orca_sender(self.orca, self.run, 30, [tick], self.sender_id)
-        result = send(self.lead, tick)
+        send = G.orca_sender(self.orca, self.run, 30, [WAKE_LINE], self.sender_id, fits=WAKE_LINE.__eq__)
+        result = send(self.lead, WAKE_LINE)
         with contextlib.suppress(OSError):  # the hour runs from the end of the send, which can be slow too
             G.save_nudged(path, {self.lead: self.clock()})
         if result == G.SENT:    # one line covers every catch waiting for it

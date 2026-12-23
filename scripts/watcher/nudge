@@ -262,14 +262,14 @@ def _run(argv, timeout):
 _HANDLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
 
 
-def orca_sender(orca_path, run, timeout, allowed, sender_id):
+def orca_sender(orca_path, run, timeout, allowed, sender_id, fits=ok_text):
     """THE ONE PLACE THAT WRITES TO A PANE'S AGENT. -> send(pane_id, text) ->
     SENT or FAILED. It mails the pane through `orca orchestration send`; it
     never types into a pane. It refuses, without running anything, any text
-    that is not one of the tick lines in `allowed`, so no caller can make it
-    say anything else. Subject and body are both that one line. Nothing orca
-    prints is passed on."""
-    allowed = frozenset(t for t in allowed if ok_text(t))
+    that is not in `allowed`, so no caller can make it say anything else.
+    `fits` says what `allowed` may hold; by default only tick lines. Subject
+    and body are both that one line. Nothing orca prints is passed on."""
+    allowed = frozenset(t for t in allowed if fits(t))
 
     def send(pane_id, text):
         if text not in allowed or not all(isinstance(h, str) and _HANDLE.match(h) for h in (pane_id, sender_id)):

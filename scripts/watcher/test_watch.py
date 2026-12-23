@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -111,6 +112,16 @@ class Base(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = tmp.name
+        # Every test runs against role files whose tick is retired (zorca #79):
+        # the watcher has to wake the lead without one.
+        roles = tempfile.TemporaryDirectory()
+        self.addCleanup(roles.cleanup)
+        for name in W.G.ROLE_FILES.values():
+            with open(os.path.join(roles.name, name), "w", encoding="utf-8") as f:
+                f.write("## Loop\n\n- No loop, no hourly tick, no heartbeat (Zaal, 17 Dec 2026).\n")
+        patch = mock.patch.object(W.G, "roles_dir", lambda: roles.name)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def looks(self, watcher, count):
         for _ in range(count):
@@ -310,7 +321,8 @@ class WakeTests(Base):
         self.assertEqual(len(fake.sent), 1)
         argv = fake.sent[0]
         self.assertEqual(argv[argv.index("--to") + 1], LEAD)
-        self.assertEqual(argv[argv.index("--body") + 1], W.G.load_ticks(W.G.roles_dir())["coordinator"])
+        self.assertEqual(argv[argv.index("--body") + 1], W.WAKE_LINE)
+        self.assertEqual(argv[argv.index("--subject") + 1], W.WAKE_LINE)
         fake.now += W.WAKE_SEC
         fake.watcher(self.state, hours=3).wake()
         self.assertEqual(len(fake.sent), 2)
@@ -366,6 +378,16 @@ class WakeTests(Base):
             fake = Fake({LEAD: IDLE})
             fake.watcher(self.state, lead=lead, sender=sender).wake()
             self.assertEqual(fake.sent, [])
+
+    def test_the_wake_line_is_the_watchers_own_and_not_a_tick_line(self):
+        self.assertEqual(W.G.load_ticks(W.G.roles_dir()), {})      # as with zorca #79 merged
+        self.assertNotIn(W.G.TICK_MARK, W.WAKE_LINE)
+        fake = Fake({LEAD: IDLE})
+        self.assertEqual(fake.watcher(self.state).wake(), W.G.SENT)
+        # nudge's own sender still takes tick lines only
+        send = W.G.orca_sender("orca", fake.run, 30, [W.WAKE_LINE], ME)
+        self.assertEqual(send(LEAD, W.WAKE_LINE), W.G.FAILED)
+        self.assertEqual(len(fake.sent), 1)
 
     def test_only_list_read_and_send_are_ever_run(self):
         fake = Fake({LEAD: IDLE, WORK: PROMPT}, rows=[row("ORD-3", status="Open")], wake=True)

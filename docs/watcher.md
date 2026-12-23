@@ -294,7 +294,7 @@ run with a fit pane.
 It sends mail, it does not type. `orca terminal send --help` says: "To message
 another agent, use orca orchestration send; never type into its input." So the
 send is one command, built in one function (`orca_sender`), which refuses any
-text that is not one of those tick lines:
+text it was not given as allowed. From `nudge` that is the tick lines only:
 
 ```sh
 orca orchestration send --from <sender> --to <pane handle> --type handoff \
@@ -364,6 +364,12 @@ taken over, and a watcher that finds its lock taken stops.
 
 A look that cannot list or read every tab is logged as `look failed`, and the
 next last-looked time says `NOT a full look`.
+
+The wake line is the watcher's own fixed line (`WAKE_LINE` in `watch`). It is
+not read from a role file, so retiring a role's tick does not stop the wake:
+
+> The watcher found something for you (ORD-2248). Read its watch-log.txt and the
+> board, do that one job, then park.
 
 A tab catch a turn calls real gets the wake line without the turn having to ask:
 the tab turn cannot see the lead, so the script decides. If the line cannot go
