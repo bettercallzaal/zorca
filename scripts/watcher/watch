@@ -18,6 +18,8 @@ this file composed and the one row it goes on; no turn that reads a screen or
 the board has a write tool.
 
 It stops by itself at --until. It never starts itself and schedules nothing.
+One watcher runs per state folder: a lock that goes stale when its holder stops
+refreshing it.
 
 THE ONLY THING IT CAN SEND is the lead's tick line from its role file, through
 nudge's mail sender, to the one lead handle of this machine, at most once an
@@ -81,6 +83,8 @@ MACHINES = {"coordinator": "Desktop", "orchestrator": "Mac"}
 HOME_ROW = "ORD-2248"   # the only row a write turn is ever pointed at
 HOME_PAGE = "435074f5adac81e28b95efd3c807a689"      # that row's page
 LOG_NAME = "watch-log.txt"
+LOCK_NAME = "watch.lock"
+LOCK_STALE_SEC = 900    # a lock not refreshed for this long has no running holder
 BOARD = "collection://41f074f5-adac-813b-98fe-000b6b8e7180"
 
 TAB_SCHEMA = {          # no free text: nothing a screen says can leave the turn
@@ -399,6 +403,68 @@ def turn_runners(claude, run, write_notion):
     return ask, write if write_notion else None
 
 
+# ---------------------------------------------------------------- one at a time
+
+class Lock:
+    """One watcher per state folder. The holder refreshes the time in the file;
+    a lock older than LOCK_STALE_SEC is taken over."""
+
+    def __init__(self, path, clock=time.time):
+        self.path, self.clock = path, clock
+        self.token = "%d-%s" % (os.getpid(), os.urandom(8).hex())
+
+    def _text(self):
+        return json.dumps({"token": self.token, "at": self.clock()})
+
+    def _read(self):
+        """(holder, when) or None when there is no lock. A file that cannot be
+        parsed (maybe half written) has holder "" and the file's own time."""
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                doc = json.load(f)
+            return str(doc["token"]), float(doc["at"])
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, TypeError, KeyError):
+            with contextlib.suppress(OSError):
+                return "", os.path.getmtime(self.path)
+            return "", self.clock()
+
+    def _write(self):
+        tmp = "%s.tmp.%s" % (self.path, self.token)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(self._text())
+        os.replace(tmp, self.path)
+
+    def take(self):
+        """True when this watcher now holds the lock."""
+        try:
+            with open(self.path, "x", encoding="utf-8") as f:
+                f.write(self._text())
+            return True
+        except FileExistsError:
+            pass
+        held = self._read()
+        if held and abs(self.clock() - held[1]) < LOCK_STALE_SEC:
+            return False
+        self._write()
+        return (self._read() or ("",))[0] == self.token
+
+    def beat(self):
+        """Refresh the lock. False when another watcher has taken it."""
+        held = self._read()
+        if held is None:
+            return self.take()
+        if held[0] == self.token:
+            self._write()
+        return held[0] in (self.token, "")
+
+    def drop(self):
+        if (self._read() or ("",))[0] == self.token:
+            with contextlib.suppress(OSError):
+                os.remove(self.path)
+
+
 # ---------------------------------------------------------------- the watcher
 
 # A working line above a dialog: a spinner mark, then a timer or the interrupt
@@ -429,11 +495,14 @@ def looks_busy(lines):
 
 class Watcher:
     def __init__(self, end, role, lead, sender_id, state_dir, ask, run=None, orca="orca",
-                 clock=time.time, sleep=time.sleep, out=None, start=None, write=None):
+                 clock=time.time, sleep=time.sleep, out=None, start=None, write=None, lock=None):
         self.end, self.role, self.lead, self.sender_id = end, role, lead, sender_id
         self.state_dir, self.ask, self.run, self.orca = state_dir, ask, run or D._run, orca
         self.clock, self.sleep, self.out = clock, sleep, out or sys.stdout
         self.write = write          # None: Notion is not written
+        self.lock, self.lost = lock, False
+        self.unseen = ""            # why the latest look was not a full one
+        self.written = {}           # catch key -> when its finding line was made
         self.start = start or self._thread
         self.pools = {}             # one thread each for tab and board turns
         self.jobs = []              # (lane, future, what to do with the answer)
@@ -459,6 +528,19 @@ class Watcher:
                 f.write("%s %s\n" % (self.stamp(), text))
         except OSError as e:
             self.say("the local log could not be written (%s)" % type(e).__name__)
+
+    def beat(self):
+        """Keep the lock. Once another watcher has it, the end time is now."""
+        if self.lock is None or self.lost:
+            return
+        try:
+            held = self.lock.beat()
+        except OSError as e:
+            self.say("the lock could not be refreshed (%s)" % type(e).__name__)
+            return
+        if not held:
+            self.lost, self.end = True, min(self.end, self.clock())
+            self.note("another watcher has taken the lock; stopping")
 
     # -- writes: only a line this file composed, only on HOME_ROW
 
@@ -531,6 +613,7 @@ class Watcher:
         out, self.screens = io.StringIO(), {}
 
         def run(argv, timeout):
+            self.beat()
             rc, text = self.run(argv, timeout)
             if argv[1:3] == ["terminal", "read"] and rc == 0:
                 with contextlib.suppress(D.CannotRun):
@@ -594,14 +677,15 @@ class Watcher:
         current = {key for _, key, _ in found}
         unread = {p["pane_id"] for p in doc["panes"] if not p["read"]}
         blind = doc["status"] == "unknown" and not doc["panes"]
-        for key, told in list(self.reported.items()):
+        for key, told in list({**self.written, **self.reported}.items()):
             kind, _, rest = key.partition("|")
             if kind in ("STALE", "SAME_PR", "IDLE_OPEN") or key in current:
                 continue
             if blind or rest.split("|")[0] in unread:       # not seen, so not known to be gone
                 continue
             if kind == "APPROVAL_WAIT" or now - told >= AGAIN_SEC:
-                del self.reported[key]
+                self.reported.pop(key, None)
+                self.written.pop(key, None)
         due = {}
         for pane_id, key, text in found:
             if key not in self.reported and now >= self.failed.get(key, (0, 0))[1]:
@@ -614,6 +698,33 @@ class Watcher:
             self.reported.pop(k, None)
             n = self.failed.get(k, (0, 0))[0] + 1
             self.failed[k] = (n, self.clock() + (AGAIN_SEC if n >= TRIES else 0))
+
+    def forget_written(self, keys):
+        """Their line was not written: make it again when they are next found."""
+        for k in keys:
+            self.written.pop(k, None)
+        self.retry_later(keys)
+
+    def wake_for(self, keys, board=False):
+        """Wake the lead about `keys`. A wake that did not go out releases them,
+        so they are found and asked about again; wake() keeps the hourly limit."""
+        if self.wake() == G.SENT:
+            for k in keys:
+                self.failed.pop(k, None)
+            return
+        if not (self.lead and self.sender_id and G.load_ticks(G.roles_dir()).get(self.role)):
+            return          # no wake line can ever be sent this run
+        self.retry_later(keys)
+        try:
+            tried = max(G.load_nudged(os.path.join(self.state_dir, "wake-state.json")).values(), default=None)
+        except N.CannotRun:
+            return
+        if tried is None or self.clock() - tried >= WAKE_SEC:
+            return
+        for k in keys:      # no point asking again before the limit lifts
+            self.failed[k] = (self.failed[k][0], max(self.failed[k][1], tried + WAKE_SEC))
+        if board:           # the board is read again as soon as a line may go
+            self.next_board = max(self.clock() + LOOK_SEC, tried + WAKE_SEC)
 
     def tab(self, pane_id, title, items):
         lines = self.screen(pane_id)[0] if pane_id else None
@@ -633,19 +744,20 @@ class Watcher:
                 self.retry_later(keys)
                 self.say("the Claude turn for tab %s failed; it is tried again later" % (pane_id or "-"))
                 return
-            if verdict.get("real_problem") is True:
+            if verdict.get("real_problem") is True and not all(k in self.written for k in keys):
                 who = pane_id if re.fullmatch(r"[\w-]{1,80}", pane_id or "") else "-"
                 said = sorted({SAID.get(k.split("|")[0], "was flagged") for k in keys})
 
                 def unwritten():        # told again later, not as written
-                    self.retry_later(keys)
+                    self.forget_written(keys)
 
+                self.written.update((k, self.clock()) for k in keys)
                 self.finding("tab %s %s" % (who, " and ".join(said)), unwritten)
-            else:
+            elif verdict.get("real_problem") is not True:
                 for k in keys:
                     self.failed.pop(k, None)
             if verdict.get("wake_lead") is True:
-                self.wake()
+                self.wake_for(keys)
 
         self.turn("tab", prompt, TAB_SCHEMA, then)
 
@@ -670,7 +782,9 @@ class Watcher:
             return
         # With --write-notion this is a write turn of its own, also in a quiet hour.
         # Expected: the board read sees rows others wrote, so it gets no write tool.
-        self.record("Watcher last looked: %s" % self.stamp(),
+        # A look that could not see everything is never stamped as a clean one.
+        short = ", NOT a full look: %s" % self.unseen if self.unseen else ""
+        self.record("Watcher last looked: %s%s" % (self.stamp(), short),
                     "replacing the old 'Watcher last looked' entry if there is one")
         rows = [r for r in answer["rows"] if isinstance(r, dict)]
         if len(rows) >= BOARD_LIMIT:
@@ -680,25 +794,32 @@ class Watcher:
             self.say("the lead tab could not be seen, so idle is not judged")
         # A board catch is written once a run: a second line would add nothing.
         new = [(k, t) for k, t in board_findings(rows, AGENTS[self.role], state, self.clock())
-               if k not in self.reported]
+               if k not in self.reported and self.clock() >= self.failed.get(k, (0, 0))[1]]
         if not new or self.clock() >= self.end:
             return
         self.say("Claude: board finding(s): %s" % "; ".join(t for _, t in new))
         self.reported.update((k, self.clock()) for k, _ in new)
+        keys = [k for k, _ in new]
 
         def unwritten():        # found again at the next board read
-            for k, _ in new:
-                self.reported.pop(k, None)
+            self.forget_written(keys)
 
         def then(verdict):
-            if verdict is not None and verdict.get("wake_lead") is True:
-                self.wake()
+            if verdict is None:
+                self.retry_later(keys)
+                self.say("the Claude turn for the board finding(s) failed; it is tried again later")
+            elif verdict.get("wake_lead") is True:
+                self.wake_for(keys, board=True)
 
-        more = len(new) - 10
-        self.finding("; ".join(t for _, t in new[:10]) + ("; and %d more in the local log" % more
-                                                         if more > 0 else ""), unwritten)
-        for _, t in new[10:]:
-            self.note("finding: " + t)
+        # A finding released by a failed wake already has its line.
+        fresh = [t for k, t in new if k not in self.written]
+        if fresh:
+            self.written.update((k, self.clock()) for k in keys)
+            more = len(fresh) - 10
+            self.finding("; ".join(fresh[:10]) + ("; and %d more in the local log" % more
+                                                  if more > 0 else ""), unwritten)
+            for t in fresh[10:]:
+                self.note("finding: " + t)
         self.turn("board", "EVENT: board findings\nLead tab: %s\n%s\n" % (
             state, "\n".join("- " + t for _, t in new)), TAB_SCHEMA, then)
 
@@ -720,6 +841,7 @@ class Watcher:
         lines, handle = self.screen(self.lead)
         if lines is None or handle != self.lead or not G.is_idle_prompt(lines):
             return refuse("the lead was not seen idle")
+        self.beat()             # a watcher that lost the lock sends nothing
         now = self.clock()      # both limits are judged after the read, which can be slow
         if now >= self.end:
             return refuse("the end time has passed")
@@ -739,6 +861,13 @@ class Watcher:
     def one_look(self):
         self.collect()
         doc = self.look()
+        self.unseen = ""
+        if doc["status"] == "unknown":
+            unread = sum(not p["read"] for p in doc["panes"])
+            self.unseen = ("the detector could not list or read any tab" if not doc["panes"] else
+                           "the detector could not read %d of %d tabs" % (unread, len(doc["panes"])) if unread
+                           else "the detector reported an error")
+            self.note("look failed: %s: %s" % (self.unseen, N.clean("; ".join(doc["errors"]), 300)))
         titles = {p["pane_id"]: p["title"] for p in doc["panes"]}
         due = sorted(self.catches(doc).items(),
                      key=lambda d: not any(k.startswith("APPROVAL_WAIT") for k, _ in d[1]))
@@ -757,19 +886,22 @@ class Watcher:
             try:
                 self.one_look()
             except (OSError, ValueError) as e:
-                self.say("this look failed (%s); trying again next look" % type(e).__name__)
+                self.unseen = "the look failed (%s)" % type(e).__name__
+                self.note("look failed: %s; trying again next look" % self.unseen)
             until = min(started + LOOK_SEC, self.end)
             while self.clock() < until:
                 self.sleep(min(TICK_SEC, until - self.clock()))
+                self.beat()
                 self.collect()
         # Every turn's time limit ends at the end time, so this does not linger.
         # A finished turn can queue a write, which then says it was not written.
         while self.jobs:
-            concurrent.futures.wait([j[1] for j in self.jobs])
+            concurrent.futures.wait([j[1] for j in self.jobs], timeout=TICK_SEC)
+            self.beat()
             self.collect()
         for pool in self.pools.values():
             pool.shutdown()
-        self.say("end time reached; stopped")
+        self.say("stopped: another watcher has the lock" if self.lost else "end time reached; stopped")
         return 0
 
 
@@ -804,13 +936,30 @@ def main(argv=None):
             mine = []
         lead = mine[0] if len(mine) == 1 else None
     os.makedirs(args.state_dir, exist_ok=True)
+    lock = Lock(os.path.join(args.state_dir, LOCK_NAME))
+    try:
+        held = lock.take()
+    except OSError as e:
+        sys.stderr.write("watch: the lock could not be written (%s)\n" % type(e).__name__)
+        return 2
+    if not held:
+        sys.stderr.write("watch: another watcher is running on this state folder (%s). If none is, the lock "
+                         "expires %d minutes after its last refresh.\n" % (lock.path, LOCK_STALE_SEC // 60))
+        return 2
+    try:
+        return _watch(args, end, orca, claude, lead, lock)
+    finally:
+        lock.drop()
+
+
+def _watch(args, end, orca, claude, lead, lock):
     runners = turn_runners(claude, D._run, args.write_notion)
     if runners is None:
         sys.stderr.write("watch: claude is not signed in, or is too old to lock a turn down (try: claude auth status)\n")
         return 2
 
     ask, write = runners
-    w = Watcher(end, args.role, lead, args.sender_id, args.state_dir, ask, orca=orca, write=write)
+    w = Watcher(end, args.role, lead, args.sender_id, args.state_dir, ask, orca=orca, write=write, lock=lock)
     w.say("watching until %s; lead %s; wake line %s; Notion writes %s" % (
         datetime.datetime.fromtimestamp(end).strftime("%Y-%m-%d %H:%M"), lead or "unknown",
         "on" if lead and args.sender_id else "off", "on" if write else "off"))

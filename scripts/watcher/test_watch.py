@@ -56,6 +56,8 @@ class Fake:
         self.now, self.calls, self.prompts, self.sent = NOW, [], [], []
 
     def run(self, argv, timeout):
+        if argv == ["pmset", "-g", "batt"]:         # the detector asks this on a Mac only
+            return 0, "Now drawing from 'AC Power'\n"
         self.calls.append(argv)
         verb = argv[1:3]
         if verb == ["terminal", "list"]:
@@ -367,6 +369,134 @@ class WakeTests(Base):
         self.assertEqual({tuple(c[1:3]) for c in fake.calls},
                          {("terminal", "list"), ("terminal", "read"), ("orchestration", "send")})
         self.assertEqual(len(fake.sent), 1)
+
+
+class FailedWakeTests(Base):
+    def fail_sends(self, fake):
+        real, state = fake.run, {"fail": True, "tried": []}
+
+        def run(argv, timeout):
+            if argv[1:3] == ["orchestration", "send"]:
+                state["tried"].append(fake.now)
+                if state["fail"]:
+                    return 1, ""
+            return real(argv, timeout)
+        fake.run = run
+        return state
+
+    def test_a_failed_send_is_tried_again_after_the_hour(self):
+        for screens, rows in (({LEAD: IDLE, WORK: FULL}, []), ({LEAD: IDLE}, [row("ORD-3", status="Open")])):
+            fake = Fake(screens, rows=rows, wake=True)
+            sends = self.fail_sends(fake)
+            w = fake.watcher(tempfile.mkdtemp(dir=self.state), hours=5)
+            self.looks(w, 2)
+            self.assertEqual((len(sends["tried"]), w.reported), (1, {}), rows)
+            sends["fail"] = False
+            self.looks(w, 24)
+            self.assertEqual(len(sends["tried"]), 2, rows)
+            self.assertGreaterEqual(sends["tried"][1] - sends["tried"][0], W.WAKE_SEC)
+            self.assertLessEqual(sends["tried"][1] - sends["tried"][0], W.WAKE_SEC + W.LOOK_SEC)
+            self.assertEqual(w.out.getvalue().count("watch: finding: "), 1)    # one line, not one a try
+
+    def test_a_lost_board_findings_turn_is_said_and_asked_again(self):
+        fake = Fake({LEAD: IDLE}, rows=[row("ORD-3", status="Open")], wake=True)
+        real, lost = fake.ask, []
+
+        def ask(prompt, schema, timeout):
+            if "EVENT: board findings" in prompt and not lost:
+                lost.append(True)
+                return None
+            return real(prompt, schema, timeout)
+        fake.ask = ask
+        w = fake.watcher(self.state, hours=3)
+        self.looks(w, 1)
+        self.assertIn("turn for the board finding(s) failed", w.out.getvalue())
+        self.assertEqual(w.reported, {})
+        self.looks(w, 12)
+        self.assertEqual(len(fake.sent), 1)
+
+
+class BlindLookTests(Base):
+    def test_a_look_that_cannot_see_is_logged_and_never_stamped_clean(self):
+        for broken, why in (("list", "could not list or read any tab"), ("read", "could not read 1 of 1 tabs")):
+            fake = Fake({LEAD: BUSY})
+            real = fake.run
+            fake.run = lambda argv, timeout: (1, "") if argv[1:3] == ["terminal", broken] else real(argv, timeout)
+            state = tempfile.mkdtemp(dir=self.state)
+            w = fake.watcher(state, hours=4)
+            w.loop()
+            with open(os.path.join(state, W.LOG_NAME), encoding="utf-8") as f:
+                log = f.read().splitlines()
+            self.assertEqual(sum("look failed: the detector " + why in line for line in log), 48, broken)
+            stamps = [line for line in log if "Watcher last looked" in line]
+            self.assertEqual(len(stamps), 4)
+            for line in stamps:
+                self.assertIn("NOT a full look", line)
+
+    def test_a_look_that_sees_again_is_stamped_clean(self):
+        fake = Fake()
+        w = fake.watcher(self.state)
+        w.unseen = "something"
+        w.one_look()
+        self.assertNotIn("NOT a full look", w.out.getvalue())
+
+
+class LockTests(Base):
+    def lock(self, clock):
+        return W.Lock(os.path.join(self.state, W.LOCK_NAME), clock=lambda: clock[0])
+
+    def test_a_held_lock_refuses_a_second_and_a_stale_one_is_taken_over(self):
+        clock = [NOW]
+        first, second = self.lock(clock), self.lock(clock)
+        self.assertTrue(first.take())
+        self.assertFalse(second.take())
+        clock[0] += W.LOCK_STALE_SEC - 1
+        self.assertTrue(first.beat())
+        clock[0] += W.LOCK_STALE_SEC - 1
+        self.assertFalse(second.take())
+        clock[0] += 1
+        self.assertTrue(second.take())
+        self.assertFalse(first.beat())
+        first.drop()                                    # not its own any more
+        self.assertFalse(self.lock(clock).take())
+        second.drop()
+        self.assertTrue(first.take())
+
+    def test_a_watcher_that_lost_the_lock_stops_and_sends_nothing(self):
+        fake = Fake({LEAD: IDLE})
+        clock = [NOW]
+        mine = self.lock(clock)
+        self.assertTrue(mine.take())
+        w = fake.watcher(self.state, hours=4)
+        w.lock = mine
+        clock[0] += W.LOCK_STALE_SEC
+        self.assertTrue(self.lock(clock).take())
+        self.assertEqual(w.wake(), "the end time has passed")
+        w.loop()
+        self.assertEqual((fake.sent, fake.prompts), ([], []))
+        self.assertIn("stopped: another watcher has the lock", w.out.getvalue())
+
+    def test_a_second_start_on_one_state_folder_is_refused(self):
+        codes, ran = [], []
+        keep = W.shutil.which, W.turn_runners, W.Watcher.loop, sys.stdout, sys.stderr
+        argv = ["--until", (datetime.datetime.now() + datetime.timedelta(hours=1)).strftime("%H:%M"),
+                "--state-dir", self.state]
+
+        def loop(watcher):
+            ran.append(True)
+            if len(ran) == 1:
+                codes.append(W.main(argv))
+            return 0
+        W.shutil.which = lambda name: name
+        W.turn_runners = lambda claude, run, write_notion: (None, None)
+        W.Watcher.loop = loop
+        sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+        try:
+            codes.append(W.main(argv))
+            codes.append(W.main(argv))                  # the first one let go of it
+        finally:
+            W.shutil.which, W.turn_runners, W.Watcher.loop, sys.stdout, sys.stderr = keep
+        self.assertEqual((codes, len(ran)), ([2, 0, 0], 2))
 
 
 def flag(argv, name):

@@ -358,6 +358,17 @@ Run it in its own tab from the repo root. Handles come from
 shows it) or `YYYY-MM-DDTHH:MM`, at most 24 hours ahead. It stops by itself
 then; Ctrl-C stops it sooner. Nothing starts it for you.
 
+One watcher runs per state folder. It holds `watch.lock` there and refreshes it
+as it works; a second start exits 2. A lock not refreshed for 15 minutes is
+taken over, and a watcher that finds its lock taken stops.
+
+A look that cannot list or read every tab is logged as `look failed`, and the
+next last-looked time says `NOT a full look`.
+
+A wake that does not go out (the turn failed, the lead was not seen idle, the
+send failed, or the hourly limit) releases its findings, so they are asked about
+again. The finding line is not made twice for that.
+
 | When | What happens |
 |---|---|
 | Every 5 minutes | `detect` runs, with the approval limit at 4 minutes. No model call |
