@@ -26,8 +26,8 @@ Usage:
 
 Output lines start with FLAG, MISS, OK, NOREPLY, SKIP or WARN. Exit 0 on a
 clean run (flags are output, not failures); exit 2 when a source could not be
-read or the state file was unreadable, so a broken read is never mistaken for
-calm.
+read, a source gave no panes, a pane read had no usable text, or the state file
+was unreadable, so a broken read is never mistaken for calm.
 
 Known limits:
   - Only what is on the rendered screen is seen. A reply that scrolled off
@@ -50,9 +50,15 @@ import time
 TAG = "Zaal,"
 BULLETS = ("\u25cf", "\u23fa")  # the reply bullet on Windows/Linux and on the Mac
 # A bullet line that is not a text reply: a tool call such as "Bash(" or
-# "notion-fetch(", or a background notice from the harness.
+# "notion-fetch(", a background notice from the harness, or a collapsed tool
+# summary. Shapes only: a reply that merely opens with "Read " or "Update " is
+# still a reply.
 NOT_REPLY = re.compile(
-    r"^(?:[A-Za-z_][\w.:-]*\(|Agent \"|Task \"|Background |Shell |Update |Read |Write |Edit )"
+    r"^(?:[A-Za-z_][\w.:-]*\("
+    r"|(?:Agent|Task|Shell) \""
+    r"|Background (?:command|task|agent|shell) \""
+    r"|(?:Read|Write|Edit|Update) \d+ (?:files?|lines?)$)"
+    r"|\(ctrl\+o to expand\)$"
 )
 ELAPSED = re.compile(r"\u00b7 (?:\d+h )?(?:\d+m )?\d+s\b")
 SKIP_TITLE = re.compile(r"codex|cmd\.exe|powershell|bash$", re.I)
@@ -78,7 +84,7 @@ def replies(lines):
         for b in BULLETS:
             if s.startswith(b):
                 body = s[len(b):].strip()
-                if body and not NOT_REPLY.match(body):
+                if body and not NOT_REPLY.search(body):
                     ctx = "\n".join(lines[max(0, i - CONTEXT):i + 1])
                     out.append((hashlib.sha1(ctx.encode("utf-8")).hexdigest()[:16], body))
                 break
@@ -176,6 +182,14 @@ def run(cmd, timeout=30):
     return p.stdout
 
 
+def usable(lines):
+    """The screen lines, or None when the read gave no text to judge."""
+    if isinstance(lines, list) and any(isinstance(s, str) and s.strip() for s in lines) \
+            and all(isinstance(s, str) for s in lines):
+        return lines
+    return None
+
+
 def panes_orca():
     data = json.loads(run(["orca", "terminal", "list", "--json"]))
     res = data.get("result", data)
@@ -186,11 +200,12 @@ def panes_orca():
         if not handle or SKIP_TITLE.search(title):
             continue
         out = json.loads(run(["orca", "terminal", "read", "--terminal", handle, "--screen", "--json"]))
-        term = out.get("result", {}).get("terminal", {})
-        if term.get("source") not in (None, "screen"):
+        res = out.get("result") if isinstance(out, dict) else None
+        term = res.get("terminal") if isinstance(res, dict) else None
+        if not isinstance(term, dict) or term.get("source") not in (None, "screen"):
             yield "orca:" + handle, title, None  # no rendered screen: cannot judge
             continue
-        yield "orca:" + handle, title, term.get("tail", [])
+        yield "orca:" + handle, title, usable(term.get("tail"))
 
 
 def check_host(host):
@@ -206,7 +221,7 @@ def panes_tmux(host):
         if not TMUX_TARGET.fullmatch(t):
             continue
         screen = run(ssh + ["tmux capture-pane -p -t '%s'" % t]).splitlines()
-        yield "tmux:%s:%s" % (host, t), t, screen
+        yield "tmux:%s:%s" % (host, t), t, usable(screen)
 
 
 def main(argv=None):
@@ -230,9 +245,12 @@ def main(argv=None):
                 gen = panes_tmux(src.split(":", 1)[1])
             else:
                 raise ValueError("unknown source %r" % src)
+            seen = 0
             for pane, title, lines in gen:
+                seen += 1
                 if lines is None:
-                    print("SKIP %s (%s): no rendered screen" % (pane, title))
+                    broken += 1
+                    print("WARN %s (%s): no usable screen text" % (pane, title))
                     continue
                 kind, latest, flag = step(state, pane, lines, now, a.tag)
                 if flag:
@@ -247,6 +265,9 @@ def main(argv=None):
                     print("OK %s (%s): no new reply, streak %d" % (pane, title, state[pane]["misses"]))
                 else:
                     print("NOREPLY %s (%s)" % (pane, title))
+            if not seen:
+                broken += 1
+                print("WARN %s: no panes to read" % src)
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
             broken += 1
             print("SKIP %s: could not read: %s" % (src, e))

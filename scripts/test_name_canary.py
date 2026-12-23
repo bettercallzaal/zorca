@@ -3,8 +3,11 @@
 
 Run from the repo root:  python3 scripts/test_name_canary.py -v
 """
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
+import json
 import os
 import shutil
 import tempfile
@@ -39,6 +42,17 @@ class Replies(unittest.TestCase):
                  "  " + B + " main", B + " Running red controls \u00b7 2m 0s",
                  B + " Running 1 shell command \u00b7 7s \u2193"]
         self.assertEqual([b for _, b in nc.replies(lines)], ["Zaal, real"])
+
+    def test_untagged_replies_opening_with_a_tool_word_still_count(self):
+        said = ["Read the log, it is fine.", "Write access is fixed.", "Edit done.", "Update: tests pass.",
+                "Shell is restored.", "Background work finished.", "Read 3 files and found it."]
+        self.assertEqual([b for _, b in nc.replies(screen(*said))], said)
+
+    def test_tool_shapes_opening_with_a_tool_word_are_not_replies(self):
+        shapes = ["Read(a.py)", "Write(a.py)", "Edit(a.py)", "Update(a.py)", "Read 1 file", "Read 12 files",
+                  "Read 1 file, ran 1 shell command (ctrl+o to expand)", 'Shell "x" completed',
+                  'Background command "x" completed (exit code 0)']
+        self.assertEqual(nc.replies(screen(*shapes)), [])
 
     def test_mac_bullet(self):
         self.assertEqual([b for _, b in nc.replies(["\u23fa Zaal, hi"])], ["Zaal, hi"])
@@ -163,6 +177,59 @@ class StateFile(unittest.TestCase):
     def test_write_is_atomic_and_leaves_no_temp(self):
         nc.save_state(self.path, {"p": {"misses": 1}})
         self.assertEqual(os.listdir(self.d), ["s.json"])
+
+
+class NoData(unittest.TestCase):
+    """A source or pane that gives nothing to judge is never reported as healthy."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+
+    def canary(self, fake_run, *args):
+        out = io.StringIO()
+        with mock.patch.object(nc, "run", side_effect=fake_run), contextlib.redirect_stdout(out):
+            rc = nc.main(["--state", os.path.join(self.d, "s.json")] + list(args))
+        return rc, out.getvalue()
+
+    def orca(self, terminals, read=None):
+        def fake_run(cmd, timeout=30):
+            return json.dumps({"result": {"terminals": terminals}} if cmd[2] == "list" else read)
+        return self.canary(fake_run)
+
+    def test_no_panes_is_exit_2(self):
+        for terminals in ([], [{"handle": "t1", "title": "powershell"}], [{"title": "no handle"}]):
+            rc, out = self.orca(terminals)
+            self.assertEqual(rc, 2, terminals)
+            self.assertIn("WARN orca: no panes to read", out)
+
+    def test_tmux_host_with_no_panes_is_exit_2(self):
+        rc, out = self.canary(lambda cmd, timeout=30: "", "--source", "tmux:ansuz")
+        self.assertEqual(rc, 2)
+        self.assertIn("WARN tmux:ansuz: no panes to read", out)
+
+    def test_read_without_usable_text_is_exit_2(self):
+        for read in ({}, {"result": None}, {"result": {}}, {"result": {"terminal": {}}},
+                     {"result": {"terminal": {"tail": []}}}, {"result": {"terminal": {"tail": ["", "  "]}}},
+                     {"result": {"terminal": {"tail": "text"}}},
+                     {"result": {"terminal": {"source": "stream", "tail": ["x"]}}}):
+            rc, out = self.orca([{"handle": "t1", "title": "worker"}], read)
+            self.assertEqual(rc, 2, read)
+            self.assertIn("WARN orca:t1 (worker): no usable screen text", out, read)
+            self.assertNotIn("NOREPLY", out, read)
+
+    def test_blank_tmux_capture_is_exit_2(self):
+        def fake_run(cmd, timeout=30):
+            return "s1:0.0\n" if "list-panes" in cmd[-1] else "\n\n"
+        rc, out = self.canary(fake_run, "--source", "tmux:ansuz")
+        self.assertEqual(rc, 2)
+        self.assertIn("no usable screen text", out)
+
+    def test_a_screen_with_text_and_no_reply_is_still_clean(self):
+        rc, out = self.orca([{"handle": "t1", "title": "worker"}],
+                            {"result": {"terminal": {"source": "screen", "tail": ["\u276f "]}}})
+        self.assertEqual(rc, 0)
+        self.assertIn("NOREPLY orca:t1", out)
 
 
 class Hosts(unittest.TestCase):
