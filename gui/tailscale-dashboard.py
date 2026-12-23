@@ -12,7 +12,11 @@ Endpoints:
   GET /health       {"ok": true, "ts_ip": "..."}
 
 Usage:
-  gui/tailscale-dashboard.py [--host IP] [--port 8787] [--no-gh] [--render-once OUT]
+  gui/tailscale-dashboard.py [--host IP] [--port 8787] [--no-gh] [--render-once OUT] [--local mac|desktop]
+
+Run on the Mac (default), it lists local panes as the Mac and reaches the Desktop
+through ORCA_ENVIRONMENT=desktop. Run on the Desktop with --local desktop, it lists
+local panes as the Desktop and reaches the Mac through ORCA_ENVIRONMENT=mac.
 """
 import argparse
 import datetime
@@ -96,7 +100,8 @@ def which_bin(name, fallback=None):
 def run_cmd(args, env=None, timeout=12):
     try:
         proc = subprocess.run(
-            list(args), capture_output=True, text=True, timeout=timeout, env=env
+            list(args), capture_output=True, text=True, timeout=timeout, env=env,
+            encoding="utf-8", errors="replace",
         )
         return proc.returncode, proc.stdout, proc.stderr
     except Exception as err:
@@ -276,6 +281,7 @@ def collect_disk_and_status(home=None, run=run_cmd):
             done_items.append({"name": p.name, "preview": _read_preview_md(p)})
 
     return {
+        "has_status": status_file.exists(),
         "zoe": status.get("zoe", "unknown"),
         "err_vps": status.get("err_vps", 0),
         "grill_queued": status.get("grill_queued", "?"),
@@ -374,10 +380,14 @@ def collect_github_prs(run=run_cmd):
     }
 
 
-def compute_alerts(mac, desktop, sys_info, prs):
+def compute_alerts(mac, desktop, sys_info, prs, local="mac"):
+    # sys_info (disk, load, status file) always describes the machine serving the page.
     alerts = []
-    if sys_info.get("zoe") != "active":
+    no_status = local == "desktop" and not sys_info.get("has_status")
+    if sys_info.get("zoe") != "active" and not no_status:
         alerts.append({"level": "bad", "text": f"ZOE VPS status: {sys_info.get('zoe')}"})
+    if local == "desktop" and not mac.get("reachable"):
+        alerts.append({"level": "warn", "text": "Mac Orca unreachable"})
     if not desktop.get("reachable"):
         alerts.append({"level": "warn", "text": "Windows Desktop Orca unreachable"})
     for host_name, host in (("Mac", mac), ("Desktop", desktop)):
@@ -389,14 +399,22 @@ def compute_alerts(mac, desktop, sys_info, prs):
                 })
     avail_gb = (sys_info.get("ssd") or {}).get("avail_gb")
     if avail_gb is not None and avail_gb < 50:
-        alerts.append({"level": "warn", "text": f"Mac SSD low: {int(round(avail_gb))}G free (~16.8G reclaimable in merged worktrees)"})
+        free = int(round(avail_gb))
+        if local == "desktop":
+            text = f"Desktop SSD low: {free}G free"
+        else:
+            text = f"Mac SSD low: {free}G free (~16.8G reclaimable in merged worktrees)"
+        alerts.append({"level": "warn", "text": text})
     if prs.get("ready"):
         alerts.append({"level": "ok", "text": f"{len(prs['ready'])} CLEAN PR(s) ready to merge right now"})
     return alerts
 
 
 class StateCache:
-    def __init__(self, enable_gh=True, run=run_cmd):
+    def __init__(self, enable_gh=True, run=run_cmd, local="mac"):
+        if local not in ("mac", "desktop"):
+            raise ValueError("local must be mac or desktop")
+        self.local = local
         self.enable_gh = enable_gh
         self.run = run
         self._lock = threading.Lock()
@@ -448,8 +466,12 @@ class StateCache:
 
     def snapshot(self, sync_gh=False, force_gh=False, now=None):
         now = now or datetime.datetime.now()
-        mac = collect_orca_host(None, self.run)
-        desktop = collect_orca_host("desktop", self.run)
+        if self.local == "desktop":
+            mac = collect_orca_host("mac", self.run)
+            desktop = collect_orca_host(None, self.run)
+        else:
+            mac = collect_orca_host(None, self.run)
+            desktop = collect_orca_host("desktop", self.run)
         sys_info = collect_disk_and_status(run=self.run)
         gh_info = self.get_gh(sync=sync_gh, force=force_gh)
 
@@ -460,11 +482,12 @@ class StateCache:
         ]
         week_pct = max(weeks) if weeks else None
         today = now.date()
-        alerts = compute_alerts(mac, desktop, sys_info, gh_info)
+        alerts = compute_alerts(mac, desktop, sys_info, gh_info, self.local)
 
         return {
             "generated_at": now.strftime("%H:%M:%S"),
             "generated_date": now.strftime("%a %b %d"),
+            "local": self.local,
             "week_pct": week_pct,
             "total_working": mac["working_count"] + desktop["working_count"],
             "system": sys_info,
@@ -855,6 +878,8 @@ function renderAll(){{
   const s = STATE;
   const sys = s.system || {{}};
   const prs = s.prs || {{ready:[], attention:[], total_open:"?"}};
+  const localName = s.local === "desktop" ? "Desktop" : "Mac";
+  const allClear = s.local === "desktop" && !sys.has_status ? "Mac or Desktop. ZOE status is not available here." : "Mac, Desktop, or ZOE.";
   const ao = sys.auto_orders || {{inbox:[], done:[]}};
 
   document.getElementById("hdrTime").textContent = `${{s.generated_date || ""}} · ${{s.generated_at || ""}}`;
@@ -869,9 +894,13 @@ function renderAll(){{
   const circ = 2 * Math.PI * 34;
   const offset = circ * (1 - Math.min(100, wk) / 100);
   const ringCol = wk >= 80 ? "var(--bad)" : (wk >= 55 ? "var(--warn)" : "var(--ok)");
+  // Desktop mode: an unreachable machine is not zero panes, so the totals are partial.
+  const macDown = s.local === "desktop" && !s.mac.reachable;
+  const partial = s.local === "desktop" && !(s.mac.reachable && s.desktop.reachable);
+  const partialNote = partial ? " (partial)" : "";
   const fleetHeadline = s.total_working > 0
-    ? `${{s.total_working}} agent${{s.total_working > 1 ? 's' : ''}} actively working`
-    : `Fleet standing by (all panes idle)`;
+    ? `${{s.total_working}} agent${{s.total_working > 1 ? 's' : ''}} actively working${{partialNote}}`
+    : (partial ? `No working panes seen (partial)` : `Fleet standing by (all panes idle)`);
   document.getElementById("heroCard").innerHTML = `
     <div class="ring-wrap">
       <svg viewBox="0 0 80 80">
@@ -883,11 +912,11 @@ function renderAll(){{
     </div>
     <div class="hero-info">
       <h2>${{fleetHeadline}}</h2>
-      <div class="sub">Mac: ${{s.mac.panes.length}} panes (${{s.mac.working_count}} working) · Desktop: ${{s.desktop.reachable ? s.desktop.panes.length + ' panes (' + s.desktop.working_count + ' working)' : 'offline'}}</div>
+      <div class="sub">Mac: ${{macDown ? 'offline' : s.mac.panes.length + ' panes (' + s.mac.working_count + ' working)'}} · Desktop: ${{s.desktop.reachable ? s.desktop.panes.length + ' panes (' + s.desktop.working_count + ' working)' : 'offline'}}</div>
       <div class="hero-meta">
         <span class="pill ${{sys.zoe === 'active' ? 'ok' : 'bad'}}">ZOE: ${{esc(sys.zoe)}}</span>
         <span class="pill acc">${{prs.ready.length}} ready to merge</span>
-        <span class="pill idle">Mac load ${{esc(sys.load)}}</span>
+        <span class="pill idle">${{localName}} load ${{esc(sys.load)}}</span>
       </div>
     </div>`;
 
@@ -897,8 +926,8 @@ function renderAll(){{
   const ssdCol = (ssd.avail_gb !== null && ssd.avail_gb < 50) ? "var(--warn)" : "var(--ok)";
   document.getElementById("kpiGrid").innerHTML = `
     <div class="kpi" onclick="setTab('prs')" style="cursor:pointer"><div class="lab">Ready to Merge</div><div class="val" style="color:var(--ok)">${{prs.ready.length}}<span class="mini">of ${{esc(prs.total_open)}} open</span></div></div>
-    <div class="kpi" onclick="setTab('agents')" style="cursor:pointer"><div class="lab">Active Panes</div><div class="val">${{s.mac.panes.length + s.desktop.panes.length}}<span class="mini">${{s.total_working}} busy</span></div></div>
-    <div class="kpi"><div class="lab">Mac SSD Free</div><div class="val">${{esc(ssd.avail || '?')}}<span class="mini">of ${{esc(ssd.size || '?')}}</span></div><div class="bar"><i style="width:${{usedPct}}%;background:${{ssdCol}}"></i></div></div>
+    <div class="kpi" onclick="setTab('agents')" style="cursor:pointer"><div class="lab">Active Panes</div><div class="val">${{s.mac.panes.length + s.desktop.panes.length}}<span class="mini">${{s.total_working}} busy${{partial ? ', partial' : ''}}</span></div></div>
+    <div class="kpi"><div class="lab">${{localName}} SSD Free</div><div class="val">${{esc(ssd.avail || '?')}}<span class="mini">of ${{esc(ssd.size || '?')}}</span></div><div class="bar"><i style="width:${{usedPct}}%;background:${{ssdCol}}"></i></div></div>
     <div class="kpi" onclick="setTab('inbox')" style="cursor:pointer"><div class="lab">Auto-Orders</div><div class="val">${{ao.inbox.length}}<span class="mini">${{ao.done.length}} done</span></div></div>`;
 
   // Alerts
@@ -906,7 +935,7 @@ function renderAll(){{
   document.getElementById("alertCnt").textContent = alerts.length ? `${{alerts.length}} items` : "All clear";
   document.getElementById("alertList").innerHTML = alerts.length
     ? alerts.map(a => `<div class="alert ${{esc(a.level)}}">${{a.level === 'ok' ? '✓' : (a.level === 'bad' ? '!' : '⚠')}} <span>${{esc(a.text)}}</span></div>`).join("")
-    : `<div class="alert ok">✓ <span>No urgent alerts across Mac, Desktop, or ZOE.</span></div>`;
+    : `<div class="alert ok">✓ <span>No urgent alerts across ${{allClear}}</span></div>`;
 
   // Countdown
   const cd = s.countdown || {{}};
@@ -1002,10 +1031,12 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-gh", action="store_true", help="Skip GitHub PR polling")
     parser.add_argument("--render-once", default=None, help="Render HTML to file and exit")
+    parser.add_argument("--local", choices=("mac", "desktop"), default="mac",
+                        help="Which machine this host is (default: mac)")
     args = parser.parse_args(argv)
 
     ts_ip = args.host or detect_tailscale_ip()
-    cache = StateCache(enable_gh=not args.no_gh)
+    cache = StateCache(enable_gh=not args.no_gh, local=args.local)
 
     if args.render_once:
         snap = cache.snapshot(sync_gh=not args.no_gh)
