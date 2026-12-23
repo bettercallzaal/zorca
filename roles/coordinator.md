@@ -104,6 +104,10 @@ Every hour, write one line to the Fleet status page (https://app.notion.com/p/43
 
 New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull work from the TODAY view first, then BACKLOG oldest first. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.
 
+## No cap, 60-minute stall release (ORD-2232)
+
+No limit on orders in progress per machine; take as many as you can actually work in parallel, while the machine stays responsive (back off when load is high). A Doing or Claimed row with no edit for 60 minutes goes back to Open with one line why. Details: `laws.md`.
+
 ## One coordinator per machine (ORD-2356)
 
 - The seat is the one coordinator on this machine. A scheduled tick runs inside the seat's own session, never as a new session started by an Orca automation or any other scheduler.
