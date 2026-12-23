@@ -26,8 +26,11 @@ there (merged, open, closed, draft) decides. Text before the link counts only
 when no other PR link and no other bare PR number comes earlier on the line.
 A "merged" that sits past another PR number ("pull/68; #69 merged", "#69
 merged; pull/68") is not credited to the link: that claim is AMBIGUOUS.
-A "merged" is ignored if negated ("not merged", "unmerged", "nothing merged", "never merged",
-"not yet merged", "before it merged", "until it merges", "merge is Zaal's").
+A "merged" is ignored if the words right before it negate it ("not merged",
+"unmerged", "nothing merged", "has not been merged", "can't be merged"), put it
+in the future ("will be merged", "to be merged") or make it a condition ("once
+merged", "if merged", "once <link> is merged"). Other phrasings are not read
+and still count as a claim.
 If the stretch names a sha after "at" or "head" (7 to 40 hex), that sha must
 be a prefix of the PR's head sha or its merge commit sha.
 
@@ -56,9 +59,17 @@ import sys
 # (#issuecomment-1), so "pull/68;#69" ends before ";#69"
 PULL = re.compile(r"https?://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)\b(?:/[\w./-]*)?(?:#[A-Za-z][\w-]*)?")
 MERGED = re.compile(r"\bmerged\b", re.I)
+# words right before "merged" that make it no claim: negated ("has not been"),
+# future or possible ("will be", "can't be", "to be") or conditional ("once")
 NEGATION = re.compile(
-    r"(\bnot\s+(?:yet\s+)?|\bun|\bnothing\s+(?:was\s+|is\s+)?|\bnever\s+|\bbefore\s+(?:it\s+|they\s+)?|\bno\s+)$",
+    r"(?:(?:\b(?:not|never|nothing|no|cannot|will|shall|would|should|could|can|may|might|must"
+    r"|once|when|if|until|unless|before|to\s+(?:be|get))|n['\u2019]t|['\u2019]ll)"
+    r"(?:\s+(?:it|they|this|be|been|being|is|are|was|were|get|gets|have|has"
+    r"|yet|ever|actually|soon|then|also|fully))*\s*|\bun)$",
     re.I)
+# "once <link> is merged": the condition sits before the link, the verb after it
+CONDITION_BEFORE = re.compile(r"\b(?:once|when|if|until|unless)\W*$", re.I)
+PRESENT_MERGED = re.compile(r"^\W*(?:is|are|gets?)\s+merged\b", re.I)
 NOT_MERGED_LATER = re.compile(r"\bmerged\s+nothing\b", re.I)
 SHA_NEAR = re.compile(r"\b(?:at|head)\s+(?:sha\s+)?`?([0-9a-f]{7,40})\b")
 WINDOW = 120
@@ -74,9 +85,9 @@ def lines_of(result):
 
 
 def merged_said(text):
-    """True if text says merged and the nearest 'merged' is not negated."""
+    """True if text has a "merged" that is not negated, future or conditional."""
     for m in MERGED.finditer(text):
-        before = text[max(0, m.start() - 20):m.start()]
+        before = text[max(0, m.start() - 40):m.start()]
         if NEGATION.search(before):
             continue
         if NOT_MERGED_LATER.match(text[m.start():]):
@@ -129,6 +140,8 @@ def claims_in(result):
             first = STATE_WORD.search(after)
             if first:
                 said = first.group(1).lower() == "merged" and merged_said(after[:first.end() + 20])
+                if said and CONDITION_BEFORE.search(ln[:start].rstrip(" [(<")) and PRESENT_MERGED.match(after):
+                    said = False
             else:
                 said = merged_said(before)
                 if not said and ((cut and merged_said(window)) or (back and merged_said(whole_before))):

@@ -64,6 +64,23 @@ class Claims(unittest.TestCase):
                      f"grade {PR} before it merged", f"{PR} merged nothing"):
             self.assertEqual(mcc.claims_in(text), [], text)
 
+    def test_future_negated_and_conditional_wording_is_not_a_claim(self):
+        for text in (f"{PR} has not been merged", f"{PR} will be merged by Zaal",
+                     f"to be merged {PR}", f"can't be merged {PR}", f"once merged, {PR}",
+                     f"{PR} hasn't been merged", f"{PR} has not yet been merged",
+                     f"{PR} cannot be merged", f"{PR} won\u2019t be merged", f"{PR} isn't merged",
+                     f"{PR} is waiting to be merged", f"{PR} should be merged today",
+                     f"{PR} will get merged", f"if merged, {PR} closes it",
+                     f"once {PR} is merged, close the row", f"when [{PR}]({PR}) is merged"):
+            self.assertEqual(mcc.claims_in(text), [], text)
+
+    def test_real_claims_survive_the_wider_negation(self):
+        for text in (f"{PR} was merged", f"{PR} has been merged", f"{PR} is merged",
+                     f"{PR} got merged", f"once graded, {PR} merged",
+                     f"when Zaal said go, {PR} merged", f"{PR}: CI could not run, merged anyway",
+                     f"{PR} will not change again; merged"):
+            self.assertEqual(len(mcc.claims_in(text)), 1, text)
+
     def test_merged_on_another_line_is_not_a_claim_for_this_pr(self):
         # Results stack lines; "merged" on one line says nothing about a PR on another.
         self.assertEqual(mcc.claims_in(f"PR opened: {PR}<br />Older line: #12 merged."), [])
