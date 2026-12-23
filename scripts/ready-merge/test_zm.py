@@ -8,7 +8,9 @@ import importlib.util
 import io
 import os
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -109,7 +111,7 @@ class Base(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
 
-    def zm(self, gh, *flags, answer="y", agent=False, tty=True, runner=None, on_ask=None):
+    def zm(self, gh, *flags, answer="y", agent=False, tty=True, runner=None, on_ask=None, clear=None):
         self.runner = runner or Runner()
 
         def ask(q):
@@ -120,7 +122,8 @@ class Base(unittest.TestCase):
                 raise answer
             return answer
         deps = {"batch": self.batch, "gate": GATE, "ready": READY, "gh": gh, "runner": self.runner, "ask": ask,
-                "agent": lambda: agent, "tty": lambda: tty}
+                "agent": lambda: agent, "tty": lambda: tty,
+                "clear": clear or (lambda: None)}
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = ZM.main(["merge", *flags], deps)
@@ -179,6 +182,47 @@ class Merging(Base):
         rc, out = self.zm(gh)
         self.assertEqual((rc, self.runner.calls), (2, []))
         self.assertIn("search failed", out)
+
+
+class TypedAhead(Base):
+    def test_a_y_typed_before_the_question_does_not_merge(self):
+        keys = ["y"]  # pressed while the list was still being read
+
+        def ask(_q):
+            return keys.pop(0) if keys else ""
+        deps = {"batch": self.batch, "gate": GATE, "ready": READY, "gh": FakeGitHub([pr()]), "runner": Runner(),
+                "ask": ask, "agent": lambda: False, "tty": lambda: True, "clear": keys.clear}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ZM.main(["merge"], deps)
+        self.assertEqual(deps["runner"].merges(), [], out.getvalue())
+        self.assertIn("Nothing was merged", out.getvalue())
+
+    def test_keys_are_cleared_once_right_before_the_question(self):
+        order = []
+        self.zm(FakeGitHub([pr()]), clear=lambda: order.append("clear"), on_ask=lambda: order.append("ask"))
+        self.assertEqual(order, ["clear", "ask"])
+
+    def test_keys_that_cannot_be_cleared_refuse_without_asking(self):
+        def broken():
+            raise OSError("no console")
+        rc, out = self.zm(FakeGitHub([pr()]), clear=broken)
+        self.assertEqual((rc, self.asked, self.runner.merges()), (2, [], []), out)
+        self.assertIn("cannot clear the keys", out)
+
+    def test_windows_reads_off_every_waiting_key(self):
+        keys = list("y\r")
+        fake = types.SimpleNamespace(kbhit=lambda: bool(keys), getwch=lambda: keys.pop(0))
+        with mock.patch.dict(sys.modules, {"msvcrt": fake}):
+            ZM.clear_typed_ahead("nt")
+        self.assertEqual(keys, [])
+
+    def test_mac_flushes_the_terminal_input(self):
+        calls, stream = [], object()
+        fake = types.SimpleNamespace(TCIFLUSH=7, tcflush=lambda s, q: calls.append((s, q)))
+        with mock.patch.dict(sys.modules, {"termios": fake}):
+            ZM.clear_typed_ahead("posix", stream)
+        self.assertEqual(calls, [(stream, 7)])
 
 
 class Freeze(Base):
@@ -478,9 +522,19 @@ class SecurityFindings(Base):
             with self.subTest(bad=bad):
                 self.skipped(FakeGitHub([pr()], {1: [verdict(), (ME, bad)]}), "NEEDS_WORK at this head")
 
+    def test_a_later_plain_fail_or_block(self):
+        for bad in ("FAIL", "BLOCK", "Codex: FAIL", "Verdict: REJECTED", "Fail.", "BLOCKED", "REJECTED",
+                    "Claude (fresh context): BLOCK", "Codex - FAIL", "> FAIL", "FAIL - two blockers",
+                    "Looked again.\n\nCodex: FAIL", "**REJECTED**",
+                    "Looked again, **REJECTED - two blockers**"):
+            for login in (ME, "anyone"):
+                with self.subTest(bad=bad, login=login):
+                    self.skipped(FakeGitHub([pr()], {1: [verdict(), (login, bad)]}), "NEEDS_WORK at this head")
+
     def test_control_fail_words_that_are_not_a_verdict(self):
         for note in ("Red control: without the check, three tests fail.", "The build failed once and passed on a rerun.",
-                     "Codex verdict: FAIL at %s" % H2, "The **blocker** from last time is fixed.", "Blocked users page looks right."):
+                     "Codex verdict: FAIL at %s" % H2, "The **blocker** from last time is fixed.", "Blocked users page looks right.",
+                     "Failed: 0", "Codex: fail closed is what this does.", "Codex: FAIL was fixed here."):
             with self.subTest(note=note):
                 self.zm(FakeGitHub([pr()], {1: [("x", note), verdict()]} if "verdict" in note else {1: [verdict(), ("x", note)]}))
                 self.assertEqual(len(self.runner.merges()), 1)

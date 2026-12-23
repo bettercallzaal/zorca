@@ -28,7 +28,7 @@ skips it, and every reason is printed.
   mergeable    GitHub says MERGEABLE and not BLOCKED, BEHIND, DIRTY or UNSTABLE
 
 Nothing merges while the freeze is on (merge_freeze.py), from an agent session, without a real
-terminal, or without one typed y. Right before each merge the PR is read and judged again, so a
+terminal, or without one y typed after the question (keys waiting before it are thrown away). Right before each merge the PR is read and judged again, so a
 moved head, a new hold or a new NEEDS_WORK stops it.
 
 It cannot prove who wrote a comment: all lanes post from one GitHub account, so lane and checker
@@ -89,11 +89,14 @@ _ACCEPT = re.compile(r"^Checker acceptance \(([^)\n]+)\), head ([0-9a-f]{40}): \
 _CLEAN = re.compile(r"^Seat evaluator (?:re-)?verdict(?: \([^\n]*\))?, head ([0-9a-f]{40}): \*\*CLEAN\*\*[ .]*$")
 _NOBODY = ("", "none", "unknown", "tbd", "n/a", "na", "?")
 _NEG = re.compile(r"\b(?:NEEDS[_ -]WORK|CHANGES[_ -](?:NEEDED|REQUESTED))\b", re.I)
-_BAD = r"(?:fail(?:ed|s)?|block(?:ed)?)"
-# FAIL or BLOCK counts after a verdict word ("Re-grade: BLOCKED") or in bold, not as a word in a sentence.
+_BAD = r"(?:fail(?:ed|s)?|block(?:ed)?|reject(?:ed|s)?)"
+# FAIL, BLOCK or REJECTED counts after a verdict word ("Re-grade: BLOCKED"), in bold, or as all a line says,
+# alone ("FAIL") or after a grader's name ("Codex: FAIL"). Not as a word in a sentence.
+_WHO = r"(?:codex|claude|gpt|gemini|opus|sonnet|haiku|fable|neon|antigravity|reviewer|grader|status)\b"
 _NEG_LINE = re.compile(r"^\W*(?:verdict\W*)?" + _NEG.pattern +
                        r"|^[^\n:]*?\b(?:verdict|re ?grade|re-grade|grade|re-?review|result)\b(?:[^\n]*?:)?\W*" + _BAD + r"\b"
-                       r"|^[^\n]*?\*\*(?:\W*" + _BAD + r"[ .!]*\*\*|\W*(?-i:FAIL(?:ED|S)?|BLOCK(?:ED)?)\b)", re.I)
+                       r"|^[^\n]*?\*\*(?:\W*" + _BAD + r"[ .!]*\*\*|\W*(?-i:FAIL(?:ED|S)?|BLOCK(?:ED)?|REJECT(?:ED|S)?)\b)"
+                       r"|^\W*(?:" + _WHO + r"[^\n:]{0,40}?(?::|\s-)\W*)?" + _BAD + r"\b(?=[\s*_`.!]*(?:$|[-(]))", re.I)
 _HEX = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 # The model is the first word in the verdict's parenthesis (laws.md, two grades).
 _FIRST_WORD = re.compile(r"^Seat evaluator (?:re-)?verdict \(\W*([A-Za-z]+)")
@@ -458,6 +461,18 @@ def read_holds(batch, cli, need_file):
     return batch.read_holds(cli)
 
 
+def clear_typed_ahead(os_name=os.name, stream=None):
+    """Throw away every key already waiting, so a y typed while the PRs were still being read is not the yes.
+    Raises when the keys cannot be cleared, and then nothing is asked."""
+    if os_name == "nt":
+        import msvcrt
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+    else:
+        import termios
+        termios.tcflush(stream or sys.stdin, termios.TCIFLUSH)
+
+
 def merge(args, deps=None):
     d = deps or {}
     say = lambda m="": print(m, flush=True)  # noqa: E731
@@ -524,6 +539,12 @@ def merge(args, deps=None):
     if not passed:
         say("\nNothing to merge.")
         return 0
+    try:  # last thing before the question: only a y typed after it counts
+        (d.get("clear") or clear_typed_ahead)()
+    except Exception as e:
+        print("zm: REFUSED, cannot clear the keys typed before the question (%s). Nothing was merged." % e,
+              file=sys.stderr)
+        return 2
     try:
         answer = (d.get("ask") or input)("\nMerge these %d? y/n " % len(passed))
     except (EOFError, KeyboardInterrupt):
