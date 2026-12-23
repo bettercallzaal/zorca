@@ -56,138 +56,106 @@ MERGED_OK = {"merged": True, "state": "closed", "head": HEAD, "merge_commit": ME
 OPEN = {"merged": False, "state": "open", "head": HEAD, "merge_commit": None, "merged_at": None}
 
 
+def shaped(text):
+    """(number, sha, branch) of the one judged claim; fails the test if the line is not the shape."""
+    claims = mcc.claims_in(text)
+    assert len(claims) == 1 and not claims[0][4], (text, claims)
+    return claims[0][1], claims[0][2], claims[0][5]
+
+
 class Claims(unittest.TestCase):
-    def test_plain_claim(self):
-        c = mcc.claims_in(f"Proof: {PR} MERGED at 2026-12-14T01:00Z.")
-        self.assertEqual([(x[0], x[1], x[2]) for x in c], [("o/r", 68, None)])
+    def listed(self, *texts):
+        """Each text is flagged: at least one claim, and none of them judged."""
+        for text in texts:
+            claims = mcc.claims_in(text)
+            self.assertTrue(claims, text)
+            self.assertEqual([c for c in claims if not c[4]], [], text)
 
-    def test_sha_after_at_or_head(self):
-        self.assertEqual(mcc.claims_in(f"{PR} merged at 0170a8e6")[0][2], "0170a8e6")
-        self.assertEqual(mcc.claims_in(f"merged: {PR}, head {HEAD}")[0][2], HEAD)
+    def test_the_allowed_shape(self):
+        for text in (f"{PR} merged", f"{PR} MERGED.", f"{PR} was merged", f"{PR} has been merged",
+                     f"{PR} is merged", f"{PR} got merged", f"{PR}: merged", f"{PR} - **merged**",
+                     f"PR {PR} merged", f"<{PR}> merged", f"- {PR} merged", f"CLOSE: {PR} MERGED.",
+                     f"Proof: {PR} merged", f"Merged: {PR}", f"merged {PR}", f"[{PR}]({PR}) merged",
+                     f"[PR 68]({PR}) merged", f"[#68]({PR}) merged", f"[o/r#68]({PR}) merged"):
+            self.assertEqual(shaped(text), (68, None, None), text)
 
-    def test_negations_are_not_claims(self):
-        for text in (f"{PR} is open, not merged.", f"Nothing merged. {PR} waits on Zaal.",
-                     f"{PR}: never merged", f"{PR} not yet merged", f"{PR} is unmerged",
-                     f"grade {PR} before it merged", f"{PR} merged nothing"):
-            self.assertEqual(mcc.claims_in(text), [], text)
-
-    def test_future_negated_and_conditional_wording_is_not_a_claim(self):
-        for text in (f"{PR} has not been merged", f"{PR} will be merged by Zaal",
-                     f"to be merged {PR}", f"can't be merged {PR}", f"once merged, {PR}",
-                     f"{PR} hasn't been merged", f"{PR} has not yet been merged",
-                     f"{PR} cannot be merged", f"{PR} won\u2019t be merged", f"{PR} isn't merged",
-                     f"{PR} is waiting to be merged", f"{PR} should be merged today",
-                     f"{PR} will get merged", f"if merged, {PR} closes it",
-                     f"once {PR} is merged, close the row", f"when [{PR}]({PR}) is merged"):
-            self.assertEqual(mcc.claims_in(text), [], text)
-
-    def test_real_claims_survive_the_wider_negation(self):
-        for text in (f"{PR} was merged", f"{PR} has been merged", f"{PR} is merged",
-                     f"{PR} got merged", f"once graded, {PR} merged",
-                     f"when Zaal said go, {PR} merged", f"{PR}: CI could not run, merged anyway",
-                     f"{PR} will not change again; merged"):
-            self.assertEqual(len(mcc.claims_in(text)), 1, text)
-
-    def test_merged_on_another_line_is_not_a_claim_for_this_pr(self):
-        # Results stack lines; "merged" on one line says nothing about a PR on another.
-        self.assertEqual(mcc.claims_in(f"PR opened: {PR}<br />Older line: #12 merged."), [])
-
-    def test_line_order_does_not_matter(self):
-        # Newest line on top, as real rows are written: every line is read.
-        top = f"[W5] CLOSE: {PR} MERGED<br />[W1] Stays Needs check."
-        self.assertEqual(len(mcc.claims_in(top)), 1)
-
-    def test_neighbour_merged_does_not_leak(self):
-        # Shapes seen on real rows: "#496 MERGED (head ...), #497 OPEN" and
-        # "#56 MERGED (head ...); #53 CLOSED". Only the merged PRs are claims.
-        a = "https://github.com/o/r/pull/496"
-        b = "https://github.com/o/r/pull/497"
-        line = f"[{a}]({a}) MERGED 2026-12-02 (head ba04388), [{b}]({b}) OPEN (head 984eea0)"
-        self.assertEqual([(x[1], x[2]) for x in mcc.claims_in(line)], [(496, "ba04388")])
-        line2 = f"{a} MERGED (head 9f9219a); {b} CLOSED 2026-12-10, closing comment names #56"
-        self.assertEqual([x[1] for x in mcc.claims_in(line2)], [496])
-
-    def test_merged_before_the_only_link_counts(self):
-        self.assertEqual(len(mcc.claims_in(f"Merged: {PR} at 0170a8e6")), 1)
-
-    def test_short_and_full_sha_of_one_pr_count_once(self):
-        c = mcc.claims_in(f"{PR} merged at 0170a8e6<br />{PR} merged, head {HEAD}")
-        self.assertEqual(len(c), 1)
-
-    def test_bare_pr_number_ends_the_stretch(self):
-        # Codex NEEDS_WORK 7697390609: "pull/68; #69 merged" must not credit 68.
-        for text in (f"{PR}; #69 merged", f"{PR}, PR 69 merged", f"{PR} and PR #69 merged at abc1234",
-                     # Codex 7697627839: no space after the link
-                     f"{PR};#69 merged", f"{PR},#69 merged", f"{PR}#69 merged", f"{PR}/files;#69 merged",
-                     f"{PR}#issuecomment-1;#69 merged", f"{PR};other/repo#68 merged"):
-            c = mcc.claims_in(text)
-            self.assertEqual([(x[1], x[4]) for x in c], [(68, True)], text)
-            self.assertIsNone(c[0][2], text)
-        # the same before the link: "#69 merged; pull/68"
-        self.assertEqual([x[4] for x in mcc.claims_in(f"#69 merged; {PR}")], [True])
-        # its own number is not another PR
-        self.assertEqual([(x[1], x[4]) for x in mcc.claims_in(f"{PR} (#68) merged")], [(68, False)])
-        # its own state word comes first, so the later number does not matter
-        self.assertEqual([x[4] for x in mcc.claims_in(f"{PR} merged; #69 open")], [False])
-        self.assertEqual(mcc.claims_in(f"{PR} open; #69 merged"), [])
-
-    def test_same_number_in_another_repo_is_another_pr(self):
-        # Codex NEEDS_WORK 7697530960: "other/repo#68 merged" must not credit o/r 68.
-        self.assertEqual([x[4] for x in mcc.claims_in(f"{PR}; other/repo#68 merged")], [True])
-        self.assertEqual([x[4] for x in mcc.claims_in(f"other/repo#68 merged; {PR}")], [True])
-        # its own repo and number is the same PR
-        self.assertEqual([x[4] for x in mcc.claims_in(f"{PR} (o/r#68) merged")], [False])
-
-    def test_every_pr_in_a_list_is_judged(self):
-        both = [(68, False), (69, False)]
-        for text in (f"{PR} and {PR2} merged", f"{PR}, {PR2} merged", f"{PR} + {PR2} are both merged",
-                     f"Merged: {PR}, {PR2}", f"[#68]({PR}) and [#69]({PR2}) merged"):
-            self.assertEqual(read(text), both, text)
-        # a bare number in the list cannot be looked up, so it is flagged
-        self.assertEqual(read(f"#68 and {PR2} merged"), [(68, True), (69, False)])
-        self.assertEqual(read(f"o/r#70, #68 and {PR2} merged"), [(68, True), (69, False), (70, True)])
-        for text in (f"once {PR} and {PR2} are merged", f"{PR} and {PR2} not merged"):
-            self.assertEqual(read(text), [], text)
-        # a member with its own state is not given the other's claim
-        self.assertEqual(read(f"Merged: {PR}, {PR2} open"), [(68, False)])
-
-    def test_merged_after_another_state_word_or_on_the_next_line(self):
-        self.assertEqual(read(f"{PR} opened Monday, merged Tuesday"), [(68, False)])
-        self.assertEqual(read(f"{PR} open Monday; merged Tuesday"), [(68, False)])
-        for text in (f"{PR}\nmerged Tuesday", f"{PR} opened Monday<br />Merged Tuesday"):
-            self.assertEqual(read(text), [(68, True)], text)
-        for text in (f"{PR}\nnot merged", f"{PR}\n{PR2} is open", f"{PR} open; merged origin/main in"):
-            self.assertEqual(read(text), [], text)
-
-    def test_sha_after_as_in_capitals_or_short(self):
-        for text, sha in ((f"{PR} merged as deadbeef1", "deadbeef1"), (f"{PR} merged at DEADBEEF1", "deadbeef1"),
-                          (f"{PR} Merged At dead1", "dead1"), (f"{PR} merged as commit `ab12`", "ab12"),
-                          (f"{PR} merged, head 1234", "1234")):
-            self.assertEqual(mcc.claims_in(text)[0][2], sha, text)
-        for text in (f"{PR} merged at 2026-12-14", f"{PR} merged at 1400", f"{PR} merged as a fix"):
-            self.assertIsNone(mcc.claims_in(text)[0][2], text)
+    def test_one_marked_version_is_read(self):
+        for text, sha in ((f"{PR} merged at 0170a8e6", "0170a8e6"), (f"Merged: {PR}, head {HEAD}", HEAD),
+                          (f"{PR} merged, head: deadbee1", "deadbee1"), (f"{PR} merged (head: deadbee1)", "deadbee1"),
+                          (f"{PR} merged (head ba04388)", "ba04388"), (f"{PR} merged as deadbeef1", "deadbeef1"),
+                          (f"{PR} merged at DEADBEEF1", "deadbeef1"), (f"{PR} Merged At dead1", "dead1"),
+                          (f"{PR} merged as commit `ab12`", "ab12"), (f"{PR} merged, head 1234", "1234")):
+            self.assertEqual(shaped(text)[1], sha, text)
 
     def test_named_branch_is_read(self):
         for text, branch in ((f"{PR} merged into main", "main"), (f"{PR} merged to `Master`", "master"),
                              (f"{PR} merged at 0170a8e6 into origin/main.", "main"),
-                             (f"Merged into release/2: {PR}", "release/2"),
-                             (f"{PR} merged into one commit", None), (f"{PR} merged to unblock it", None)):
-            self.assertEqual(mcc.claims_in(text)[0][5], branch, text)
+                             (f"{PR} merged into main at 0170a8e6", "main"), (f"Merged: {PR} into dev", "dev")):
+            self.assertEqual(shaped(text)[2], branch, text)
+        self.listed(f"Merged into release/2: {PR}", f"{PR} merged into one commit", f"{PR} merged to unblock it",
+                    f"{PR} merged into main into dev")
 
-    def test_honest_wording_from_the_dec_23_review_is_not_a_claim(self):
-        for text in (f"Is {PR} merged?", f"{PR} merged?", f"- Has [{PR}]({PR}) been merged yet?",
-                     f"after {PR} is merged", f"{PR} will be reviewed and merged",
-                     f"{PR} will probably be merged", f"{PR} is **not** merged", f"{PR} is not **merged**",
-                     f"{PR} merged: no", f"{PR} **Merged:** no.", f"{PR} closed without being merged",
-                     f"{PR} open, not reviewed or merged"):
-            self.assertEqual(mcc.claims_in(text), [], text)
-        for text in (f"{PR} merged? yes", f"{PR} merged: no conflicts", f"{PR} merged (why is CI red?)",
-                     f"Is CI green? {PR} merged.", f"{PR} merged; CI will be rerun and watched"):
-            self.assertEqual(read(text), [(68, False)], text)
+    def test_round_1_and_2_another_number_takes_no_credit(self):
+        self.listed(*(f"{PR}{rest}" for rest in (
+            "; #69 merged", ", PR 69 merged", " and PR #69 merged at abc1234", ";#69 merged", ",#69 merged",
+            "#69 merged", "/files;#69 merged", "#issuecomment-1;#69 merged", ";other/repo#68 merged",
+            "; other/repo#68 merged", " merged; #69 open", " open; #69 merged", " (#68) merged")))
+        self.listed(f"#69 merged; {PR}", f"other/repo#68 merged; {PR}")
+        self.assertEqual(read(f"{PR}; #69 merged"), [(68, True), (69, True)])
+
+    def test_future_negated_and_conditional_wording_is_never_judged(self):
+        self.listed(*(f"{PR}{rest}" for rest in (
+            " is open, not merged.", ": never merged", " not yet merged", " is unmerged", " merged nothing",
+            " has not been merged", " will be merged by Zaal", " hasn't been merged", " has not yet been merged",
+            " cannot be merged", " won\u2019t be merged", " isn't merged", " is waiting to be merged",
+            " should be merged today", " will get merged", " will be reviewed and merged",
+            " will probably be merged", " is **not** merged", " is not **merged**", " merged: no",
+            " **Merged:** no.", " closed without being merged", " open, not reviewed or merged")))
+        self.listed(f"Nothing merged. {PR} waits on Zaal.", f"grade {PR} before it merged", f"to be merged {PR}",
+                    f"can't be merged {PR}", f"once merged, {PR}", f"if merged, {PR} closes it",
+                    f"once {PR} is merged, close the row", f"when [{PR}]({PR}) is merged",
+                    f"Is {PR} merged?", f"{PR} merged?", f"- Has [{PR}]({PR}) been merged yet?",
+                    f"after {PR} is merged")
+
+    def test_round_4_struck_out_hyphenated_and_conditional(self):
+        self.listed(f"~~{PR} merged~~", f"{PR} ~~merged~~", f"~~{PR}~~ merged", f"{PR} un-merged",
+                    f"{PR} merged once CI passes", f"{PR} merged if green", f"{PR} almost merged",
+                    f"{PR} waits, issue 12 merged", f"Both merged: {PR} (fix), 69 (tests)")
+
+    def test_round_3_wrong_pr_and_lists(self):
+        self.listed(f"[PR 69]({PR2}) (tests) and [PR 68]({PR}) (fix) merged", f"{PR}; PRs 69 merged",
+                    f"{PR} waits, commit abc1234 merged", f"Had to get CI green, rebased and merged PR 69",
+                    f"graded at 1234abc, fixed, {PR} merged at aaaaaaa", f"{PR} merged, see repo#69",
+                    f"{PR} merged, after pull request 69", f"{PR} merged; PRs 68, 70 next")
+        self.assertEqual(read("Had to get CI green, rebased and merged PR 69"), [(69, True)])
+        for text in (f"{PR} and {PR2} merged", f"{PR}, {PR2} merged", f"{PR} + {PR2} are both merged",
+                     f"Merged: {PR}, {PR2}", f"[#68]({PR}) and [#69]({PR2}) merged", f"#68 and {PR2} merged"):
+            self.assertEqual(read(text), [(68, True), (69, True)], text)
+
+    def test_round_2_merged_later_on_the_line_or_on_the_next_line(self):
+        self.listed(f"{PR} opened Monday, merged Tuesday", f"{PR} open Monday; merged Tuesday",
+                    f"{PR}\nmerged Tuesday", f"{PR} opened Monday<br />Merged Tuesday", f"{PR}\nnot merged")
+        self.assertEqual(mcc.claims_in(f"{PR}\n{PR2} is open"), [])
+
+    def test_anything_extra_on_the_line_is_listed(self):
+        self.listed(f"Proof: {PR} MERGED at 2026-12-14T01:00Z.", f"{PR} merged at 2026-12-14", f"{PR} merged at 1400",
+                    f"{PR} merged as a fix", f"{PR} merged at 0170a8e6, head deadbee1", f"{PR} merged anyway",
+                    f"{PR}/files merged", f"[not {PR}]({PR}) merged", f"[PR 69]({PR}) merged",
+                    f"[other/repo#68]({PR}) merged", f"{PR} merged? yes", f"[W5] CLOSE: {PR} MERGED",
+                    f"{PR} merged {PR}")
+
+    def test_other_lines_do_not_spoil_a_plain_one(self):
+        self.assertEqual(shaped(f"CLOSE: {PR} MERGED<br />[W1] Stays Needs check.")[0], 68)
+        self.assertEqual(shaped(f"{PR} merged<br />PR 69 is open")[0], 68)
+
+    def test_short_and_full_sha_of_one_pr_count_once(self):
+        self.assertEqual(shaped(f"{PR} merged at 0170a8e6<br />{PR} merged, head {HEAD}")[1], HEAD)
+        # the longer one is kept, so a wrong tail is still checked
+        self.assertEqual(shaped(f"{PR} merged at 0170a8e6<br />{PR} merged at 0170a8e6ffff")[1], "0170a8e6ffff")
 
     def test_no_claim(self):
-        self.assertEqual(mcc.claims_in("Done, checked live."), [])
-        self.assertEqual(mcc.claims_in(None), [])
+        for text in ("Done, checked live.", None, f"PR opened: {PR}", "merged main into the branch"):
+            self.assertEqual(mcc.claims_in(text), [], text)
 
 
 class Judge(unittest.TestCase):
@@ -283,12 +251,13 @@ class Main(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("SHA-MISMATCH", out)
 
-    def test_open_first_of_a_list_is_red(self):
+    def test_a_list_with_an_open_pr_is_red(self):
         rc, out, _ = self.run_main([{"results": [
             {"Order ID": "7", "Result": f"{PR} and {PR2} merged"}], "has_more": False}],
             {"o/r#68": OPEN, "o/r#69": MERGED_OK})
         self.assertEqual(rc, 1)
-        self.assertIn("o/r#68 NOT-MERGED", out)
+        self.assertIn("o/r#68 AMBIGUOUS", out)
+        self.assertNotIn("1 CONFIRMED", out)
 
     def test_other_branch_is_red(self):
         rc, out, _ = self.run_main([{"results": [
@@ -314,33 +283,31 @@ class Main(unittest.TestCase):
         self.assertIn("AMBIGUOUS     ORD-4  o/r#68 AMBIGUOUS", out)
         self.assertNotIn("1 CONFIRMED", out)
 
-    def test_confirmed_only_for_a_line_naming_exactly_one_pr(self):
-        # Seat NEEDS_WORK 8002259284: a line naming several PRs is never CONFIRMED.
-        answers = {"o/r#68": MERGED_OK, "o/r#69": MERGED_OK}
-        for text in (f"[PR 69]({PR2}) (tests) and [PR 68]({PR}) (fix) merged",
-                     f"{PR}; PRs 69 merged", f"{PR} waits, PR 69 merged<br />x", f"{PR} merged; #69 open",
-                     f"{PR} merged, see repo#69", f"{PR} merged, after pull request 69",
-                     f"{PR} and {PR2} merged", f"{PR} merged; PRs 68, 70 next"):
-            subprocess.run = gh_says(answers)
+    def test_listed_lines_are_never_confirmed_and_gh_is_not_asked(self):
+        for text in (f"{PR} un-merged", f"~~{PR} merged~~", f"{PR} merged once CI passes",
+                     f"{PR} merged if green", f"Both merged: {PR} (fix), 69 (tests)"):
+            subprocess.run = gh_says({})
             row = mcc.check([{"Order ID": "1", "Result": text}])[0]
-            self.assertNotIn("CONFIRMED", [c["verdict"] for c in row["claims"]], text)
-        # one PR, however often and however it is written
-        for text in (f"{PR} merged", f"[PR 68]({PR}) merged", f"[#68]({PR}) (o/r#68, PR#68, r#68) merged",
-                     f"{PR} merged<br />PR 69 is open"):
-            subprocess.run = gh_says(answers)
-            row = mcc.check([{"Order ID": "1", "Result": text}])[0]
-            self.assertEqual(row["verdict"], "CONFIRMED", text)
+            self.assertEqual(row["verdict"], "AMBIGUOUS", text)
+            self.assertEqual(subprocess.run.asked, [], text)
 
-    def test_one_pr_line_does_not_hide_a_later_line_naming_two(self):
+    def test_the_listed_line_is_printed(self):
+        rc, out, _ = self.run_main([{"results": [
+            {"Order ID": "3", "Result": f"Both merged: {PR} (fix), 69 (tests)"}], "has_more": False}], {})
+        self.assertEqual(rc, 1)
+        self.assertIn("69 (tests)", out)
+
+    def test_wrong_version_in_the_colon_form_is_red(self):
+        rc, out, _ = self.run_main([{"results": [
+            {"Order ID": "2", "Result": f"{PR} merged, head: deadbee1"}], "has_more": False}], {"o/r#68": MERGED_OK})
+        self.assertEqual(rc, 1)
+        self.assertIn("SHA-MISMATCH", out)
+
+    def test_one_plain_line_does_not_hide_a_listed_one(self):
         subprocess.run = gh_says({"o/r#68": MERGED_OK})
         for text in (f"{PR} merged<br />PR 69 and {PR} merged", f"PR 69 and {PR} merged<br />{PR} merged"):
             row = mcc.check([{"Order ID": "1", "Result": text}])[0]
             self.assertEqual(row["verdict"], "AMBIGUOUS", text)
-
-    def test_the_other_verdicts_stand_on_a_line_naming_two(self):
-        subprocess.run = gh_says({"o/r#68": OPEN, "o/r#69": MERGED_OK})
-        row = mcc.check([{"Order ID": "1", "Result": f"{PR} and {PR2} merged"}])[0]
-        self.assertEqual([c["verdict"] for c in row["claims"]], ["NOT-MERGED", "AMBIGUOUS"])
 
     def test_gh_stderr_is_trimmed_to_its_first_line(self):
         subprocess.run = gh_says({"o/r#68": ("err", "first line\nsecond line with more")})
