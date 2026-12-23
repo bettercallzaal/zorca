@@ -5,6 +5,13 @@ close lanes on Zaal's Desktop from Notion. The Desktop coordinator carries this 
 every tick. The guide IMan reads is the Notion page "How IMan opens and closes
 Desktop lanes".
 
+## Only this file handles these rows
+
+A row whose title starts `[IMan] OPEN LANE:` or `[IMan] CLOSE LANE:` is handled only by
+this file, whatever its status. No other tick step claims it, works it or acts on a Quick
+answer on it, even when a stall or row check lists it. `scripts/open-rows.sql`,
+`scripts/urgent-check.sql` and `scripts/quick-answers.sql` leave these rows out.
+
 ## The rows
 
 IMan files a row in Agent orders with:
@@ -128,6 +135,9 @@ Fields it reads, all on Agent orders:
 4. Tell the pane to finish its current step, push its branch, and write one handoff
    line (branch, last commit, what is left).
 5. Copy that handoff line into Result, then close the pane. Never /clear.
+   Never close a lane that has no handoff line. If the pane does not give one, leave it
+   open, set the CLOSE row Blocked with "no handoff line, pane left open" and stop; the
+   OPEN row stays Doing.
 6. Set the CLOSE row Done and the OPEN row from step 3 Done, each with the handoff line.
 
 ## Limits for every IMan lane
