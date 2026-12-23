@@ -1,4 +1,4 @@
--- 10-minute check: my Open Urgent rows created in the last 24 hours.
+-- On demand (no 10-minute check, Zaal, 17 Dec 2026): my Open Urgent rows created in the last 24 hours.
 -- Bind ?1 to the agent name: 'Orca orchestrator' (Mac) or 'Desktop coordinator' (Desktop).
 -- Columns checked against the live Agent orders schema on 2026-12-06: url, "Order ID", "Order", "Status", "Urgent", "Agent", "Created".
 SELECT "Order ID", "Order", "Status", "Urgent", url
