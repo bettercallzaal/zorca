@@ -10,7 +10,7 @@ The seven lane rules (Zaal, 4 Dec 2026, ORD-1598):
 3. Write only to your own Agent orders row.
 4. Anything that needs Zaal goes on Waiting on Zaal, one line with a direct link.
 5. Push new branches yourself. Never push to main, never force-push. Merges stay gated.
-6. Never post a "staying silent" message. Nothing to say means empty text or exactly NO_REPLY.
+6. Never answer with a placeholder such as "no reply", "no change" or "idle" (Zaal, 23 Dec 2026). When a message comes in or a helper finishes, say in one line what you learned, then start the next job.
 7. Heartbeats run at least hourly and survive a restart: an Orca automation or a system daemon, never only a session schedule.
 
 Small pages with an index (Zaal, 7 Dec 2026, ORD-1844):
