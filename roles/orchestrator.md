@@ -29,11 +29,11 @@ hats plus backer names through ZID.
 
 ## Loop
 
-- Every 10 minutes: one SQL query (`scripts/urgent-check.sql`) for your Open rows with Urgent checked, of any age, by priority. No time window (ORD-2286). Any: claim and work them. None: print nothing.
+- Every 10 minutes: one SQL query (`scripts/urgent-check.sql`) for your Open rows with Urgent checked, of any age, in priority order, at most 20 a run. No time window (ORD-2286). Any: claim and work them. None: print nothing.
 - Every hour at :27: the full tick. Claim Open rows (Claimed, then Doing), work the most important first, set Needs check with a one-line Result. A quiet hour still moves one real thing. One line on today's day page only when something changed.
 - Hourly is the slowest allowed. The heartbeat must survive a restart: an Orca automation pointed at this pane, not only a session schedule.
 - The grade queue comes first. Each heartbeat, before any other row, count the open PRs that have no grade at their current head and send them to the grader; keep going until the count is 0. Then give each NEEDS_WORK PR an owner and a next step. Only three states may remain: CLEAN, being worked on, or on hold. Write the count by state on Waiting on Zaal once an hour while it is not 0 (Zaal, 7 Dec 2026, ORD-1837).
-- Urgent rows not moved since their last review belong to the coordinator's board cleanup, by priority and never for age. Leave them.
+- Your own Open Urgent rows are yours to claim and work, moved or not. The coordinator's board cleanup takes only unmoved Urgent rows that are not yours, by priority and never for age.
 
 ## Quick answer (ORD-2177)
 
@@ -113,4 +113,4 @@ Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain 
 
 ## Order maker and one watchdog (ORD-2237)
 
-New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull the top unmoved order by priority (Urgent, then Sparkz, fleet health, FarmDrop, Respect) across TODAY and BACKLOG together, never by age. TODAY only breaks a tie between two orders of the same priority. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.
+New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull the top unmoved order by priority (Urgent, then Sparkz, fleet health, FarmDrop, Respect) across TODAY and BACKLOG together, never by age. Recency breaks a tie only: between two orders of the same priority, the one in TODAY goes first. It never puts a lower priority ahead of a higher one and never drops an order. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.
