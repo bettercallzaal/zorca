@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import os
 import tempfile
+import threading
 import unittest
 
 import gate
@@ -292,10 +293,67 @@ class Unreadable(Base):
         self.assertTrue(self.off())
 
 
+class SecondReview(Base):
+    """The three problems the second review of 24 Dec found."""
+
+    def ready(self):
+        self.put("sign.json", {"at": stamp(NOW), "ok": True})
+        self.put("usage.json", {"read_at": stamp(NOW), "week_pct": 1})
+        self.put("snap.json", {"read_at": stamp(NOW), "switch": "on", "orders": [row(1)]})
+
+    def decide(self):
+        return gate.decide(self.path("snap.json"), self.path("approved.txt"), self.path("usage.json"),
+                           self.d, 100.0, NOW)
+
+    def test_two_gates_at_once_never_both_wake(self):
+        self.ready()
+        for _ in range(25):
+            barrier, codes = threading.Barrier(2), []
+
+            def one():
+                barrier.wait()
+                codes.append(self.decide()[0])
+
+            threads = [threading.Thread(target=one) for _ in range(2)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            self.assertEqual(codes.count(gate.WAKE), 1, codes)
+            os.remove(self.path("gate.json"))
+
+    def test_a_held_lock_exits_2_and_writes_nothing(self):
+        self.ready()
+        open(self.path("gate.lock"), "w").close()
+        self.assertEqual(self.decide()[0], gate.ERROR)
+        for name in ("gate.json", "wake.json", "shadow.jsonl"):
+            self.assertFalse(os.path.exists(self.path(name)), name)
+        self.assertTrue(os.path.exists(self.path("gate.lock")))
+
+    def test_a_broken_snapshot_is_an_error_not_a_quiet_read(self):
+        self.ready()
+        good = {"read_at": stamp(NOW), "switch": "on", "orders": [row(1)]}
+        bad = [{k: v for k, v in good.items() if k != "switch"}]
+        bad += [dict(good, orders=o) for o in ({}, "", None, [1], [row(1, id=1)], [row(1, id="1")])]
+        for snap in bad:
+            self.put("snap.json", snap)
+            self.assertEqual(self.decide()[0], gate.ERROR, snap)
+
+    def test_a_failed_log_line_does_not_lose_the_order(self):
+        self.ready()
+        os.mkdir(self.path("shadow.jsonl"))
+        with self.assertRaises(OSError):
+            self.decide()
+        self.assertFalse(os.path.exists(self.path("gate.json")))
+        self.assertFalse(os.path.exists(self.path("gate.lock")))
+        os.rmdir(self.path("shadow.jsonl"))
+        self.assertEqual(self.decide()[0], gate.WAKE)
+
+
 def starts_or_calls_out(source):
     """Every way found in this source to start a program or call out. An allow list, not a block list."""
     modules = {"argparse", "datetime", "json", "os", "re", "shutil", "sys", "gate"}
-    members = {"os": {"path", "replace"}, "shutil": {"disk_usage"}, "sys": {"exit"}}
+    members = {"os": {"path", "replace", "remove"}, "shutil": {"disk_usage"}, "sys": {"exit"}}
     names = {"__import__", "__builtins__", "eval", "exec", "compile", "getattr", "globals", "vars", "locals"}
     found = []
     for n in ast.walk(ast.parse(source)):

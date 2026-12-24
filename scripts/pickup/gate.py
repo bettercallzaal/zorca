@@ -14,6 +14,7 @@ Files in --state:
   gate.json  every order that has already woken, so none wakes twice.
   wake.json  the last wake, for watch.py to judge.
   shadow.jsonl  one line per check.
+  gate.lock   held while one gate runs. A second gate exits 2.
 """
 import argparse
 import datetime as dt
@@ -114,17 +115,45 @@ def blockers(state_dir, usage_path, free_gb, now):
 
 
 def decide(snapshot_path, approved_path, usage_path, state_dir, free_gb, now):
-    """Returns (exit_code, record). Writes state only when it would wake."""
+    """Returns (exit_code, record). One gate at a time, and the log line is written before any state.
+
+    A lock left by a killed run keeps every later run at exit 2 until someone removes gate.lock.
+    """
+    lock = os.path.join(state_dir, "gate.lock")
+    try:
+        open(lock, "x").close()
+    except FileExistsError:
+        return ERROR, {"result": "error", "why": "another gate holds gate.lock", "at": now.strftime(ISO)}
+    try:
+        code, record, saves = judge(snapshot_path, approved_path, usage_path, state_dir, free_gb, now)
+        record["at"] = now.strftime(ISO)
+        with open(os.path.join(state_dir, "shadow.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+        # After the log: if the line cannot be written, the order is not marked as woken.
+        for path, data in saves:
+            write_json(path, data)
+        return code, record
+    finally:
+        os.remove(lock)
+
+
+def judge(snapshot_path, approved_path, usage_path, state_dir, free_gb, now):
+    """Returns (exit_code, record, state files to write)."""
     if os.path.exists(os.path.join(state_dir, "OFF")):
-        return ERROR, {"result": "off"}
+        return ERROR, {"result": "off"}, []
     snap = read_json(snapshot_path)
     if not snap or not fresh(snap.get("read_at"), now, "snapshot"):
-        return ERROR, {"result": "error", "why": "snapshot unreadable or stale"}
+        return ERROR, {"result": "error", "why": "snapshot unreadable or stale"}, []
+    # A broken read must not look like a quiet one.
+    orders = snap.get("orders")
+    if "switch" not in snap or not isinstance(orders, list) or not all(
+            isinstance(o, dict) and isinstance(o.get("id"), str) and ORDER_ID.fullmatch(o["id"]) for o in orders):
+        return ERROR, {"result": "error", "why": "snapshot rows malformed"}, []
     if snap.get("switch") != "on":
-        return SKIP, {"result": "skip", "why": "switch not on"}
+        return SKIP, {"result": "skip", "why": "switch not on"}, []
     approved = read_approved(approved_path)
     if approved is None:
-        return ERROR, {"result": "error", "why": "approved list unreadable"}
+        return ERROR, {"result": "error", "why": "approved list unreadable"}, []
     try:
         ready = eligible(snap["orders"], approved)
         # finding 6: Notion's text "__NO__" is true in Python, so only a real true or false is read.
@@ -133,25 +162,25 @@ def decide(snapshot_path, approved_path, usage_path, state_dir, free_gb, now):
         state_path = os.path.join(state_dir, "gate.json")
         state = read_json(state_path)
         if state is None and os.path.exists(state_path):
-            return ERROR, {"result": "error", "why": "gate state unreadable"}
+            return ERROR, {"result": "error", "why": "gate state unreadable"}, []
         woke = (state or {}).get("woke", {})
         if not isinstance(woke, dict):
-            return ERROR, {"result": "error", "why": "gate state unreadable"}
+            return ERROR, {"result": "error", "why": "gate state unreadable"}, []
         new = [o for o in ready if is_new(o["id"], o["urgent"], woke)]
         chosen = pick(new) if new else None
         urgent = any(o["urgent"] for o in new if o["id"] == chosen)
     except (KeyError, TypeError):
-        return ERROR, {"result": "error", "why": "snapshot rows malformed"}
+        return ERROR, {"result": "error", "why": "snapshot rows malformed"}, []
     if chosen is None:
-        return SKIP, {"result": "skip", "why": "nothing new" if ready else "no eligible order"}
+        return SKIP, {"result": "skip", "why": "nothing new" if ready else "no eligible order"}, []
     blocked = blockers(state_dir, usage_path, free_gb, now)
     if blocked:
         # Nothing is saved, so the order is picked up once the block clears.
-        return SKIP, {"result": "blocked", "would_pick": chosen, "blocked_by": blocked}
-    write_json(os.path.join(state_dir, "wake.json"), {"at": now.strftime(ISO), "order": chosen, "urgent": urgent})
+        return SKIP, {"result": "blocked", "would_pick": chosen, "blocked_by": blocked}, []
     woke[chosen] = urgent
-    write_json(state_path, {"woke": woke})
-    return WAKE, {"result": "would-start", "order": chosen}
+    wake = {"at": now.strftime(ISO), "order": chosen, "urgent": urgent}
+    return WAKE, {"result": "would-start", "order": chosen}, [
+        (os.path.join(state_dir, "wake.json"), wake), (state_path, {"woke": woke})]
 
 
 def free_gb_of(path):
@@ -170,10 +199,7 @@ def main(argv=None):
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     try:
         code, record = decide(args.snapshot, args.approved, args.usage, args.state, free_gb_of(args.disk), now)
-        record["at"] = now.strftime(ISO)
         line = json.dumps(record, sort_keys=True)
-        with open(os.path.join(args.state, "shadow.jsonl"), "a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
     except Exception as err:  # exit 1 means skip, so a crash must not end there
         print(json.dumps({"result": "error", "why": type(err).__name__, "at": now.strftime(ISO)}))
         return ERROR

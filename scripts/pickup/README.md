@@ -25,9 +25,13 @@ start a model. The contract is `orders-pickup.manifest.json`.
   token, which the Desktop does not have.
 - The usage reader that writes `usage.json`.
 - The launcher that would start a run and write `run.json`.
+- The cooldown and the wall time the manifest names, and the notice to the
+  owner (`notify:owner`). No code does them yet.
 
 ## Limits
 
+- One gate runs at a time, by `gate.lock` in the state folder. A run that is
+  killed leaves the lock, and every later run exits 2 until it is removed.
 - The approved list is only safe if the run cannot write it. The gate never
   writes it, but a run under the same user account could. Set file permissions
   before anything is launched.
