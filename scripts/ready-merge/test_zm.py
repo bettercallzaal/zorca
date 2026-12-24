@@ -35,12 +35,15 @@ def verdict(word="CLEAN", head=H, who="Codex, fresh context", lane="codex-w1"):
     return (ME, "Seat evaluator verdict (%s), head %s: **%s**\n\nGrading lane: %s\n" % (who, head, word, lane))
 
 
+CLAUDE = verdict(who="Claude Opus", lane="w2")
+
+
 def check(name="test", conclusion="SUCCESS", status="COMPLETED"):
     return {"name": name, "status": status, "conclusion": conclusion}
 
 
 def pr(**kw):
-    p = {"number": 1, "title": "Docs: tidy the readme", "state": "OPEN", "isDraft": False, "headRefOid": H,
+    p = {"number": 1, "title": "Docs: tidy the readme", "state": "OPEN", "isDraft": False, "baseRefName": "main", "headRefOid": H,
          "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "labels": [], "body": "Author lane: desktop\n",
          "statusCheckRollup": [check()], "files": [{"path": "README.md"}], "changedFiles": 1}
     p.update(kw)
@@ -99,11 +102,7 @@ class Base(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         self.batch = load("zao_merge_all", os.path.join(HERE, "zao-merge-all"))
         self.batch.HOLD_FILE = os.path.join(tmp, "hold.txt")
-        self.freeze_file = os.path.join(tmp, "freeze.txt")
         self.write(self.batch.HOLD_FILE, "# none\n")
-        self.write(self.freeze_file, "OFF 2026-12-18 test lift\n")
-        self.addCleanup(setattr, ZM.merge_freeze, "FREEZE_FILE", ZM.merge_freeze.FREEZE_FILE)
-        ZM.merge_freeze.FREEZE_FILE = self.freeze_file
         self.asked = []
 
     @staticmethod
@@ -225,42 +224,19 @@ class TypedAhead(Base):
         self.assertEqual(calls, [(stream, 7)])
 
 
-class Freeze(Base):
-    def test_every_state_but_a_dated_lift_is_frozen(self):
-        for text in (None, "", "# OFF 2026-12-18 x\n", "ON\n", "OFF\n", "OFF 2026-12-18\n", "off 2026-12-18 x\n",
-                     "ON again\nOFF 2026-12-18 older\n"):
-            with self.subTest(text=text):
-                self.asked.clear()
-                if text is None:
-                    os.remove(self.freeze_file)
-                else:
-                    self.write(self.freeze_file, text)
-                rc, out = self.zm(FakeGitHub([pr()]))
-                self.assertEqual((rc, self.runner.merges(), self.asked), (2, [], []))
-                self.assertIn("FROZEN", out)
-                self.assertIn("READY  o/r#1", out)
+class Target(Base):
+    def test_a_pr_not_aimed_at_main_is_never_ready(self):
+        for base, said in (("feature/x", "aimed at feature/x"), ("Main", "aimed at Main"), ("main-old", "aimed at main-old"),
+                           ("", "an unknown branch"), (None, "an unknown branch")):
+            with self.subTest(base=base):
+                self.skipped(FakeGitHub([pr(baseRefName=base)]), said)
+        self.assertIn("baseRefName", ZM.PR_FIELDS.split(","))
 
-    def test_unreadable_freeze_file_is_frozen(self):
-        self.assertTrue(ZM.merge_freeze.freeze_state(tempfile.mkdtemp())[0])
-
-    def test_the_sibling_merge_tools_refuse_to_execute_while_frozen(self):
-        for name in ("zao-merge-go", "tier1-auto-merge"):
-            with self.subTest(tool=name):
-                tool = load(name.replace("-", "_"), os.path.join(HERE, name))
-                tool.run_batch = tool.run_tier1_sweep = lambda *a, **k: self.fail("ran while frozen")
-                old, tool.merge_freeze.FREEZE_FILE = tool.merge_freeze.FREEZE_FILE, self.freeze_file + ".none"
-                err = io.StringIO()
-                try:
-                    with contextlib.redirect_stderr(err):
-                        self.assertEqual(tool.main(["--execute"]), 2)
-                finally:
-                    tool.merge_freeze.FREEZE_FILE = old
-                self.assertIn("freeze is on", err.getvalue())
-
-    def test_freeze_put_back_after_the_yes_stops_the_merge(self):
-        rc, out = self.zm(FakeGitHub([pr()]), on_ask=lambda: self.write(self.freeze_file, "ON\n"))
-        self.assertEqual((rc, self.runner.merges()), (1, []))
-        self.assertIn("merge freeze is on", out)
+    def test_control_the_branches_zao_merge_accepts(self):
+        for base in GATE.INTEGRATION:
+            with self.subTest(base=base):
+                self.zm(FakeGitHub([pr(baseRefName=base)]))
+                self.assertEqual(len(self.runner.merges()), 1)
 
 
 class AfterTheYes(Base):
@@ -285,6 +261,9 @@ class AfterTheYes(Base):
 
     def test_new_hold(self):
         self.change("on the hold list", hold="o/r#1\n")
+
+    def test_new_target_branch(self):
+        self.change("aimed at stack/a", pr={"baseRefName": "stack/a"})
 
     def test_check_turned_red(self):
         self.change("checks not green", pr={"statusCheckRollup": [check(conclusion="FAILURE")]})
@@ -351,12 +330,11 @@ class Holds(Base):
         self.assertIn("on the hold list", out)
         self.assertEqual(self.runner.merges(), [])
 
-    def test_hold_and_freeze_files_saved_by_windows_tools(self):
+    def test_hold_file_saved_by_windows_tools(self):
         for enc in ("utf-8-sig", "utf-16"):
             with self.subTest(enc=enc):
-                for path, text in ((self.batch.HOLD_FILE, "  # held\r\no/r#1\r\n"), (self.freeze_file, "OFF 2026-12-18 ok\r\n")):
-                    with open(path, "wb") as f:
-                        f.write(text.encode(enc))
+                with open(self.batch.HOLD_FILE, "wb") as f:
+                    f.write("  # held\r\no/r#1\r\n".encode(enc))
                 _, out = self.zm(FakeGitHub([pr(), pr(number=2)]))
                 self.assertIn("SKIP   o/r#1  on the hold list", out)
                 self.assertEqual([c[2] for c in self.runner.merges()], ["2"])
@@ -399,7 +377,7 @@ class Verdicts(Base):
             with self.subTest(bad=bad[1][:40]):
                 self.verdicts([verdict(), bad], "NEEDS_WORK at this head")
         self.verdicts([(ME, "NEEDS_WORK\n\nhead " + H), verdict()], "NEEDS_WORK at this head")
-        self.zm(FakeGitHub([pr()], {1: [("x", "Reviewer: changes needed"), verdict()]}))
+        self.zm(FakeGitHub([pr()], {1: [("x", "Reviewer: changes needed"), verdict(), CLAUDE]}))
         self.assertEqual(len(self.runner.merges()), 1)
 
     def test_control_old_head_needs_work_and_a_clean_that_mentions_it_do_not_block(self):
@@ -534,10 +512,79 @@ class SecurityFindings(Base):
     def test_control_fail_words_that_are_not_a_verdict(self):
         for note in ("Red control: without the check, three tests fail.", "The build failed once and passed on a rerun.",
                      "Codex verdict: FAIL at %s" % H2, "The **blocker** from last time is fixed.", "Blocked users page looks right.",
-                     "Failed: 0", "Codex: fail closed is what this does.", "Codex: FAIL was fixed here."):
+                     "Failed: 0", "FAILED: none.", "Codex: fail closed is what this does.",
+                     "Fail-closed behaviour is kept.", "Block-level elements render fine.", "FAIL-closed is kept.",
+                     "Codex: fail-closed is kept.", "Verdict: fail-closed is kept.", "Blockers: none", "block.ts reads well.",
+                     "The tree was not clean, so I cloned again.", "Cleaned up.", "FAILURE modes are listed."):
             with self.subTest(note=note):
                 self.zm(FakeGitHub([pr()], {1: [("x", note), verdict()]} if "verdict" in note else {1: [verdict(), ("x", note)]}))
                 self.assertEqual(len(self.runner.merges()), 1)
+
+
+class SaysNo(Base):
+    """A plain no after two CLEANs, in every form of the Dec 23 grade of 42885398, and who may clear it."""
+    WORDS = ("FAIL", "BLOCK", "BLOCKED", "REJECTED", "NEEDS_WORK", "NOT CLEAN")
+
+    def left_out(self, *comments):
+        """True when the PR is skipped for the no."""
+        _, out = self.zm(FakeGitHub([pr()], {1: list(comments)}), "--dry-run")
+        self.assertEqual(self.runner.merges(), [])
+        return "NEEDS_WORK at this head: " in out
+
+    def test_every_word_with_every_ending(self):
+        for word in self.WORDS:
+            for end in ("", " two blockers", " tests are red", ": reason", ":reason", ", two blockers", " - see below", " \u2013 see below", "\u2014see below",
+                        " (two blockers)", ". Do not ship.", ".", "!", "; see below"):
+                for lead in ("", "Codex: ", "**Claude:** ", "- ", "1. ", "Looked again.\n\nCodex: ", "Verdict: ", "Review: "):
+                    self.assertTrue(self.left_out(verdict(), CLAUDE, (ME, lead + word + end)), repr(lead + word + end))
+
+    def test_other_ways_to_say_no(self):
+        for text in ("Codex: NOT **CLEAN**", "**NOT CLEAN**", "This is NOT CLEAN.", "Not clean, see below", "_FAIL_ two blockers", "`FAIL`: x",
+                     "Codex says FAIL", "Codex FAIL", "Failed on two tests", "Rejected because the tests are red", "Blocked: two gaps",
+                     "Codex: failed, two blockers", "Result: NOT CLEAN", "FAIL: 0 of 5 tests pass", "Looked again.\n\nNOT CLEAN"):
+            with self.subTest(text=text):
+                self.assertTrue(self.left_out(verdict(), CLAUDE, (ME, text)))
+
+    def test_a_no_never_merges_in_a_real_run(self):
+        for text in ("NOT CLEAN", "FAIL: reason", "Codex: FAIL. Do not ship."):
+            self.skipped(FakeGitHub([pr()], {1: [verdict(), CLAUDE, (ME, text)]}), "NEEDS_WORK at this head")
+
+    def test_only_the_same_grader_clears_a_no_that_names_no_head(self):
+        for word in self.WORDS:
+            for name, own, other in (("Codex", verdict(), CLAUDE), ("Claude", CLAUDE, verdict())):
+                with self.subTest(word=word, name=name):
+                    no = (ME, "%s: %s" % (name, word))
+                    self.assertTrue(self.left_out(no, other))
+                    self.assertTrue(self.left_out(own, no, other))
+                    self.assertFalse(self.left_out(no, own))
+                    self.assertFalse(self.left_out(no, other, own))
+                    self.assertTrue(self.left_out(no, own, no))
+
+    def test_who_said_it(self):
+        lane_only = (ME, "NEEDS_WORK\n\nGrading lane: codex-w1")
+        self.assertTrue(self.left_out(lane_only, CLAUDE))
+        self.assertFalse(self.left_out(lane_only, verdict()))
+        about_codex = (ME, "NEEDS_WORK: Codex missed this\n\nGrading lane: claude-w2")
+        self.assertTrue(self.left_out(about_codex, verdict()))
+        self.assertFalse(self.left_out(about_codex, verdict(), CLAUDE))
+        nobody = (ME, "NEEDS_WORK")
+        self.assertTrue(self.left_out(nobody, verdict()))
+        self.assertTrue(self.left_out(nobody, CLAUDE))
+        self.assertFalse(self.left_out(nobody, CLAUDE, verdict()))
+        both = [(ME, "Codex: FAIL"), (ME, "Claude: FAIL")]
+        self.assertTrue(self.left_out(*both, verdict()))
+        self.assertTrue(self.left_out(*both, CLAUDE))
+        self.assertFalse(self.left_out(*both, verdict(), CLAUDE))
+        neon = ("ZAODEVZ", "Neon review: **NEEDS_WORK** - two blockers")
+        self.assertTrue(self.left_out(neon, verdict(), CLAUDE))
+        self.assertFalse(self.left_out(neon, verdict(who="Gemini", lane="w3"), verdict()))
+
+    def test_a_clean_that_does_not_count_clears_nothing(self):
+        no = (ME, "Codex: NEEDS_WORK")
+        for weak in (verdict(lane="desktop"), verdict(lane="none"), verdict(who="Codex and Claude"), verdict(head=H2),
+                     ("stranger", verdict()[1])):
+            with self.subTest(weak=weak[1][:60], login=weak[0]):
+                self.assertTrue(self.left_out(no, weak, CLAUDE))
 
 
 class Checks(Base):

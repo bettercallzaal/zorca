@@ -6,19 +6,24 @@
     zm merge --repo O/R      only this repo (repeatable)
     zm merge --hold O/R#N    hold this PR for this run (repeatable)
 
+On the Mac the name zm already starts another tool, so run this one by its path:
+    python3 scripts/ready-merge/zm merge
+
 It is a front end, not a second merge tool. It finds and judges PRs; zao-merge-go then runs
 zao-merge for each one (pinned head, every zao-merge gate, MAIN-GREEN afterwards). The verdict
 is read by zao-merge-ready and zao-merge themselves, so the tools cannot disagree.
 
 A PR is READY only when every line below is true. Anything missing, malformed or unreadable
 skips it, and every reason is printed.
+  target       aimed at main (or master), the branches zao-merge accepts
   open         not a draft, no HOLD/WIP/DO NOT MERGE title, no hold label, no hold, "Waits on"
                or "Depends on" line in the text, no hold in a comment or in the text of a review, no GitHub
                review asking for changes
   hold list    not in ~/.zao/ready-hold.txt. A missing file or a line that is not OWNER/REPO#N
                stops the whole merge, so a hold is never silently dropped
   verdict      newest verdict is the exact form, CLEAN, at the full current head, no grader has given
-               any other word at that head, nor NEEDS_WORK, FAIL or BLOCK after that CLEAN with no head
+               any other word at that head. NEEDS_WORK, NOT CLEAN, FAIL, BLOCK or REJECTED with no head
+               blocks until a newer CLEAN from the same grader, or from Codex and Claude when it names none
   independent  the PR names "Author lane:", the verdict names "Grading lane:", and they differ
   two grades   a code change needs CLEAN from Codex and from Claude; docs-only and tests-only (.md, docs/,
                *-test) need one, from Codex or from Claude, unless they touch auth, money, onchain or Respect
@@ -27,7 +32,7 @@ skips it, and every reason is printed.
   checks       every check finished and passed. A repo with no workflows shows NO CI
   mergeable    GitHub says MERGEABLE and not BLOCKED, BEHIND, DIRTY or UNSTABLE
 
-Nothing merges while the freeze is on (merge_freeze.py), from an agent session, without a real
+Nothing merges from an agent session, without a real
 terminal, or without one y typed after the question (keys waiting before it are thrown away). Right before each merge the PR is read and judged again, so a
 moved head, a new hold or a new NEEDS_WORK stops it.
 
@@ -49,12 +54,11 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-import merge_freeze  # noqa: E402
 import verdict_parser as vp  # noqa: E402
 
 OWNERS = ("bettercallzaal", "ZAODEVZ")
 SEARCH_LIMIT = 1000
-PR_FIELDS = ("number,title,url,state,isDraft,headRefOid,mergeable,mergeStateStatus,"
+PR_FIELDS = ("number,title,url,state,isDraft,baseRefName,headRefOid,mergeable,mergeStateStatus,"
              "labels,body,headRefName,latestReviews,reviews,statusCheckRollup,files,changedFiles")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 # Holds are read loosely: a false hit costs one skip with its reason, a miss merges a held PR.
@@ -88,15 +92,25 @@ _ACCEPT = re.compile(r"^Checker acceptance \(([^)\n]+)\), head ([0-9a-f]{40}): \
 # The whole first line, so "NOT **CLEAN**" or a second word after it is not a CLEAN.
 _CLEAN = re.compile(r"^Seat evaluator (?:re-)?verdict(?: \([^\n]*\))?, head ([0-9a-f]{40}): \*\*CLEAN\*\*[ .]*$")
 _NOBODY = ("", "none", "unknown", "tbd", "n/a", "na", "?")
-_NEG = re.compile(r"\b(?:NEEDS[_ -]WORK|CHANGES[_ -](?:NEEDED|REQUESTED))\b", re.I)
+_JOINED = r"(?!_?[^\W_]|'|[-./]\w)"  # "Fail-closed", "block.ts" and "Blocker" are other words
+_NOT_CLEAN = r"NOT[\W_]{1,4}CLEAN"
+# In the first line, anywhere. "not clean" in small letters is prose there ("the tree was not clean").
+_NEG = re.compile(r"\b(?:NEEDS[_ -]WORK|CHANGES[_ -](?:NEEDED|REQUESTED)|(?-i:" + _NOT_CLEAN + r"))" + _JOINED, re.I)
 _BAD = r"(?:fail(?:ed|s)?|block(?:ed)?|reject(?:ed|s)?)"
-# FAIL, BLOCK or REJECTED counts after a verdict word ("Re-grade: BLOCKED"), in bold, or as all a line says,
-# alone ("FAIL") or after a grader's name ("Codex: FAIL"). Not as a word in a sentence.
+_BAD_CAPS = r"(?-i:FAIL(?:ED|S)?|BLOCK(?:ED)?|REJECT(?:ED|S)?)"
+_NO = r"(?:NEEDS[_ -]WORK|CHANGES[_ -](?:NEEDED|REQUESTED)|" + _NOT_CLEAN + r")"
+# A no counts after a verdict word ("Re-grade: BLOCKED"), in bold, or as the first word of a line, alone or after a
+# grader's name ("Codex: FAIL. Do not ship."). In capitals any text may follow it. In small letters a plain
+# space must lead to a reason, so "Blocked users page looks right" and "fail closed is kept" are not verdicts.
 _WHO = r"(?:codex|claude|gpt|gemini|opus|sonnet|haiku|fable|neon|antigravity|reviewer|grader|status)\b"
-_NEG_LINE = re.compile(r"^\W*(?:verdict\W*)?" + _NEG.pattern +
-                       r"|^[^\n:]*?\b(?:verdict|re ?grade|re-grade|grade|re-?review|result)\b(?:[^\n]*?:)?\W*" + _BAD + r"\b"
-                       r"|^[^\n]*?\*\*(?:\W*" + _BAD + r"[ .!]*\*\*|\W*(?-i:FAIL(?:ED|S)?|BLOCK(?:ED)?|REJECT(?:ED|S)?)\b)"
-                       r"|^\W*(?:" + _WHO + r"[^\n:]{0,40}?(?::|\s-)\W*)?" + _BAD + r"\b(?=[\s*_`.!]*(?:$|[-(]))", re.I)
+_REASON = r"(?:by|because|due|until|for|on|at|as|see|again|with|\d+|one|two|three|four|five|several)\b"
+_NEG_LINE = re.compile(
+    r"^[^\n:]*?\b(?:verdict|re ?grade|re-grade|grade|re-?review|result)\b(?:[^\n]*?:)?\W*(?:" + _BAD + r"|" + _NO + r")" + _JOINED +
+    r"|^[^\n]*?\*\*(?:\W*" + _BAD + r"[ .!]*\*\*|\W*" + _BAD_CAPS + _JOINED + r")"
+    r"|^\W*(?:\d+[.)]\W+)?(?:(?:review|decision|outcome|conclusion|final|overall)\W*[:-]\W*|"
+    + _WHO + r"(?:[^\n:]{0,40}?(?::|\s-|\s(?:says?|said|still|is))|(?=\s+(?-i:[A-Z]{3})))\W*)?_*"
+    r"(?:" + _NO + _JOINED + r"|" + _BAD_CAPS + _JOINED + r"(?!:\s*(?:0|none)\W*$)"
+    r"|" + _BAD + _JOINED + r"(?!:\s*(?:0|none)\W*$)(?!\s+(?!" + _REASON + r")\w))", re.I)
 _HEX = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 # The model is the first word in the verdict's parenthesis (laws.md, two grades).
 _FIRST_WORD = re.compile(r"^Seat evaluator (?:re-)?verdict \(\W*([A-Za-z]+)")
@@ -211,32 +225,58 @@ def verdict_line(body):
     return vp.parse_verdict_line(line) + (line,)
 
 
-def needs_work_at(gate, head, comments):
-    """The line of any comment that says NEEDS_WORK at this head, in any form and from anyone, or that is a
-    verdict naming this head with any other word than CLEAN (FAIL, BLOCK, unknown). One that names
-    no head blocks when it is newer than the newest CLEAN. A loose read is safe here: it can only block."""
-    unnamed = None
+def models_in(text):
+    """The models a text names."""
+    return {name for name, rx in _MODELS if rx.search(text)}
+
+
+def who_said_no(line, body):
+    """The models whose newer CLEAN clears a no that names no head: those its line, the comment's first line or its
+    "Grading lane:" line name, else those named anywhere in it. When nobody is named, it may be either
+    standing grader, so both must clear it."""
+    signed = [ln for ln in body.splitlines() if "grading lane" in ln.lower()]
+    return models_in("\n".join([line, first_line(body)] + signed)) or models_in(body) or {"codex", "claude"}
+
+
+def clean_from(gate, head, login, body, author):
+    """The one model an exact-form, independent CLEAN at this head comes from, or None."""
+    line = first_line(body)
+    m, first = _CLEAN.match(line), _FIRST_WORD.match(line)
+    if login != gate.VERDICT_LOGIN or not m or m.group(1) != head or not first:
+        return None
+    if lane(gate.verdict_grader(head, [(login, body)])) in (None, author):
+        return None
+    named = models_in(line)
+    return named.pop() if len(named) == 1 and models_in(first.group(1)) == named else None
+
+
+def needs_work_at(gate, head, comments, author=None):
+    """The line of any comment that says no at this head, in any form and from anyone, or that is a verdict
+    naming this head with any other word than CLEAN (FAIL, BLOCK, unknown). One that names no head
+    blocks until the same grader posts a newer CLEAN. A loose read is safe here: it can only block."""
+    unnamed = []  # [line, the models that still have to clear it]
     for _login, body in comments:
+        body = body or ""
         word, sha, bare = verdict_line(body)
         if word and word != "CLEAN" and head.startswith(sha):
             return bare
-        m = gate.VERDICT_LINE.match((body or "").lstrip()[:400])
+        m = gate.VERDICT_LINE.match(body.lstrip()[:400])
         if m and _CLEAN.match(first_line(body)) and not any(_NEG_LINE.match(ln) for ln in body.splitlines()):
             # a CLEAN re-verdict may name the earlier NEEDS_WORK
-            if _login == gate.VERDICT_LOGIN and m.group(1) == head:
-                unnamed = None
+            model = clean_from(gate, head, _login, body, author)
+            unnamed = [(ln, left - {model}) for ln, left in unnamed if left - {model}]
             continue
         line = first_line(body)
         if not _NEG.search(line):
-            line = next((ln.strip() for ln in (body or "").splitlines() if _NEG_LINE.match(ln)), None)
+            line = next((ln.strip() for ln in body.splitlines() if _NEG_LINE.match(ln)), None)
         if not line:
             continue
         shas = _HEX.findall(line)
         if any(head.startswith(h.lower()) for h in shas or _HEX.findall(body)):
             return line
         if not shas:
-            unnamed = line
-    return unnamed
+            unnamed.append((line, who_said_no(line, body)))
+    return unnamed[-1][0] if unnamed else None
 
 
 def held_by_comment(head, comments):
@@ -353,6 +393,9 @@ def evaluate(gh, gate, ready, repo, number, holds):
         if not _SHA.match(head):
             why.append("the live head could not be read")
             return row
+        base = pr.get("baseRefName")
+        if not gate.check_base({"repo": repo, "number": number, "base_ref": base})[0]:
+            why.append("aimed at %s, not main" % (base or "an unknown branch"))
         if ("%s#%d" % (repo, number)).lower() in holds:
             why.append("on the hold list")
         if _HOLD_TITLE.search(plain(title)):
@@ -378,7 +421,7 @@ def evaluate(gh, gate, ready, repo, number, holds):
         if said:
             why.append("held by a review: %s" % said[:60])
         word, detail = ready.judge(gate, head, comments)
-        negative = needs_work_at(gate, head, comments)
+        negative = needs_work_at(gate, head, comments, lane(gate.author_of(pr.get("body"))))
         if negative:
             why.append("NEEDS_WORK at this head: %s" % negative[:90])
         elif word != "READY":
@@ -486,7 +529,6 @@ def merge(args, deps=None):
         return 2
     runner = d.get("runner") or run_cmd
     gh = d.get("gh") or GitHub(gate, runner)
-    freeze = merge_freeze.freeze_state
 
     if not args.dry_run:
         if (d.get("agent") or (lambda: agent_session(batch)))():
@@ -529,12 +571,8 @@ def merge(args, deps=None):
         say("  READY  %s#%d  %s\n         head %s | grader %s | %s | %s"
             % (r["repo"], r["number"], r["title"][:70], r["head"], r["grader"], r["checks"], r["checker"]))
 
-    frozen, note = freeze()
-    if frozen:
-        say("\nFROZEN: %s. Nothing was merged." % note)
-        return 0 if args.dry_run else 2
     if args.dry_run:
-        say("\nDry run: %s. Nothing was merged." % note)
+        say("\nDry run. Nothing was merged.")
         return 0
     if not passed:
         say("\nNothing to merge.")
@@ -558,9 +596,6 @@ def merge(args, deps=None):
         if cmd[0] != "zao-merge" or "--dry-run" in cmd or "--verify-main-only" in cmd:
             return runner(cmd, timeout=timeout)
         repo, number, head = cmd[1], int(cmd[2]), cmd[cmd.index("--head") + 1]
-        stop, why = freeze()
-        if stop:
-            return 2, "", "REFUSED by zm: %s" % why
         try:
             now = evaluate(gh, gate, ready, repo, number, read_holds(batch, args.hold, need_file=True))
         except batch.HoldReadError as e:

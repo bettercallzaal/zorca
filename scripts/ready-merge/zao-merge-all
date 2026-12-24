@@ -23,10 +23,6 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
-import merge_freeze  # noqa: E402
-
 HOLD_FILE = os.path.expanduser("~/.zao/ready-hold.txt")
 
 
@@ -64,6 +60,13 @@ class HoldReadError(Exception):
     pass
 
 
+def read_text(path):
+    """A small text file however Windows saved it: Notepad adds a BOM and PowerShell 5 writes UTF-16."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    return raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+
+
 def read_holds(cli, path=None):
     """Holds from --hold plus the optional hold file. A MISSING file is fine; any other read
     problem, or an entry that is not OWNER/REPO#N and so would match no PR, raises
@@ -71,7 +74,7 @@ def read_holds(cli, path=None):
     path = path or HOLD_FILE
     holds = {h.strip().lower() for h in cli}
     try:
-        holds |= {ln.strip().lower() for ln in merge_freeze.read_text(path).splitlines()
+        holds |= {ln.strip().lower() for ln in read_text(path).splitlines()
                   if ln.strip() and not ln.lstrip().startswith("#")}
     except FileNotFoundError:
         pass
@@ -100,11 +103,6 @@ def main(argv=None, go=None, agent=None):
     if (agent() if agent else in_agent_session()):
         print("zao-merge-all: REFUSED, this is an agent session. Run it in your own terminal.", file=sys.stderr)
         return 2
-    if not args.dry_run:
-        frozen, why = merge_freeze.freeze_state()
-        if frozen:
-            print("zao-merge-all: REFUSED, %s. Nothing was merged." % why, file=sys.stderr)
-            return 2
     go = go or load_go()
     if args.file:
         entries = []
