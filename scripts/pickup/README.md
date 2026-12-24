@@ -1,32 +1,94 @@
-# Orders pickup on the Desktop (ORD-2569): PROPOSED, shadow only
+# Orders pickup on the Desktop (ORD-2569, ORD-2234): PROPOSED, test mode only
 
-Nothing here is switched on. No scheduler calls it, and it has no code that can
-start a model. The contract is `orders-pickup.manifest.json`.
+Nothing here is switched on and no scheduler calls it. `gate.py`, `watch.py`,
+`reader.py` and `usage.py` cannot start anything. `launch.py` can start one Orca
+worker, and only with `--test-start`; without that flag it is a dry run. The
+contract is `orders-pickup.manifest.json`.
 
 | Part | Job |
 |---|---|
-| `gate.py` | Reads an orders snapshot and says would wake (0), skip (1), or error or off (2) |
+| `reader.py` | Checks a saved Notion SQL result and writes `snap.json`, or refuses (2) |
+| `usage.py` | Writes `usage.json` from the status line records on this PC, or refuses (2) |
 | `watch.py` | Runs before the gate. Turns the loop off on a bad fact, else writes the fresh sign |
+| `gate.py` | Reads the snapshot and says would wake (0), skip (1), or error or off (2) |
+| `launch.py` | Dry run by default. With `--test-start`, starts the one approved order as one Orca worker |
 
+    python -B reader.py --print-query --approved approved.txt
+    python -B reader.py --rows rows.json --count count.json --approved approved.txt --switch-file SWITCH --out snap.json
+    python -B usage.py --out usage.json
     python -B watch.py --approved approved.txt --state STATE
     python -B gate.py --snapshot snap.json --approved approved.txt --usage usage.json --state STATE
-    python -B -m unittest test_pickup
+    python -B launch.py --snapshot snap.json --approved approved.txt --usage usage.json --state STATE
+    python -B -m unittest discover -s . -p 'test_*.py'
+
+## The reader
+
+This PC has no Notion token, and the reader never asks for one. The hourly check
+is a Claude session with the Notion connector. It runs the two queries that
+`--print-query` prints (the rows, and a `COUNT(*)` of the same rows), saves each
+raw result to a file, and `reader.py` checks the files. Only the approved orders
+are asked for, and only their id, status, agent, machine, urgent flag, created
+time and link. No title and no row text is read, written or printed.
+
+The read time comes from the query itself (`strftime(..., 'now')`), not from the
+session. The reader refuses, and writes nothing, on a missing column, a read time
+that is unreadable, over 15 minutes old or in the future, an unknown status, a
+duplicate id, a row that was not asked for, `has_more` not false, or a row count
+that differs from the `COUNT(*)`.
+
+The switch: `snap.json` says `"switch": "on"` only when the file given as
+`--switch-file` holds the one word `on`. Zaal's phone switch is not wired to
+anything yet, so today that file is set by hand.
+
+## The usage number
+
+`usage.py` reads the records the status line already writes in `~/.zao/usage`
+(one small file a session). It needs no key and no sign-in file, and opens
+nothing else. It takes the highest weekly percent written in the last hour, with
+that record's own time. If no session wrote one in the last hour it refuses. Then
+a dated number can be given by hand: `--hand hand.json` holding
+`{"read_at": "2026-01-01T12:00:00Z", "week_pct": 12}`. A hand number over one
+hour old is refused, the same limit the gate applies.
+
+## The launcher
+
+`launch.py` is a dry run unless `--test-start` is given: it prints the exact
+command and the worker's brief, starts nothing and writes nothing. A real start
+needs `--test-start`, `--order ORD-N`, and an approved list holding that one
+order and no other. It does at most one start per run. Its checks, its files and
+what it does on an unclear answer are in the docstring at the top of the file.
+
+- The order's text never reaches a command. The worker gets the id and the link
+  in a brief file and reads the order itself.
+- The brief forbids merging, publishing, posting, sending, deleting, restarts,
+  settings, money and keys, and tells the worker to write to no Notion row.
+- `run.json` and `started.json` are written before Orca is called. An order in
+  `started.json` is never started again, by this launcher, for any reason.
+- The owner's notice (`notify:owner`) is a line in `NOTICE.txt` in the state
+  folder. Nothing sends it. Sending it needs a message tool, which is not here.
+- The job limit is three live Orca workers on this machine, counted from
+  `orca orchestration worker-list`. If the count cannot be read, no start.
 
 `snap.json`: `{"read_at": "2026-01-01T12:00:00Z", "switch": "on", "orders": [{"id": "ORD-1",
 "status": "Open", "agent": "Desktop coordinator", "machine": "Desktop", "urgent": false,
-"created": "2026-01-01T09:00:00Z"}]}`
+"created": "2026-01-01T09:00:00Z", "url": "https://app.notion.com/p/<32 hex>"}]}`
 
 `usage.json`: `{"read_at": "...", "week_pct": 12}`. `approved.txt`: one `ORD-N` a line.
 
-## Not built
+## Not built, and not proven
 
-- The reader that writes `snap.json` from Notion. It needs a way to sign in that
-  Zaal has not approved yet. `scripts/precheck/has-work` uses an integration
-  token, which the Desktop does not have.
-- The usage reader that writes `usage.json`.
-- The launcher that would start a run and write `run.json`.
-- The cooldown and the wall time the manifest names, and the notice to the
-  owner (`notify:owner`). No code does them yet.
+- No real worker has been started by `launch.py`. Every test uses a fake `orca`.
+  The shape of the real `worker-start` answer is assumed: `ok: true` and a
+  `dispatchId`. Anything else is kept as "unknown" and turns the loop off.
+- `--worktree current` works from a terminal inside Orca. From a scheduled job
+  outside Orca it is untested.
+- The hourly session that runs the two queries and saves the results is not
+  written. Nothing schedules any of this.
+- The phone switch has no source. The switch file is set by hand.
+- The usage records hold whatever the status line saw. Which account a percent
+  belongs to is not checked.
+- An order the gate woke and the launcher then refused does not wake again by
+  itself: the gate remembers it in `gate.json`. A person clears that.
 
 ## Limits
 
@@ -44,5 +106,8 @@ start a model. The contract is `orders-pickup.manifest.json`.
   before the deadline.
 - `watch.py` cannot see a run that finishes on time with poor work. That work
   goes to review as normal.
-- A run past its deadline is counted, not stopped. Stopping it is the launcher's
-  job.
+- A run past its deadline is counted by `watch.py`. `launch.py` then refuses every
+  later start and prints the one `worker-stop` command; it runs it only with
+  `--stop-overdue`.
+- The launcher asks for 15 GB free on C and on D. The gate's own floor on C is
+  25 GB, so 25 is what holds on C.
