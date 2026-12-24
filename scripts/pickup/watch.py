@@ -6,9 +6,10 @@ It writes OFF (with the reason) when a fact is bad, and a fresh sign.json when
 all is well. It never deletes anything and never turns the loop back on.
 
 Turns the loop off when:
-  - a wake had the same fingerprint as the one before it (woke for nothing)
+  - a wake names an order that already woke and has not become urgent since
+    (woke for nothing; this memory is the checker's own, not the gate's)
   - a wake or a run names an order that is not on the approved list
-  - two runs in a row pass their deadline with no receipt
+  - two runs in a row have no receipt written before their deadline
   - the approved list, the wake or the run file cannot be read
 
 Low usage headroom, low disk and a stale checker do not switch off. The gate
@@ -22,7 +23,7 @@ import json
 import os
 import sys
 
-from gate import ISO, ORDER_ID, parse, read_approved, read_json, write_json
+from gate import ISO, ORDER_ID, is_new, parse, read_approved, read_json, write_json
 
 MAX_FAILS = 2
 
@@ -33,6 +34,15 @@ def switch_off(state_dir, why, now):
         fh.write("%s %s\n" % (now.strftime(ISO), why))
     write_json(os.path.join(state_dir, "sign.json"), {"at": now.strftime(ISO), "ok": False, "why": why})
     return why
+
+
+def on_time(path, receipt, deadline):
+    """The receipt says it was written by the deadline, and so does the file itself."""
+    try:
+        written = dt.datetime.fromtimestamp(os.path.getmtime(path), dt.timezone.utc)
+        return parse(receipt["at"]) <= deadline and written <= deadline
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
 
 
 def check(approved_path, state_dir, now):
@@ -48,12 +58,21 @@ def check(approved_path, state_dir, now):
     wake = read_json(wake_path)
     # Each wake is judged once: a finished order may leave the approved list later.
     if os.path.exists(wake_path) and not (wake and wake == read_json(judged_path)):
-        if not wake or not wake.get("fingerprint"):
+        order, urgent = (wake or {}).get("order"), (wake or {}).get("urgent")
+        if not isinstance(order, str) or not isinstance(urgent, bool):
             return switch_off(state_dir, "wake record unreadable", now)
-        if wake["fingerprint"] == wake.get("previous"):
-            return switch_off(state_dir, "woke with nothing new", now)
-        if wake.get("order") not in approved:
+        if order not in approved:
             return switch_off(state_dir, "wrong order: not on the approved list", now)
+        woken_path = os.path.join(state_dir, "woken.json")
+        woken = read_json(woken_path)
+        if woken is None:
+            if os.path.exists(woken_path):
+                return switch_off(state_dir, "woken list unreadable", now)
+            woken = {}
+        if not is_new(order, urgent, woken):
+            return switch_off(state_dir, "woke with nothing new", now)
+        woken[order] = urgent
+        write_json(woken_path, woken)
         write_json(judged_path, wake)
 
     run_path = os.path.join(state_dir, "run.json")
@@ -64,13 +83,16 @@ def check(approved_path, state_dir, now):
             deadline = parse(run.get("deadline"))
         except (TypeError, ValueError):
             return switch_off(state_dir, "run record unreadable", now)
-        if order not in approved or not ORDER_ID.fullmatch(order) or not run_id.isalnum():
+        if not isinstance(order, str) or order not in approved or not ORDER_ID.fullmatch(order) or not run_id.isalnum():
             return switch_off(state_dir, "wrong order: run is not for an approved order", now)
-        receipt = read_json(os.path.join(state_dir, "receipt-%s-%s.json" % (order, run_id)))
-        done = bool(receipt) and receipt.get("order") == order and receipt.get("run_id") == run.get("run_id")
+        receipt_path = os.path.join(state_dir, "receipt-%s-%s.json" % (order, run_id))
+        receipt = read_json(receipt_path)
+        done = (bool(receipt) and receipt.get("order") == order and receipt.get("run_id") == run.get("run_id")
+                and on_time(receipt_path, receipt, deadline))
         if done or now > deadline:
             fails_path = os.path.join(state_dir, "fails.json")
-            fails = 0 if done else (read_json(fails_path) or {}).get("in_a_row", 0) + 1
+            before = (read_json(fails_path) or {}).get("in_a_row", 0)
+            fails = 0 if done else (before if isinstance(before, int) else 0) + 1
             write_json(fails_path, {"in_a_row": fails})
             # Kept, not deleted: the next run writes its own run.json.
             os.replace(run_path, os.path.join(state_dir, "run-%s-%s.json" % (order, run_id)))
@@ -87,7 +109,10 @@ def main(argv=None):
     ap.add_argument("--state", required=True)
     args = ap.parse_args(argv)
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
-    why = check(args.approved, args.state, now)
+    try:
+        why = check(args.approved, args.state, now)
+    except Exception as err:  # no fresh sign is written, and the exit is the off code
+        why = "checker error: %s" % type(err).__name__
     print(json.dumps({"at": now.strftime(ISO), "off": why}))
     return 2 if why else 0
 

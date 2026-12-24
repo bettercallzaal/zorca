@@ -31,9 +31,12 @@ start a model. The contract is `orders-pickup.manifest.json`.
 - The approved list is only safe if the run cannot write it. The gate never
   writes it, but a run under the same user account could. Set file permissions
   before anything is launched.
-- For "woke with nothing new", `watch.py` compares the two fingerprints the gate
-  wrote. It catches a bad record, not a gate that fingerprints wrongly. The
-  other checks read the approved list, the receipts and the clock for themselves.
+- `watch.py` keeps its own list of orders that woke (`woken.json`), so a gate
+  that forgets what it woke is caught.
+- A change is a new order, or one that has become urgent. Editing an order's
+  text, or reopening one that already woke, does not wake again.
+- A receipt counts only when its `at` field and the file's own time are both
+  before the deadline.
 - `watch.py` cannot see a run that finishes on time with poor work. That work
   goes to review as normal.
 - A run past its deadline is counted, not stopped. Stopping it is the launcher's

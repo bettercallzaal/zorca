@@ -8,7 +8,7 @@
   "owner": "desktop-coordinator",
   "stewards": ["zaal"],
   "permission_tier": "local_draft_write",
-  "trigger": "a plain script sees a new or changed approved Open order for the Desktop",
+  "trigger": "a plain script sees an approved Open Desktop order that has never woken, or one that has become urgent since it did",
   "cooldown": "300s",
   "description": "Start one approved order at a time. A script with no AI decides; a separate script checks it. Shadow only until the pass lines on ORD-2569 are true.",
   "allowed_actions": [

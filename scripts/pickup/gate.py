@@ -11,13 +11,12 @@ Files in --state:
   OFF        present means off. Written by watch.py, or by hand. Never removed here.
   sign.json  watch.py's fresh sign. No fresh sign, no start.
   run.json   the run in flight, written by a launcher. None exists in shadow.
-  gate.json  the fingerprint of the last wake.
+  gate.json  every order that has already woken, so none wakes twice.
   wake.json  the last wake, for watch.py to judge.
   shadow.jsonl  one line per check.
 """
 import argparse
 import datetime as dt
-import hashlib
 import json
 import os
 import re
@@ -49,7 +48,7 @@ def fresh(text, now, kind):
 def read_json(path):
     """A dict, or None when the file is missing, unreadable or not an object."""
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8-sig") as fh:
             data = json.load(fh)
     except (OSError, ValueError):
         return None
@@ -66,7 +65,7 @@ def write_json(path, data):
 def read_approved(path):
     """The set of approved order numbers, or None when the list is unreadable."""
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8-sig") as fh:
             lines = [line.split("#", 1)[0].strip() for line in fh]
     except (OSError, ValueError):
         return None
@@ -83,10 +82,12 @@ def eligible(orders, approved):
             and o.get("machine") in (None, "", "Desktop")]
 
 
-def fingerprint(orders):
-    """What counts as a change: which orders are eligible, and their urgency."""
-    key = sorted((o["id"], bool(o["urgent"])) for o in orders)
-    return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+def is_new(order_id, urgent, woke):
+    """What counts as a change: an order that never woke, or one that has since become urgent.
+
+    Editing an order's text, or reopening one that already woke, is not a change.
+    """
+    return order_id not in woke or (urgent and not woke[order_id])
 
 
 def pick(orders):
@@ -101,7 +102,7 @@ def blockers(state_dir, usage_path, free_gb, now):
         out.append("no-fresh-sign")
     usage = read_json(usage_path) or {}
     pct = usage.get("week_pct")
-    if not isinstance(pct, (int, float)) or isinstance(pct, bool) or not fresh(usage.get("read_at"), now, "usage"):
+    if not isinstance(pct, (int, float)) or isinstance(pct, bool) or not 0 <= pct <= 100 or not fresh(usage.get("read_at"), now, "usage"):
         out.append("usage-unreadable")
     elif pct >= USAGE_STOP_PCT:
         out.append("usage-limit")
@@ -126,28 +127,31 @@ def decide(snapshot_path, approved_path, usage_path, state_dir, free_gb, now):
         return ERROR, {"result": "error", "why": "approved list unreadable"}
     try:
         ready = eligible(snap["orders"], approved)
-        print_now = fingerprint(ready)
-        chosen = pick(ready) if ready else None
+        # finding 6: Notion's text "__NO__" is true in Python, so only a real true or false is read.
+        if not all(isinstance(o["urgent"], bool) for o in ready):
+            raise TypeError("urgent")
+        state_path = os.path.join(state_dir, "gate.json")
+        state = read_json(state_path)
+        if state is None and os.path.exists(state_path):
+            return ERROR, {"result": "error", "why": "gate state unreadable"}
+        woke = (state or {}).get("woke", {})
+        if not isinstance(woke, dict):
+            return ERROR, {"result": "error", "why": "gate state unreadable"}
+        new = [o for o in ready if is_new(o["id"], o["urgent"], woke)]
+        chosen = pick(new) if new else None
+        urgent = any(o["urgent"] for o in new if o["id"] == chosen)
     except (KeyError, TypeError):
         return ERROR, {"result": "error", "why": "snapshot rows malformed"}
-    state_path = os.path.join(state_dir, "gate.json")
-    state = read_json(state_path)
-    if state is None and os.path.exists(state_path):
-        return ERROR, {"result": "error", "why": "gate state unreadable"}
-    last = (state or {}).get("fingerprint")
-    if print_now == last:
-        return SKIP, {"result": "skip", "why": "nothing new", "fingerprint": print_now}
-    if not ready:
-        write_json(state_path, {"fingerprint": print_now})
-        return SKIP, {"result": "skip", "why": "no eligible order", "fingerprint": print_now}
+    if chosen is None:
+        return SKIP, {"result": "skip", "why": "nothing new" if ready else "no eligible order"}
     blocked = blockers(state_dir, usage_path, free_gb, now)
     if blocked:
-        # The fingerprint is not saved, so the order is picked up once the block clears.
+        # Nothing is saved, so the order is picked up once the block clears.
         return SKIP, {"result": "blocked", "would_pick": chosen, "blocked_by": blocked}
-    write_json(os.path.join(state_dir, "wake.json"),
-               {"at": now.strftime(ISO), "order": chosen, "fingerprint": print_now, "previous": last})
-    write_json(state_path, {"fingerprint": print_now})
-    return WAKE, {"result": "would-start", "order": chosen, "fingerprint": print_now}
+    write_json(os.path.join(state_dir, "wake.json"), {"at": now.strftime(ISO), "order": chosen, "urgent": urgent})
+    woke[chosen] = urgent
+    write_json(state_path, {"woke": woke})
+    return WAKE, {"result": "would-start", "order": chosen}
 
 
 def free_gb_of(path):
@@ -164,11 +168,15 @@ def main(argv=None):
     ap.add_argument("--disk", default="C:\\", help="drive whose free space is checked")
     args = ap.parse_args(argv)
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
-    code, record = decide(args.snapshot, args.approved, args.usage, args.state, free_gb_of(args.disk), now)
-    record["at"] = now.strftime(ISO)
-    line = json.dumps(record, sort_keys=True)
-    with open(os.path.join(args.state, "shadow.jsonl"), "a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+    try:
+        code, record = decide(args.snapshot, args.approved, args.usage, args.state, free_gb_of(args.disk), now)
+        record["at"] = now.strftime(ISO)
+        line = json.dumps(record, sort_keys=True)
+        with open(os.path.join(args.state, "shadow.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception as err:  # exit 1 means skip, so a crash must not end there
+        print(json.dumps({"result": "error", "why": type(err).__name__, "at": now.strftime(ISO)}))
+        return ERROR
     print(line)
     return code
 

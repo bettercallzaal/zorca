@@ -42,6 +42,8 @@ jobs:
           echo "compiled $n files, $bad failed"
           [ "$n" -gt 0 ] || { echo "UNKNOWN: 0 python files found"; exit 2; }
           [ "$bad" -eq 0 ]
+      - name: pickup gate tests
+        run: python3 -B -m unittest discover -s scripts/pickup -p 'test_*.py'
   docs:
     name: links, frontmatter, secrets
     runs-on: ubuntu-latest
