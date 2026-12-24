@@ -35,7 +35,7 @@
    ],
    "owner_order": "ORD-2394",
    "question": "How many orders set to Done today have no proof link?",
-   "meaning": "Today: Status is Done and the row was edited in the last 24 hours (the board keeps no time for a status change). The SQL finds rows with no :// in the Result, so the bare word http, as in HTTP 200, is not taken for a link. SQL hides the links that Notion shows as mentions, so the same rows are read again in rows mode, and a row with a mention, a link or a Notion page id is not counted.",
+   "meaning": "Today: Status is Done and the row was edited in the last 24 hours (the board keeps no time for a status change). The SQL finds rows with no :// in the Result, so the bare word http, as in HTTP 200, is not taken for a link. SQL hides the links that Notion shows as mentions, so the same rows are read again in rows mode, and a row with a mention, a link or a Notion page id is not counted. The second read asks Notion for the past 1 day, which Notion reads back to yesterday, not 24 hours, so it may hold more orders than the count found. Only the orders the count found are judged, and each of them must be in the second read: one missing is NOT READ. The second read is sorted highest order number first, as the count is, and holds up to 100 rows; cut at 100 it is still read when every counted order is in it.",
    "kind": "sql",
    "hit": "SELECT \"Order ID\" AS id, COALESCE(\"Agent\", '') AS agent FROM \"{orders}\" WHERE \"Status\" = 'Done' AND datetime(\"Last edited time\") >= datetime('now', '-24 hours') AND instr(COALESCE(\"Result\", ''), '://') = 0",
    "recheck": {
@@ -88,7 +88,13 @@
        "Order ID",
        "Result"
       ],
-      "limit": 50
+      "sort": [
+       {
+        "property": "Order ID",
+        "direction": "descending"
+       }
+      ],
+      "limit": 100
      }
     }
    },

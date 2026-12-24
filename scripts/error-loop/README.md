@@ -88,6 +88,13 @@ Windows PowerShell does not expand `~`.
   are in the Order or the Result. The letters alone are not a mark, so "standing
   rule", "outstanding" and "understanding" leave the row in the count.
 - Test 2: a link needs `://`. The bare word http, as in "HTTP 200", is not one.
+  The count reads the last 24 hours. The second read asks Notion for "the past
+  1 day", which Notion reads back to yesterday, so it may hold more orders than
+  the count found. Only the orders the count found are judged. Each of them
+  must be in the second read: one missing is NOT READ. The second read is
+  sorted highest order number first, as the count is, and holds up to 100 rows.
+  Only for this second read is `has_more` true accepted, when every counted
+  order is in it.
 - Test 5: only the newest dated line of the Result, taken from its first and
   last line. A number only.
 

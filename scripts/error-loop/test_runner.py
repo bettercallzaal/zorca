@@ -249,8 +249,58 @@ class TestTwoLinks(Base):
         self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[0], runner.NOT_READ)
         self.put("T2-rows.json", {"results": [{"Order ID": "8999", "Result": "x"}], "has_more": False})
         self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[0], runner.NOT_READ)
-        self.put("T2-rows.json", {"results": [{"Order ID": "9000", "Result": "x"}], "has_more": True})
+        self.put("T2-rows.json", {"results": [{"Order ID": "9000", "Result": "x"}]})
         self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[0], runner.NOT_READ)
+        self.put("T2-rows.json", {"results": [{"Order ID": "9000", "Result": "x"}] * 2, "has_more": False})
+        self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[0], runner.NOT_READ)
+
+    def second(self, found, rows, has_more=False):
+        """`found` orders in the count (the highest 50 ids come back), `rows` of (id, Result) in the second read."""
+        self.put("T2.json", counted("T2", found, rows=[(9000 - i, "") for i in range(min(found, 50))]))
+        self.put("T2-rows.json", {"results": [{"Order ID": str(i), "Result": r} for i, r in rows], "has_more": has_more})
+        return runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)
+
+    def test_second_read_may_hold_more_orders_and_only_the_counted_ones_are_judged(self):
+        # Notion reads "the past 1 day" back to yesterday; the count reads 24 hours.
+        link = "see https://x.example/a"
+        verdict, n, why = self.second(2, [(9000, "no link"), (8999, link), (8998, "yesterday, no link"), (8997, "yesterday")])
+        self.assertEqual((verdict, n), (runner.FAIL, 1))
+        self.assertIn("1 of 2", why)
+        self.assertEqual(self.second(2, [(9000, link), (8999, link), (8998, "yesterday, no link")])[:2], (runner.PASS, 0))
+
+    def test_an_order_the_count_found_missing_from_a_longer_second_read_is_not_read(self):
+        verdict, n, why = self.second(2, [(9000, "x"), (8998, "x"), (8997, "x")])
+        self.assertEqual((verdict, n), (runner.NOT_READ, None))
+        self.assertIn("every order the count found", why)
+
+    def test_second_read_cut_at_100_is_read_when_it_holds_every_counted_order(self):
+        rows = [(9000 - i, "no link") for i in range(100)]
+        verdict, n, why = self.second(60, rows, has_more=True)
+        self.assertEqual((verdict, n), (runner.FAIL, 50))
+        self.assertIn("10 more not read", why)
+        # All 50 that were read have a link and 10 were not read: that is no pass.
+        linked = [(i, "see https://x.example/a") for i, _ in rows]
+        self.assertEqual(self.second(60, linked, has_more=True)[0], runner.NOT_READ)
+        # Cut, and a counted order is not among the rows that came back.
+        self.assertEqual(self.second(60, rows[1:], has_more=True)[0], runner.NOT_READ)
+
+    def test_the_second_read_asks_for_the_highest_ids_first_like_the_count(self):
+        data = BY_ID["T2"]["recheck"]["arguments"]["data"]
+        self.assertEqual(data["sort"], [{"property": "Order ID", "direction": "descending"}])
+        self.assertEqual(data["limit"], 100)
+        self.assertIn("ORDER BY id DESC LIMIT 50", runner.wrap("T2", "SELECT 1", runner.limit_of(BY_ID["T2"], SPEC)))
+
+    def test_more_orders_in_the_second_read_two_runs_in_a_row_is_not_the_loop_down(self):
+        for hour in (0, 1):
+            now = NOW + hour * H
+            files = self.world(now, t2=2)
+            self.put("T2-rows.json", {"results": [{"Order ID": str(9000 - i), "Result": "made-up text, no link"}
+                                                  for i in range(5)], "has_more": False}, now)
+            lines = []
+            self.assertEqual(runner.run(SPEC, self.answers, self.state, now, files, lines.append, first_run=not hour), 0)
+            self.assertEqual(self.results(lines)["T2"], "FAIL")
+            self.assertTrue(any(l.startswith("RESULT | T2 | FAIL | 2 | 2 of 2 ") for l in lines))
+            self.assertFalse(any("the loop is down" in l for l in lines))
 
     def test_no_candidates_passes_without_the_second_read(self):
         self.put("T2.json", counted("T2", 0))

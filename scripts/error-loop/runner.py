@@ -285,7 +285,9 @@ def file_fresh(path, now):
         raise NotRead("answer file is dated in the future")
 
 
-def results_of(path, now):
+def results_of(path, now, cut_ok=False):
+    """The rows of one answer. cut_ok: has_more true is accepted (the second read of test 2,
+    which may hold more orders than the count found); a missing has_more never is."""
     file_fresh(path, now)
     try:
         raw = read_json(path)
@@ -293,7 +295,7 @@ def results_of(path, now):
         raise NotRead("answer is not readable JSON")
     if not isinstance(raw, dict) or not isinstance(raw.get("results"), list):
         raise NotRead("answer has no results list")
-    if raw.get("has_more") is not False:
+    if raw.get("has_more") is not False and not (cut_ok and raw.get("has_more") is True):
         raise NotRead("answer cut short: has_more is not false")
     return raw["results"]
 
@@ -343,7 +345,7 @@ def judge_sql(test, spec, answers, now):
     if "recheck" not in test or n == 0:
         return n, "%d found" % n
     # The SQL cannot see a link Notion shows as a mention: read the same rows again in rows mode.
-    again = results_of(os.path.join(answers, test["recheck"]["save_as"]), now)
+    again = results_of(os.path.join(answers, test["recheck"]["save_as"]), now, cut_ok=True)
     texts = {}
     for r in again:
         if not isinstance(r, dict) or "Order ID" not in r or "Result" not in r:
@@ -352,9 +354,12 @@ def judge_sql(test, spec, answers, now):
             texts[int(r["Order ID"])] = r["Result"]
         except (TypeError, ValueError):
             raise NotRead("second read has an odd order number")
-    if len(texts) != len(again) or set(texts) != {rid for rid, _ in rows}:
-        raise NotRead("second read does not hold the same orders")
-    no_link = sum(1 for text in texts.values() if not has_proof_link(text))
+    # The second read may hold more orders: Notion reads "the past 1 day" back to yesterday,
+    # the count reads 24 hours. Every order the count found must be in it, each once.
+    want = {rid for rid, _ in rows}
+    if len(texts) != len(again) or not want <= set(texts):
+        raise NotRead("second read does not hold every order the count found")
+    no_link = sum(1 for rid in want if not has_proof_link(texts[rid]))
     unread = n - len(rows)
     if unread and not no_link:
         raise NotRead("answer cut short: %d of %d were not read again" % (unread, n))
