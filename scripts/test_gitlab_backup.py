@@ -145,11 +145,11 @@ class Sandbox:
         dest = self.gitlab / ("bettercallzaal-%s.git" % name)
         return self.git("-C", str(dest), "log", "-1", "--format=%s", "main").strip()
 
-    def run(self):
+    def run(self, *args):
         # Set PATH inside bash so the stand-ins win on every platform.
         return subprocess.run(
-            [shutil.which("bash"), "-c", 'PATH="$(cd "$1" && pwd):$PATH" exec bash "$2"',
-             "_", self.bin.as_posix(), Path(TARGET).as_posix()],
+            [shutil.which("bash"), "-c", 'PATH="$(cd "$1" && pwd):$PATH" exec bash "$2" "${@:3}"',
+             "_", self.bin.as_posix(), Path(TARGET).as_posix(), *args],
             env=self.env, capture_output=True, text=True, timeout=300,
         )
 
@@ -248,6 +248,109 @@ class GitlabBackupTests(unittest.TestCase):
         state["desc"] = {}
         self.box.save(state)
         self.assert_backup_kept_and_never_public(self.box.run())
+
+
+class BackupSurvivesGithubMistakes(unittest.TestCase):
+    """GitHub loses or rewrites something after a good backup; GitLab must keep it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.box = Sandbox(tmp.name)
+        self.box.make_repo("app", "R1", private=True)
+        self.src = str(self.box.root / "src-R1")
+        self.hub = str(self.box.github / "bettercallzaal" / "app.git")
+        self.lab = str(self.box.gitlab / "bettercallzaal-app.git")
+        self.commit("two")
+        self.box.git("-C", self.src, "tag", "v1")
+        self.box.git("-C", self.src, "push", "-q", self.hub, "main", "main:side", "v1")
+        self.ok()
+        self.before = self.refs()
+
+    def commit(self, message, *extra):
+        self.box.git("-C", self.src, "commit", "-q", "--allow-empty", "-m", message, *extra)
+
+    def hub_git(self, *args):
+        return self.box.git("-C", self.hub, *args)
+
+    def refs(self):
+        out = self.box.git("-C", self.lab, "for-each-ref", "--format=%(refname) %(objectname)")
+        return dict(line.split() for line in out.splitlines())
+
+    def ok(self):
+        res = self.box.run()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def refused(self):
+        for _ in range(2):  # the next run must not get through either
+            res = self.box.run()
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("FAILED bettercallzaal-app (push", res.stderr)
+            self.assertEqual(self.refs(), self.before)
+
+    def test_new_commits_branches_and_tags_are_copied(self):
+        self.commit("three")
+        self.box.git("-C", self.src, "tag", "v2")
+        self.box.git("-C", self.src, "push", "-q", self.hub, "main", "main:more", "v2")
+        self.ok()
+        after = self.refs()
+        head = self.box.git("-C", self.src, "rev-parse", "HEAD").strip()
+        for ref in ("refs/heads/main", "refs/heads/more", "refs/tags/v2"):
+            self.assertEqual(after[ref], head, ref)
+
+    def test_rewritten_history_is_refused(self):
+        self.commit("rewritten", "--amend")
+        self.box.git("-C", self.src, "push", "-qf", self.hub, "main")
+        self.refused()
+
+    def test_shortened_history_is_refused(self):
+        self.hub_git("update-ref", "refs/heads/main", "refs/heads/main~1")
+        self.refused()
+
+    def test_moved_tag_is_refused(self):
+        self.hub_git("update-ref", "refs/tags/v1", "refs/heads/main~1")
+        self.refused()
+
+    def test_deleted_branch_is_kept(self):
+        self.hub_git("update-ref", "-d", "refs/heads/side")
+        self.ok()
+        self.assertEqual(self.refs(), self.before)
+
+    def test_deleted_main_is_kept(self):
+        self.hub_git("update-ref", "-d", "refs/heads/main")
+        self.ok()
+        self.assertEqual(self.refs(), self.before)
+
+    def test_deleted_tag_is_kept(self):
+        self.hub_git("update-ref", "-d", "refs/tags/v1")
+        self.ok()
+        self.assertEqual(self.refs(), self.before)
+
+
+class ArgumentTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.box = Sandbox(tmp.name)
+        self.box.make_repo("app", "R1", private=True)
+
+    def assert_nothing_touched(self):
+        self.assertFalse(self.box.work.exists())
+        self.assertEqual(self.box.load()["projects"], {})
+
+    def test_dry_run_touches_nothing(self):
+        res = self.box.run("--dry-run")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("would mirror bettercallzaal/app", res.stdout)
+        self.assert_nothing_touched()
+
+    def test_any_other_argument_exits_2_and_runs_nothing(self):
+        for args in (["--dryrun"], ["--help"], ["-n"], [""], ["--dry-run", "x"], ["x", "--dry-run"]):
+            with self.subTest(args=args):
+                res = self.box.run(*args)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("usage:", res.stderr)
+                self.assert_nothing_touched()
 
 
 def _force(func, path, _exc):

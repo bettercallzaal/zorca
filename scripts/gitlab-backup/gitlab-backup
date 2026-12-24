@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
-# Weekly mirror of every repo in bettercallzaal and ZAODEVZ into the GitLab group "ZAO CreatorZ" (ORD-2210, ORD-1590).
+# Weekly backup of every repo in bettercallzaal and ZAODEVZ into the GitLab group "ZAO CreatorZ" (ORD-2210, ORD-1590).
 # Every GitLab project is private, public GitHub repos too: a backup never needs to be public. Token comes from the Mac keychain item gitlab-backup-token, never from chat, Notion or git.
-# Usage: gitlab-backup [--dry-run]   (dry-run lists the repos and touches nothing)
+# Usage: gitlab-backup [--dry-run]   (dry-run lists the repos and touches nothing; any other argument exits 2 before anything runs)
 # Needs: gh (logged in), git, curl, jq.
-# Git LFS: NOT mirrored. A mirror push carries git history only; LFS objects need a separate "git lfs push --all". Known gap.
+# Only branches and tags are pushed, never forced and never pruned: a branch or tag deleted on GitHub stays on GitLab, and a
+# rewritten or shortened branch or a moved tag is refused, keeps its old value and is FAILED on every run until handled by hand.
+# Git LFS: NOT mirrored. A push carries git history only; LFS objects need a separate "git lfs push --all". Known gap.
 # A repo with no branches, or one that is not the repo the local copy was cloned from, is FAILED and left as it is.
 # The GitLab project description holds the GitHub repo id. A project with another id, or with code and no id, is FAILED and not pushed, so a machine with no local copy cannot overwrite it.
 # One real run at a time: the lock is the folder $WORK/.lock. A run killed hard can leave it behind; remove it by hand.
-# Exit: 0 all mirrored, 1 some repo or repo list failed (summary still printed), 2 cannot run (lock held, no token, or the GitLab group is unreadable).
+# Exit: 0 all mirrored, 1 some repo or repo list failed (summary still printed), 2 cannot run (unknown argument, lock held, no token, or the GitLab group is unreadable).
 set -uo pipefail
-DRY=0; [ "${1:-}" = "--dry-run" ] && DRY=1
+case "$#:${1-}" in
+  0:) DRY=0 ;;
+  1:--dry-run) DRY=1 ;;
+  *) echo "usage: gitlab-backup [--dry-run]" >&2; exit 2 ;;
+esac
 GROUP_PATH="${GITLAB_GROUP:-zao-creatorz}"   # confirm the group path slug on first run; display name is ZAO CreatorZ
 ORGS=(bettercallzaal ZAODEVZ)
 WORK="${GITLAB_BACKUP_DIR:-$HOME/.zao/gitlab-backup}"
@@ -47,7 +53,7 @@ for org in "${ORGS[@]}"; do
     if [ -d "$d" ]; then
       # must be a bare repo itself; a plain folder would make git act on a parent repo
       [ "$(git -C "$d" rev-parse --git-dir </dev/null 2>/dev/null)" = . ] || { fail=$((fail+1)); echo "FAILED $slug (folder is not a git mirror: $d)" >&2; continue; }
-      # check before fetching: --prune would copy an emptied or replaced repo over the backup
+      # check before fetching: a replaced repo must not be fetched into this copy or pushed to the backup
       case "$(git -C "$d" config --get remote.origin.url </dev/null | tr '[:upper:]' '[:lower:]')" in
         *github.com[:/]"$(printf '%s' "$org/$name" | tr '[:upper:]' '[:lower:]')"|*github.com[:/]"$(printf '%s' "$org/$name" | tr '[:upper:]' '[:lower:]')".git) ;;
         *) fail=$((fail+1)); echo "FAILED $slug (origin is not $org/$name: $d)" >&2; continue ;;
@@ -73,11 +79,12 @@ for org in "${ORGS[@]}"; do
         || { fail=$((fail+1)); echo "FAILED $slug (GitLab backup is another repo's, or has no id recorded; left as it is)" >&2; continue; }
       api PUT "projects/$pid" --data-urlencode "description=$mark" >/dev/null 2>&1 || { fail=$((fail+1)); echo "FAILED $slug (record id on GitLab)" >&2; continue; }
     fi
+    # no --mirror, --prune or + here: GitLab must keep what a mistake on GitHub removed or rewrote
     # token via environment config, not argv, so ps cannot show it
     # git over HTTPS uses HTTP Basic (username oauth2, token as password), built in-process
     basic="$(printf 'oauth2:%s' "$TOKEN" | base64 | tr -d '\n')"
     if GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $basic" \
-        git -C "$d" push --mirror "https://gitlab.com/$GROUP_PATH/$slug.git" </dev/null >/dev/null 2>&1; then ok=$((ok+1)); else fail=$((fail+1)); echo "FAILED $slug (push)" >&2; fi
+        git -C "$d" push "https://gitlab.com/$GROUP_PATH/$slug.git" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*' </dev/null >/dev/null 2>&1; then ok=$((ok+1)); else fail=$((fail+1)); echo "FAILED $slug (push; a rewritten branch or moved tag is never forced)" >&2; fi
   done <<< "$list"
 done
 echo "repos seen=$total mirrored=$ok failed=$fail dry_run=$DRY"
