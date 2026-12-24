@@ -1,0 +1,40 @@
+# Orders pickup on the Desktop (ORD-2569): PROPOSED, shadow only
+
+Nothing here is switched on. No scheduler calls it, and it has no code that can
+start a model. The contract is `orders-pickup.manifest.json`.
+
+| Part | Job |
+|---|---|
+| `gate.py` | Reads an orders snapshot and says would wake (0), skip (1), or error or off (2) |
+| `watch.py` | Runs before the gate. Turns the loop off on a bad fact, else writes the fresh sign |
+
+    python -B watch.py --approved approved.txt --state STATE
+    python -B gate.py --snapshot snap.json --approved approved.txt --usage usage.json --state STATE
+    python -B -m unittest test_pickup
+
+`snap.json`: `{"read_at": "2026-01-01T12:00:00Z", "switch": "on", "orders": [{"id": "ORD-1",
+"status": "Open", "agent": "Desktop coordinator", "machine": "Desktop", "urgent": false,
+"created": "2026-01-01T09:00:00Z"}]}`
+
+`usage.json`: `{"read_at": "...", "week_pct": 12}`. `approved.txt`: one `ORD-N` a line.
+
+## Not built
+
+- The reader that writes `snap.json` from Notion. It needs a way to sign in that
+  Zaal has not approved yet. `scripts/precheck/has-work` uses an integration
+  token, which the Desktop does not have.
+- The usage reader that writes `usage.json`.
+- The launcher that would start a run and write `run.json`.
+
+## Limits
+
+- The approved list is only safe if the run cannot write it. The gate never
+  writes it, but a run under the same user account could. Set file permissions
+  before anything is launched.
+- For "woke with nothing new", `watch.py` compares the two fingerprints the gate
+  wrote. It catches a bad record, not a gate that fingerprints wrongly. The
+  other checks read the approved list, the receipts and the clock for themselves.
+- `watch.py` cannot see a run that finishes on time with poor work. That work
+  goes to review as normal.
+- A run past its deadline is counted, not stopped. Stopping it is the launcher's
+  job.

@@ -1,0 +1,59 @@
+{
+  "schema": "dreamnet.dreamloop.v1",
+  "loop_id": "desktop-orders-pickup-v1",
+  "title": "Desktop orders pickup",
+  "version": "0.1.0",
+  "status": "proposed",
+  "lifecycle_state": "draft",
+  "owner": "desktop-coordinator",
+  "stewards": ["zaal"],
+  "permission_tier": "local_draft_write",
+  "trigger": "a plain script sees a new or changed approved Open order for the Desktop",
+  "cooldown": "300s",
+  "description": "Start one approved order at a time. A script with no AI decides; a separate script checks it. Shadow only until the pass lines on ORD-2569 are true.",
+  "allowed_actions": [
+    "orders.snapshot.read",
+    "state.local.read",
+    "state.local.write",
+    "receipt.local.write",
+    "agent.run.one_approved_order"
+  ],
+  "blocked_actions": [
+    "repo.merge",
+    "public.publish.without_approval",
+    "message.send",
+    "file.delete",
+    "fund.transfer",
+    "wallet.sign",
+    "signer.change",
+    "deployment.production.write",
+    "settings.change",
+    "secret.value.read",
+    "package.install",
+    "approved_list.write",
+    "self.modify.live"
+  ],
+  "limits": {
+    "max_wall_time_ms": 3600000,
+    "max_steps": 1,
+    "max_retries_per_step": 0
+  },
+  "entry_conditions": [
+    "off_file_absent",
+    "phone_switch_on",
+    "checker_sign_fresh",
+    "weekly_usage_read_and_under_95",
+    "c_drive_free_at_least_25_gb",
+    "no_run_in_flight"
+  ],
+  "exit_conditions": ["receipt_written_before_deadline"],
+  "failure_modes": [
+    "woke with nothing new",
+    "wrong order",
+    "two runs in a row with no receipt",
+    "orders unreadable"
+  ],
+  "escalation_rules": ["halt", "log:error", "notify:owner"],
+  "receipt_outputs": ["receipt-<order>-<run_id>.json"],
+  "execution_trace_outputs": ["shadow.jsonl"]
+}
