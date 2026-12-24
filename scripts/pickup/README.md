@@ -32,6 +32,7 @@ start a model. The contract is `orders-pickup.manifest.json`.
 
 - One gate runs at a time, by `gate.lock` in the state folder. A run that is
   killed leaves the lock, and every later run exits 2 until it is removed.
+  After ten minutes `watch.py` turns the loop off and says why.
 - The approved list is only safe if the run cannot write it. The gate never
   writes it, but a run under the same user account could. Set file permissions
   before anything is launched.

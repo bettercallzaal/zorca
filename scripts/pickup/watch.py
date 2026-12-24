@@ -11,6 +11,7 @@ Turns the loop off when:
   - a wake or a run names an order that is not on the approved list
   - two runs in a row have no receipt written before their deadline
   - the approved list, the wake or the run file cannot be read
+  - gate.lock is older than ten minutes: a gate was killed and left it
 
 Low usage headroom, low disk and a stale checker do not switch off. The gate
 refuses to start on each of them by itself.
@@ -26,6 +27,7 @@ import sys
 from gate import ISO, ORDER_ID, is_new, parse, read_approved, read_json, write_json
 
 MAX_FAILS = 2
+MAX_LOCK_S = 600
 
 
 def switch_off(state_dir, why, now):
@@ -52,6 +54,14 @@ def check(approved_path, state_dir, now):
     approved = read_approved(approved_path)
     if approved is None:
         return switch_off(state_dir, "approved list unreadable", now)
+
+    # Never removed here: a person looks first.
+    try:
+        lock_age = now.timestamp() - os.path.getmtime(os.path.join(state_dir, "gate.lock"))
+    except FileNotFoundError:
+        lock_age = 0
+    if lock_age > MAX_LOCK_S:
+        return switch_off(state_dir, "gate.lock left by a killed run", now)
 
     wake_path = os.path.join(state_dir, "wake.json")
     judged_path = os.path.join(state_dir, "judged.json")

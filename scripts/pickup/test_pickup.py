@@ -339,6 +339,15 @@ class SecondReview(Base):
             self.put("snap.json", snap)
             self.assertEqual(self.decide()[0], gate.ERROR, snap)
 
+    def test_an_old_lock_switches_off_and_is_not_removed(self):
+        lock = self.path("gate.lock")
+        open(lock, "w").close()
+        for age, why in ((60, None), (601, "gate.lock left by a killed run")):
+            os.utime(lock, (NOW.timestamp() - age,) * 2)
+            self.assertEqual(self.check(), why, age)
+        self.assertTrue(self.off())
+        self.assertTrue(os.path.exists(lock))
+
     def test_a_failed_log_line_does_not_lose_the_order(self):
         self.ready()
         os.mkdir(self.path("shadow.jsonl"))
