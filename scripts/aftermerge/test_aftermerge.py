@@ -129,7 +129,7 @@ class Block(unittest.TestCase):
 class BareAddresses(unittest.TestCase):
     def test_bare_addresses_are_refused_and_cut(self):
         for text in ("go to evil.com/login", "open bit.ly/abc", "t.me/evilbot", "[like](evil.com)",
-                     "//evil.com/x", "a@evil.com", "see Evil.COM", "evil.com:8080/a", "//localhost/x"):
+                     "//evil.com/x", "noreply@evil.com", "see Evil.COM", "evil.com:8080/a", "//localhost/x"):
             self.assertTrue(zaalcheck.ADDRESS.search(text), text)
             self.assertNotRegex(zaalcheck.clean(text).lower(), r"evil|bit\.ly|localhost|login|abc", text)
 
