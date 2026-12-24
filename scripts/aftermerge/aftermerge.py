@@ -36,11 +36,18 @@ PAGE_MAX = 3_000_000
 FILES_MAX = 100  # gh returns no more changed files than this
 # Files that make a change sensitive even when the block says it is not.
 SENSITIVE_PATHS = re.compile(
-    r"(^|/)(auth|oauth|login|signin|sign-in|sessions?|middleware|keys?|wallet|pay|payments?|checkout|billing"
-    r"|admin|private|schema|migrations|supabase|secrets?)(/|\.|-|_|$)|(^|/)\.env|\.(sol|sql)$",
+    r"(^|[/._-])(auth|oauth|log-?in|sign-?in|siwe|signer|sessions?|middleware|keys?|wallets?|pay|payments?|checkout"
+    r"|billing|admin|private|schema|migrations|supabase|secrets?)([/._-]|$)|(^|/)\.env|\.(sol|sql)$",
     re.I)
+# Where a new word starts inside a name: WalletSignIn, HeaderAuth, OAuth.
+CAPITALS = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 # Rows in these states are finished: a later run never touches them again.
 FINAL = ("card", "broken", "nothing_to_see", "one_at_a_time", "liked", "not_right", "other_run")
+
+
+def sensitive_path(path):
+    """True when a file's name says it touches sign-in, money, keys or data."""
+    return any(SENSITIVE_PATHS.search(p) for p in (path, CAPITALS.sub("-", path)))
 
 
 class ReadError(Exception):
@@ -186,7 +193,7 @@ class Runner:
                 state = "not_ready"
             elif (fields["sensitive"].lower() != "no"
                   or len(pr.get("files") or []) >= FILES_MAX  # the rest were not listed
-                  or any(SENSITIVE_PATHS.search(f["path"]) for f in pr.get("files") or [])):
+                  or any(sensitive_path(f["path"]) for f in pr.get("files") or [])):
                 state = "one_at_a_time"
             elif fields["visible"].lower() == "no":
                 state = "nothing_to_see"

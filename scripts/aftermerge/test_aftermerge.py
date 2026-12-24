@@ -126,14 +126,42 @@ class Block(unittest.TestCase):
                          "Fix (id) x y (link removed)")
 
 
+class BareAddresses(unittest.TestCase):
+    def test_bare_addresses_are_refused_and_cut(self):
+        for text in ("go to evil.com/login", "open bit.ly/abc", "t.me/evilbot", "[like](evil.com)",
+                     "//evil.com/x", "a@evil.com", "see Evil.COM", "evil.com:8080/a", "//localhost/x"):
+            self.assertTrue(zaalcheck.ADDRESS.search(text), text)
+            self.assertNotRegex(zaalcheck.clean(text).lower(), r"evil|bit\.ly|localhost|login|abc", text)
+
+    def test_ordinary_words_stay(self):
+        for text in ("Version 1.2 shows", "Costs 3.50 now", "The button is green. It works.",
+                     "e.g. the second row", "Yes/no is on the left // right side"):
+            self.assertFalse(zaalcheck.ADDRESS.search(text), text)
+
+
 class Paths(unittest.TestCase):
     def test_sensitive_paths(self):
         for path in ("lib/session.ts", "lib/oauth.ts", "middleware.ts", "lib/keys.ts", "app/api/wallet/send.ts",
                      "pages/api/pay.ts", "app/pay-thanks.tsx", "app/admin/page.tsx", "db/schema.sql",
                      "contracts/Respect.sol", "private/data.json"):
-            self.assertTrue(aftermerge.SENSITIVE_PATHS.search(path), path)
+            self.assertTrue(aftermerge.sensitive_path(path), path)
         for path in ("app/page.tsx", "app/payload.ts", "docs/keyboard.md"):
-            self.assertFalse(aftermerge.SENSITIVE_PATHS.search(path), path)
+            self.assertFalse(aftermerge.sensitive_path(path), path)
+
+
+class RealNames(unittest.TestCase):
+    def test_names_from_a_real_repo(self):
+        for path in ("src/app/_components/WalletSignIn.tsx", "src/app/_components/AdminSignIn.tsx",
+                     "src/app/_components/AdminTools.tsx", "src/app/_components/AdminSettingsPanel.tsx",
+                     "src/app/_components/HeaderAuth.tsx", "src/lib/farcaster-auth.ts", "src/lib/siwe.ts",
+                     "src/lib/poidh/owner-wallets.ts", "src/app/api/hypersnap/signer/route.ts",
+                     "src/lib/useOAuth.ts", "src/components/LogInButton.tsx"):
+            self.assertTrue(aftermerge.sensitive_path(path), path)
+
+    def test_look_alikes_stay_ordinary(self):
+        for path in ("authors/page.tsx", "src/AuthorCard.tsx", "src/Keyboard.tsx", "src/designSystem.ts",
+                     "src/PayloadView.tsx"):
+            self.assertFalse(aftermerge.sensitive_path(path), path)
 
 
 class Fetch(unittest.TestCase):

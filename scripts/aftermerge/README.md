@@ -39,7 +39,8 @@ State, cards and pictures go to `~/.zao/aftermerge/`. Only the public repos and
 hosts in `sites.json` are read.
 
 A server error (5xx) is looked at a second time, 30 seconds later, before the
-card says broken.
+card says broken. Broken is final: a site down for more than 30 seconds is not
+looked at again.
 
 A site counts as live when its Production build for the merge commit succeeded
 (or there is no record after 5 minutes), the page loads on an approved host, and

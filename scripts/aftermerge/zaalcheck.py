@@ -26,7 +26,11 @@ MAX_WORDS = 11  # "under 12 words"
 # These lines go into the card, and the card text goes on to other tools.
 CARD_TEXT = ("before", "after", "exact spot", "user test", "admin test")
 SHELL_CHARS = "\"'`$\\"
-ADDRESS = re.compile(r"[a-z][a-z0-9+.-]*://\S*|\bwww\.\S+", re.I)
+# Chat apps turn a bare "site.com/path" into a link too, so a word, a dot and two
+# or more letters counts. That also refuses a file name such as page.tsx.
+ADDRESS = re.compile(
+    r"[a-z][a-z0-9+.-]*://\S*|\bwww\.\S+|//[\w\[]\S*"
+    r"|(?:[\w.+-]+@)?\b[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b(?:[/:?#]\S*)?", re.I)
 
 
 def clean(text):
