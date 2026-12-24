@@ -69,6 +69,12 @@ One block at the top of Waiting on Zaal holds every PR that can be merged now. M
 - A line whose head no longer matches the PR is not run; regrade and replace it.
 - Removal is a zero-token check, not a model task: `scripts/ready-merge/prune` reads the block's lines and prints the ones gh shows as merged. Delete exactly those lines. It never removes a closed PR or a moved head; those it reports as `stale`.
 
+## Test copies (Zaal, 23 Dec 2026, ORD-2563)
+
+- When your review of a PR is posted, delete the test copy you made for it. First check that every commit in it is on GitHub and that it holds no unsaved files worth keeping. Delete only copies you made.
+- Under 15 GB free (`df -h`), make no new test copy. Read the PR on GitHub and say in the review that no local run was done.
+- Tell every reviewer you start both rules in its brief.
+
 ## Naming tabs, threads and workspaces (Zaal, 23 Dec 2026, ORD-2550)
 
 Zaal tells panes apart by name. On 23 Dec a Mac tab was called "ORD-2525 Desktop build", so he pasted a Desktop job into it. This replaces the 13 Dec naming rules.
