@@ -1,4 +1,4 @@
--- Hourly full tick: my Open rows, TODAY first, then BACKLOG oldest first (ORD-2246, laws.md "today and backlog").
+-- Bounded job (no hourly tick, Zaal, 17 Dec 2026): my Open rows, TODAY first, then BACKLOG oldest first (ORD-2246, laws.md "today and backlog").
 -- Bind ?1 to the agent name: 'Orca orchestrator' (Mac) or 'Desktop coordinator' (Desktop).
 -- TODAY = Urgent and edited in the last 7 days, or created in the last 24 hours, or edited in the last 24 hours (UTC).
 -- An Urgent row not edited for 7 days falls to BACKLOG and keeps its Urgent flag: this query never changes a flag

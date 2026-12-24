@@ -51,6 +51,9 @@ STATE_RE = re.compile(r"\[([A-Z][A-Z ]+)\][^\n]*?ctx (\d+)%")
 ORD_RE = re.compile(r"ORD-(\d+)")
 SHELL_PROMPT_RE = re.compile(r"[%$#] ?$")
 PROTECTED_WORDS = ("orchestrator", "watchdog", "watcher", "grader", "coordinator", "pane guard")
+# The two leads since ORD-2550: "Mac: LEAD" and "Desktop: LEAD". Only at the start of the name,
+# so a job such as "Mac: lead form" or "Mac: leads list" is not protected by accident.
+LEAD_RE = re.compile(r"^\W*(?:mac|desktop): lead(?:$|[,(])")
 
 
 def orca_bin():
@@ -174,7 +177,7 @@ def is_agent(p):
 
 def protected(p, own):
     t = (p.get("title") or "").lower()
-    return p.get("handle") == own or any(w in t for w in PROTECTED_WORDS)
+    return p.get("handle") == own or any(w in t for w in PROTECTED_WORDS) or bool(LEAD_RE.match(t.strip()))
 
 
 def tail(screen, n=14):

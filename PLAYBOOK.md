@@ -43,7 +43,10 @@ Orca ships most days (v1.4.255 on 2026-11-09, MIT), so a code fork goes stale
 in a week, the same failure as the old 18-line `zorca-brief`. If ZAO needs an
 Orca change, fork stablyai/orca only to send that change upstream as a PR.
 
-## The operating loop (running now)
+## The operating loop (retired)
+
+Retired as a standing loop (Zaal, 17 Dec 2026, `laws.md` rule 7). What follows
+records how it ran; start none of it without Zaal's word.
 
 - `orca-board` - ranked board of every pane: ctx-critical > choice-prompt >
   asked-question > waiting > idle-done > bare-shell.
@@ -173,8 +176,8 @@ claim has to survive.
 
 ## Conventions to adopt
 
-1. **One pane per lane, titled by task.** `repo - what it is doing`, renamed
-   when the task changes (`orca terminal rename`). Never the auto-title.
+1. **One pane per lane, titled by task.** `Mac:` or `Desktop:`, then what it
+   is doing in plain words, renamed when the task changes (`orca terminal rename`). Never the auto-title.
 2. **Close panes when the lane ends.** A bare shell with no assignment is
    noise. Recreate takes one command
    (`orca terminal create --worktree path:<p> --command claude`).

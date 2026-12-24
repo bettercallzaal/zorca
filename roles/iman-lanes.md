@@ -2,13 +2,16 @@
 
 Source: Zaal, 15:26 Sat 12 Dec 2026 (Agent orders row ORD-2180): IMan may open and
 close lanes on Zaal's Desktop from Notion. The Desktop coordinator carries this out
-every tick. The guide IMan reads is the Notion page "How IMan opens and closes
+in each bounded job. The guide IMan reads is the Notion page "How IMan opens and closes
 Desktop lanes".
+
+Nothing runs on a timer. A row waits until Zaal or the seat starts the next job, which
+can be hours or longer, so do not expect a quick answer.
 
 ## Only this file handles these rows
 
 A row with Agent `Desktop coordinator` whose title starts `[IMan] OPEN LANE:` or
-`[IMan] CLOSE LANE:` is handled only by this file, whatever its status. No other tick step
+`[IMan] CLOSE LANE:` is handled only by this file, whatever its status. No other job step
 claims it, works it or acts on a Quick answer on it, even when a stall or row check lists
 it. `scripts/open-rows.sql`, `scripts/urgent-check.sql` and `scripts/quick-answers.sql`
 leave these rows out. A row with such a title and another Agent is an ordinary row of that
@@ -42,19 +45,28 @@ side by side in the same record, so the check reads all of them.
 The check passes only if all of these hold:
 
 - There is a `properties` record with `action` `added`.
-- Every contributor on every record is Zaal's id, `user://3a4d872b-594c-8184-a09c-00024854e004`.
+- Every contributor on every record is Zaal's Notion user id. Check it with
+  `python3 scripts/iman-filer-check user://<id> [user://<id> ...]`, giving it every
+  contributor (on Windows, `python`). Only exit code 0 passes.
 - No contributor has a `source` field. A `source` of `mcp`, `notion_ai`,
   `custom_agent` or `database_automation` means a tool wrote to the row.
 
 Why the whole history: agents write to Notion through Zaal's connection, so an agent
 edit also shows Zaal's id, with `source` `mcp`. If only the creation counted, an agent
 could later rewrite the title, Details, Who or Agent of a hand-made row, and Details
-becomes the pane's brief. Any tool edit before the tick reads the row fails the check.
+becomes the pane's brief. Any tool edit before the job reads the row fails the check.
 
-Run step 0 before the tick writes anything to the row. The tick's own claim is an
+Run step 0 before the job writes anything to the row. The job's own claim is an
 MCP write and would fail the check if it came first.
 
-Fail closed. Any of these is a failed check: a tool error or timeout, the tool not
+The id is personal data and this repo is public, so it is never written here, in a row
+or in a PR. The script reads it from `~/.zao/iman-lane-filer`, a file on the Desktop
+outside the repo that holds the id and nothing else. Zaal puts it there once. A job
+never creates, fills or changes that file, and never copies an id into it from a row's
+history.
+
+Fail closed. Any of these is a failed check: `scripts/iman-filer-check` exits with
+anything but 0 (the setting missing, empty or not one id included), a tool error or timeout, the tool not
 available, a record marked `truncated`, a result that says there is more to page
 through, a contributor that cannot be read as a `user://` id, or anything else
 unexpected. On a failed check the row is Blocked and nothing is acted on.
@@ -63,8 +75,8 @@ No retry: a Blocked row is not Open, so the query never returns it again. To try
 again, the filer files a new row by hand.
 
 Allowed filers today: Zaal only, by hand in Notion. IMan has no Notion user in this
-workspace, so no row can show him as a contributor. Until Zaal adds one and its id is
-written here, IMan's lane rows are filed by Zaal.
+workspace, so no row can show him as a contributor. Until Zaal adds one and the check
+is changed to accept its id, IMan's lane rows are filed by Zaal.
 
 `Who` and the `[IMan]` title prefix are free text anyone can type; they are not proof
 of who filed the row.
@@ -77,22 +89,22 @@ and starts with a letter or digit. No spaces, quotes or other characters.
 
 ## The query
 
-Every tick, run `scripts/iman-lanes.sql` and act on each row it returns, oldest first.
-It returns up to 20 rows per tick; any more wait for later ticks (41 rows take 3 ticks).
+In each bounded job, run `scripts/iman-lanes.sql` and act on each row it returns, oldest first.
+It returns up to 20 rows per job; any more wait for later jobs (41 rows take 3 jobs).
 Each row comes with `Problem`. Empty: the row fits, so follow OPEN LANE or CLOSE LANE.
 Not empty: see "Rows that do not fit".
 
-One tick at a time: ticks run in the seat's own session, one after another, so two
-ticks never act together. As a guard all the same, re-read the row just before
+One job at a time: only one bounded job handles these rows at once. As a guard all the
+same, re-read the row just before
 claiming it (rows mode) and act only if its Status is still `Open`. After claiming,
 re-read it once more and go on only if Claimed at is the time you wrote; otherwise
-another tick has it, so leave it.
+another job has it, so leave it.
 
 Fields it reads, all on Agent orders:
 
 - `Order ID`: the row's number (ORD-n), for Result lines.
 - `Order`: the title, which starts `[IMan] OPEN LANE: ` or `[IMan] CLOSE LANE: `.
-- `Status`: it returns only `Open` rows, so a row this tick claimed is never picked again.
+- `Status`: it returns only `Open` rows, so a row a job claimed is never picked again.
 - `Agent`: must be `Desktop coordinator`, or the query does not return the row.
 - `Kind`, `Who`: must be `Lane` and `IMan + agent`, or the row does not fit.
 - `Details`: for OPEN, the lane's brief; step 3 gives it to the new pane.

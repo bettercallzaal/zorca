@@ -121,7 +121,8 @@ reading the screens again.
   permission dialog (`Do you want to proceed?`), the Codex command approval
   dialog, the two "context left" wordings, and every `OLD_CHILD` row shape. Treat
   those as unverified until a real capture is added to `fixtures/`.
-- Not yet run on Windows.
+- Run on the Windows desktop on 23 Dec 2026: the tests pass and a live read-only
+  run read all 12 panes on that host.
 
 ## PR 2: the phone ping
 
@@ -212,6 +213,13 @@ Everything else is left for the phone ping. It is the first part of the watcher
 that writes to a pane, so it is a separate file and the detector stays read
 only.
 
+**Retired under the current role files.** Zaal ended ticks on 17 Dec 2026, and
+both role files open their `## Loop` section with "No loop, no hourly tick, no
+heartbeat". A role that says so has no tick line: its panes are left alone, no
+message is sent, and this is not an error. The rest of this section describes
+the mechanism as built, which applies only to a role file that still has a tick
+line. No tick line is to be put back to make it send.
+
 ### Dry run (the default)
 
 ```sh
@@ -235,7 +243,7 @@ produced by this program.
 
 ```
 DRY RUN: nothing sent.
-would nudge: 'orchestrator (Mac)' NO_OUTPUT, text: Every hour at :27: the full tick. ...
+would nudge: 'orchestrator (Mac)' NO_OUTPUT, text: <the role file's tick line>
 left for the phone: 'ORD-1778 rate limit' NO_OUTPUT (not a standing role)
 ```
 
@@ -253,7 +261,8 @@ All of these must hold. One miss and the pane is left for the phone.
   that same role, by two short lists and nothing fuzzy.
   Case, extra spaces and a leading spinner are ignored.
   - Whole title: `orchestrator`, `orchestrator (Mac)`, `coordinator`,
-    `coordinator (PC)`, `coordinator (Desktop)`.
+    `coordinator (PC)`, `coordinator (Desktop)`, `Mac: LEAD` (the orchestrator),
+    `Desktop: LEAD` (the coordinator).
   - Opening words: a title that starts with `Mac orchestrator` is the
     orchestrator, one that starts with `Desktop coordinator` is the
     coordinator. The opening must end there or be followed by a space, so
@@ -265,7 +274,8 @@ All of these must hold. One miss and the pane is left for the phone.
   A worker pane is never nudged unless a person adds its current handle to the
   allowlist for that role. If two panes claim one role,
   neither is nudged. Do not give a worker pane a title that starts with
-  `Mac orchestrator` or `Desktop coordinator`.
+  `Mac orchestrator` or `Desktop coordinator`, or the title `Mac: LEAD` or
+  `Desktop: LEAD`.
 - **A fresh read of its screen, taken just before the send**, is a rendered
   screen, shows no approval or question prompt, and shows an idle agent prompt:
   an empty input box (or the Codex placeholder) with no `esc to interrupt`. A
@@ -285,7 +295,7 @@ A tick line: the one bullet under `## Loop` in `roles/orchestrator.md` or
 is read from the role file on each run, so rewording the role file rewords the
 nudge. A role file that is missing, or has no such bullet or two of them, gives
 no tick line; a pane of that role is not nudged, the run names the role file on
-stderr and exits 2. On a branch that does not hold `roles/` yet, that is every
+stderr and exits 2. A retired role (above) is the exception. On a branch that does not hold `roles/` yet, that is every
 run with a fit pane.
 
 ### How it sends
@@ -293,7 +303,7 @@ run with a fit pane.
 It sends mail, it does not type. `orca terminal send --help` says: "To message
 another agent, use orca orchestration send; never type into its input." So the
 send is one command, built in one function (`orca_sender`), which refuses any
-text that is not one of those tick lines:
+text it was not given as allowed. From `nudge` that is the tick lines only:
 
 ```sh
 orca orchestration send --from <sender> --to <pane handle> --type handoff \
@@ -310,7 +320,7 @@ orca orchestration send --from <sender> --to <pane handle> --type handoff \
 |---|---|
 | 0 | Nudged, or nothing to nudge |
 | 1 | A send failed |
-| 2 | Could not run: bad or stale input, detector exit 2, unreadable state, no `orca`, `--send` with no sender identity, or a role file that is missing or has no tick line |
+| 2 | Could not run: bad or stale input, detector exit 2, unreadable state, no `orca`, `--send` with no sender identity, or a role file that is missing, or has no tick line without saying it is retired |
 
 On a detector exit 2 the panes that were read are still judged, and the run
 still exits 2.
@@ -343,10 +353,163 @@ still exits 2.
 - The idle-prompt reader is proven on the Claude Code and Codex fixtures in
   `fixtures/` only. Not yet run on Windows.
 
+## The Claude watcher (ORD-2248)
+
+`scripts/watcher/watch` is the loop. What a turn may do is in `roles/watcher.md`.
+
+```sh
+python scripts/watcher/watch --until 07:00 --lead <lead handle> --from <sender handle>
+python scripts/watcher/test_watch.py
+```
+
+Run it in its own tab from the repo root. Handles come from
+`orca terminal list --json`. `--until` takes `HH:MM` (the next time the clock
+shows it) or `YYYY-MM-DDTHH:MM`, at most 24 hours ahead. It stops by itself
+then; Ctrl-C stops it sooner. Nothing starts it for you.
+
+One watcher runs per state folder. It holds `watch.lock` there and refreshes it
+as it works; a second start exits 2. A lock not refreshed for 15 minutes is
+taken over, and a watcher that finds its lock taken stops.
+
+A look that cannot list or read every tab is logged as `look failed`, and the
+next last-looked time says `NOT a full look`.
+
+The wake line is the watcher's own fixed line (`WAKE_LINE` in `watch`). It is
+not read from a role file, so retiring a role's tick does not stop the wake:
+
+> The watcher found something for you (ORD-2248). Read its watch-log.txt and the
+> board, do that one job, then park.
+
+A tab catch a turn calls real gets the wake line without the turn having to ask:
+the tab turn cannot see the lead, so the script decides. If the line cannot go
+(lead not seen idle, send failed, hourly limit), it is owed and tried again at
+each look, with no new Claude turn, until it goes out or the catch is gone. A
+board finding whose wake does not go out is released and asked about again. A
+failed turn releases its findings. The finding line is not made twice.
+
+Each caught tab is written to the log before Claude is asked about it, and each
+failed turn or board read is written there too.
+
+| When | What happens |
+|---|---|
+| Every 5 minutes | `detect` runs, with the approval limit at 4 minutes. No model call |
+| A permission prompt, a frozen busy tab, high context, two panes on one job, or a tab that cannot be read | One Claude turn for that tab, at most 3 running or queued. Told once while it lasts; a new or different prompt is told again |
+| At start, then hourly | One Claude turn reads the board |
+| Board finding | The script composes one line. A second turn only answers whether to wake the lead. Each finding once per run |
+
+Claude turns run beside the looks, so a long turn does not delay the next one.
+
+**Tabs are caught within two looks.** A frozen busy tab is one whose bottom
+lines offer `esc to interrupt` on two looks while the screen above the status
+line has not changed between them. Time it sat idle on that screen does not
+count. `NO_OUTPUT` never starts a turn, so an idle or
+finished tab is quiet. The cost: a hung shell, or a dialog the matchers do not
+know, with no busy hint on screen, is not caught.
+
+**Board findings take up to an hour.** The board is read once an hour, so a
+double claim or an idle lead with an Open row waits for the next read. The
+script applies the rules: a Claimed or Doing row with no edit for over an hour;
+one pull request on rows of both machines (`Desktop coordinator` and `Orca
+orchestrator`, the only agent names it can place on a machine); an Open row for
+this machine while the lead is seen idle at that moment. A machine working a
+pull request with no row for it is not seen, nor is one named only past the
+first 600 characters of Result.
+
+Without `--lead` the lead is the one handle for the role in
+`standing-panes.json`, and with neither, idle is never judged. Without `--from`
+no wake line is ever sent.
+
+### Findings, the log and Notion
+
+Every finding line and every last-looked time prints in the watcher's tab and is
+appended to `watch-log.txt` in the state folder. **Nothing is written to Notion
+by default.** Whether the watcher may write is Zaal's choice, made per run:
+
+```sh
+python scripts/watcher/watch --until 07:00 --lead <lead handle> --from <sender handle> --write-notion
+```
+
+With `--write-notion`, a separate write turn puts one line into the Result field
+of ORD-2248 (the only row it is pointed at): a finding, or the `Watcher last
+looked` time after each board read. No settings file is changed: only that
+turn's command line allows `notion-update-page`.
+
+The script composes each line from its own facts: a fixed phrase per flag kind,
+the pane handle, order numbers and pull request names. Screen text, tab titles,
+row text and model words are not put in it. The write turn is given that line
+and the row, and nothing from a screen.
+
+**A quiet hour with `--write-notion` costs two Claude turns, not one.** This is
+expected. Each successful board read is followed by a write turn for the
+`Watcher last looked` time. It is not folded into the board read turn: that turn
+reads rows other agents wrote, so it has no write tool. Without
+`--write-notion` a quiet hour is the board read only.
+
+A write counts only when Claude's own record shows a completed
+`update_properties` call on the ORD-2248 page with the line in its `Result`
+property. Otherwise the watcher prints and logs `NOT WRITTEN` with the
+reason. The finding is not counted as told and is tried again: a tab at the next
+look (after 3 failures it rests an hour), a board finding at the next board
+read, the last-looked time at the next board read.
+
+### What a Claude turn can do
+
+A turn is one `claude -p` call on the `sonnet` model, run in an empty temporary
+folder. It uses the Claude sign-in the watcher is started under (`claude auth
+status`); `ANTHROPIC_API_KEY` is not passed on, so it does not bill an API key.
+
+| Turn | Notion tools | Sees |
+|---|---|---|
+| Tab | none | that tab's screen |
+| Board read | `notion-fetch`, `notion-query-data-sources` | rows other agents wrote |
+| Board findings | none | the script's sentences |
+| Write (only with `--write-notion`) | those two and `notion-update-page` | the composed line, then the row it fetches |
+
+How that is enforced, all on the command line:
+
+| Flag | Effect |
+|---|---|
+| `--restricted` | ignores user, project and local settings, so none of their allow rules or hooks apply |
+| `--tools ""` | no built-in tool: no shell, file read or edit, web or sub-agent |
+| `--permission-mode dontAsk`, `--permission-prompts none` | nothing ever asks; a call not on `--allowedTools` is refused |
+| `--strict-mcp-config` (turns without Notion) | no tool server at all |
+| `--settings` with `allowedMcpServers` (Notion turns) | the claude.ai Notion connector loads and no other |
+| `--disallowedTools` (Notion turns) | the connector's other tools are removed, from a list taken on 23 Dec 2026 |
+
+A turn's answer is dropped when its record shows it started with any other tool.
+Board rows count only when the record shows a board query that succeeded. A
+turn answers in a fixed shape through Claude's `StructuredOutput` tool.
+
+So no turn asks a permission question: a tool is either allowed or refused.
+Claude can merge, comment or edit nothing outside Notion, because it has no tool
+for it. Managed (organisation) settings still apply to `--restricted`.
+
+**The Notion reads are wide.** `notion-fetch` can read any page the connected
+Notion account can.
+
+**Instruction only, when writes are on.** `update-page` can change any field of
+any page the Notion account can edit. "One line, this field, this row" is the
+role file's words. The write turn also has to read ORD-2248 to keep what the
+field holds, and that row holds text other agents wrote, so text on that row
+reaches a turn that can write. The script checks that the line was sent to that
+row's `Result`. It does not check that the old text of the field was kept, that
+the same call changed no other property, or that no other call changed another
+page. The board read turn reads rows other agents wrote;
+it has no write tool.
+
+Checked on the Windows desktop on 23 Dec 2026 with Claude Code 2.1.356: each
+kind of turn started with only the tools in the table above, a call to a Notion
+read tool that was not allowed was refused, and a seven-minute run with writing
+off and no `--from` asked about two live tabs, read the board and stopped at its
+end time.
+
+Not yet proven: any write to the real Notion, a real wake line, a real Claude
+Code permission or Codex approval screen, a frozen tab that really hung, a run
+of many hours, and the Mac.
+
 ## What comes next
 
-- **The scheduler.** Run `notify --send` every 2 to 5 minutes on the Mac and the
-  Windows desktop. `nudge --send` joins it only after a first supervised send.
+- **The phone ping.** `notify --send` is separate and is not run by `watch`.
 
 ## Dropped grades (ORD-2013 C)
 

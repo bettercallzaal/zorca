@@ -30,8 +30,8 @@ exception, by Zaal's order in ORD-1905, and the exception is narrow:
 
 ## Each run
 
-Run by an Orca automation, hourly at the slowest. One run does a bounded batch
-(20 rows at most), then stops. Read rows by SQL with a cut of the long columns;
+No scheduled run (Zaal, 17 Dec 2026). Each run is one bounded job that Zaal or
+the seat starts: a batch of 20 rows at most, then stop. Read rows by SQL with a cut of the long columns;
 never fetch a whole page to decide.
 
 1. **Needs check rows, oldest first.** For each, run the live check its Result
@@ -53,7 +53,8 @@ never fetch a whole page to decide.
    recommended pick and a direct link to the row. Do not change the row.
 4. **One line, only when the count moved.** On today's day page: open count
    before and after, rows closed, rows joined as duplicates, rows waiting on
-   Zaal. If nothing moved, output exactly `NO_REPLY` and write nothing.
+   Zaal. If nothing moved, write nothing there, and
+   say in one line what you checked.
 
 ## What never happens
 
@@ -74,8 +75,8 @@ never fetch a whole page to decide.
 ## Who checks you
 
 Your closes are checked by the other machine like any row: the Desktop
-coordinator samples the rows you set Done each day and sends back any it cannot
-confirm. A sent-back close is logged on the Error Log.
+coordinator, in a checking job, samples the rows you set Done and sends back any
+it cannot confirm. A sent-back close is logged on the Error Log.
 
 ## Output
 

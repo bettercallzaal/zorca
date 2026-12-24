@@ -378,15 +378,22 @@ class OnlyATickLineFromTheAllowlist(Harness):
         self.assertIsNone(G.tick_line("## Loop\n- the full tick\n"))                 # too short to be a sentence
         self.assertIsNone(G.tick_line("## Loop\n- Hourly: the full tick. " + "x" * 400 + "\n"))
 
+    def test_a_retired_role_has_no_tick_line_even_beside_a_full_tick_bullet(self):
+        retired = "- No loop, no hourly tick, no heartbeat (Zaal, 17 Dec 2026). One bounded job.\n"
+        for text in ("## Loop\n" + retired, "## Loop\n" + retired + "- " + ORCH_TICK + "\n"):
+            self.assertTrue(G.is_retired(text))
+            self.assertIsNone(G.tick_line(text))
+        for text in ("## Rules\n" + retired, "## Loop\n- Do a job.\n", ORCH_MD):
+            self.assertFalse(G.is_retired(text))
+
     def test_the_real_role_files_when_this_checkout_has_them(self):
         folder = G.roles_dir()
         if not os.path.isdir(folder):
             self.skipTest("this checkout has no roles/ folder: the role files live on main and arrive when "
                           "main is merged in after PR 15; the same wording is tested above from copies")
-        ticks = G.load_ticks(folder)
-        self.assertEqual(sorted(ticks), sorted(G.ROLE_FILES))
-        for line in ticks.values():
-            self.assertTrue(G.ok_text(line))
+        # Both roles retired their tick (Zaal, 17 Dec 2026): nothing can be sent.
+        self.assertEqual(sorted(G.load_retired(folder)), sorted(G.ROLE_FILES))
+        self.assertEqual(G.load_ticks(folder), {})
 
     def test_ok_text_refuses_every_answer_shaped_text(self):
         for bad in ("", " ", "\n", "\r", "y", "Y", "yes", "Yes", "n", "no", "allow", "Allow", "1", "2", "3", "42",
@@ -442,14 +449,18 @@ class OnlyATickLineFromTheAllowlist(Harness):
                             ("Mac orchestrator schedules and ORD-1776 resume", "orchestrator"),
                             ("coordinator", "coordinator"), ("coordinator (PC)", "coordinator"),
                             ("coordinator (Desktop)", "coordinator"), ("Desktop coordinator", "coordinator"),
-                            ("desktop Coordinator board cleanup", "coordinator")):
+                            ("desktop Coordinator board cleanup", "coordinator"),
+                            ("Mac: LEAD", "orchestrator"), ("Desktop: LEAD", "coordinator"),
+                            ("Mac: LEAD, idle", "orchestrator"), ("Mac: LEAD, done", "orchestrator"),
+                            ("Desktop: LEAD, idle", "coordinator"), ("Desktop: LEAD, done", "coordinator")):
             self.assertEqual(G.role_for(title, G.TITLE_ROLES, G.TITLE_STARTS), role, title)
         self.assertEqual(set(G.TITLE_ROLES.values()), set(G.ROLE_FILES))
         self.assertEqual(G.TITLE_STARTS, (("mac orchestrator", "orchestrator"), ("desktop coordinator", "coordinator")))
 
     def test_a_role_word_in_the_middle_of_a_worker_title_does_not_match(self):
         for title in ("grader for orchestrator", "grader for Mac orchestrator", "ORD-1 fix for Desktop coordinator",
-                      "Send task status | orchestrator3"):
+                      "Send task status | orchestrator3", "Mac: leads list", "Mac: LEAD notes",
+                      "Mac: grade the LEAD, done"):
             self.assertIsNone(G.role_for(title, G.TITLE_ROLES, G.TITLE_STARTS), title)
 
     def test_the_live_mac_orchestrator_title_is_nudged(self):
@@ -861,6 +872,17 @@ class ExitCodesAndInput(Harness):
         rc, out, _, _, _ = self.go(self.doc(), send=True, sender=FakeSender())
         self.assertEqual(rc, 0)
         self.assertIn("nothing to nudge", out)
+
+    def test_a_retired_role_is_left_alone_and_is_not_an_error(self):
+        retired = "## Loop\n\n- No loop, no hourly tick, no heartbeat (Zaal, 17 Dec 2026). One bounded job.\n"
+        self.write_role("orchestrator.md", retired)
+        doc, screens = self.idle_orchestrator()
+        sender = FakeSender()
+        rc, out, err, _, run = self.go(doc, screens, send=True, sender=sender)
+        self.assertEqual((rc, sender.calls), (0, []))
+        self.assertFalse(run.sends())
+        self.assertIn("its role has no tick any more", out)
+        self.assertEqual(err, "")
 
     def test_bad_input_is_exit_2_and_sends_nothing(self):
         for text in ("", "not json", "{}", '{"tool": "something-else", "status": "ok", "flags": []}'):

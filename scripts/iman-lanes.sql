@@ -1,6 +1,6 @@
 -- IMan lane control (ORD-2180): rows IMan files to open or close a lane on the Desktop.
--- The Desktop coordinator runs this every tick. Read only; see roles/iman-lanes.md for what to do with each row.
--- Only Open rows: once a tick claims a row it is never returned again, so no lane opens twice.
+-- The Desktop coordinator runs this in each bounded job. Read only; see roles/iman-lanes.md for what to do with each row.
+-- Only Open rows: once a job claims a row it is never returned again, so no lane opens twice.
 -- Details is the OPEN brief; Created feeds the filer check in roles/iman-lanes.md.
 -- Every Open Desktop row with a lane title is returned, so none is left with nobody: the normal queries leave these out.
 -- Problem is NULL when the row fits; otherwise it is the reason the row is set Blocked (roles/iman-lanes.md, "Rows that do not fit").
@@ -24,5 +24,5 @@ WHERE "Agent" = 'Desktop coordinator'
   AND ("Order" LIKE '[IMan] OPEN LANE:%' OR "Order" LIKE '[IMan] CLOSE LANE:%')
   AND "Status" = 'Open'
 ORDER BY datetime("Created") ASC
--- Up to 20 rows per tick; any more wait for later ticks (41 rows take 3 ticks).
+-- Up to 20 rows per job; any more wait for later jobs (41 rows take 3 jobs).
 LIMIT 20;
