@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""scratch-reap: remove a finished job's own test folder, by code, or keep it and say why.
+
+Order ORD-2571 (Agent orders page id 440074f5adac8165a91dd6bb63fd1ba4). Zaal,
+Thu 24 Dec 2026: "it should be able to clean itself up always." The clean-up
+rule used to be words in a brief, so it could be missed. This is the rule as
+code. It uses no AI and no network unless --online is given.
+
+One job gets one folder under a scratch root, for example D:/zao-scratch/JOB.
+The folder is made by `make`, which writes two things at the same moment:
+  - a line in the root's own list, ROOT/.zao-jobs/ledger.jsonl
+  - a marker file inside the new folder, JOB/.zao-job.json
+Both hold the same random token and the folder's file id.
+
+Dry run is the default. Nothing is removed without --delete.
+
+A folder is removed only when ALL of these hold:
+  1. Mine. It is in the list, it sits directly under the root, it is a real
+     folder (not a link or junction), its marker token and file id match the
+     list. A folder that was there before, or has no list line, is never mine.
+  2. No link out. No link or junction inside it points outside it.
+  3. Saved. Every git repo inside has no changed, staged or untracked file,
+     no stash, and is not in the middle of a merge or rebase.
+  4. Pushed. Every local branch and HEAD is already on a remote. A repo with
+     no remote fails. With --online the remote itself is asked (git ls-remote).
+  5. Nothing loose. No file sits outside a git repo, except in folders named
+     as throwaway (node_modules, a package store, or --scratch NAME).
+  6. Not marked to keep. No file named KEEP at the top of the folder.
+  7. A receipt is written at ROOT/.zao-jobs/receipts/JOB.md and is not empty.
+
+If any check fails the folder is kept untouched, every reason is printed, and
+one line goes to ROOT/.zao-jobs/kept.jsonl. Any git command that fails counts
+as a failed check, so a broken read is never taken for clean.
+
+The remover never goes through a link or junction: it removes the link itself
+and leaves what the link points to. If the system refuses a delete it stops at
+once, prints BLOCKED with the exact message, and tries no other way.
+
+Usage:
+  scratch-reap make  --root ROOT --job JOB [--scratch NAME ...]
+  scratch-reap end   --root ROOT --job JOB [--delete] [--online] [--scratch NAME ...]
+  scratch-reap sweep --root ROOT [--delete] [--online] [--stale-hours 24]
+  scratch-reap list  --root ROOT
+
+`sweep` is for crashes: run it at the next start. It looks only at folders in
+the list. A job counts as ended when `end` was run on it, or when nothing in
+its folder changed for --stale-hours. Folders not in the list are counted and
+left alone.
+
+Output lines start with MADE, WOULD-REMOVE, REMOVED, KEPT, WHY, SKIP, GONE,
+NOT-MINE or BLOCKED. Exit 0: removed, or would remove, or nothing to do.
+Exit 1: at least one folder was kept. Exit 2: bad input, or BLOCKED.
+"""
+import argparse
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import time
+
+STATE_DIR = ".zao-jobs"
+MARKER = ".zao-job.json"
+KEEP_FILE = "KEEP"
+JOB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+THROWAWAY = {"node_modules", ".pnpm-store", "pnpm-store", "npm-cache"}
+REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: links, junctions, cloud stubs
+GIT_TIMEOUT = 30
+MAX_LISTED = 10
+
+
+class Blocked(Exception):
+    """The system refused a delete. Stop; do not try another way."""
+
+
+def norm(p):
+    return os.path.normcase(os.path.realpath(p))
+
+
+def is_link(path):
+    """True for a symlink, a junction, or any other reparse point. Never follows."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & REPARSE)
+
+
+def inside(child_real, parent_real):
+    try:
+        return os.path.commonpath([child_real, parent_real]) == parent_real
+    except ValueError:  # different drives
+        return False
+
+
+def state_dir(root):
+    return os.path.join(root, STATE_DIR)
+
+
+def ledger_path(root):
+    return os.path.join(state_dir(root), "ledger.jsonl")
+
+
+def receipt_path(root, job):
+    return os.path.join(state_dir(root), "receipts", job + ".md")
+
+
+def append_line(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, sort_keys=True) + "\n")
+
+
+def read_ledger(root):
+    """job -> {'made': line, 'ended': bool, 'removed': bool}. Bad lines are skipped."""
+    jobs = {}
+    try:
+        with open(ledger_path(root), encoding="utf-8") as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return jobs
+    for line in lines:
+        try:
+            ev = json.loads(line)
+            job, kind = ev["job"], ev["ev"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if kind == "made":
+            jobs[job] = {"made": ev, "ended": False, "removed": False}
+        elif job in jobs and kind == "ended":
+            jobs[job]["ended"] = True
+        elif job in jobs and kind == "removed":
+            jobs[job]["removed"] = True
+    return jobs
+
+
+def check_root(root):
+    """Return the root as given, or raise ValueError. The root must be a real folder."""
+    if not root or not os.path.isdir(root):
+        raise ValueError("root is not a folder: %r" % root)
+    real = os.path.realpath(root)
+    if os.path.dirname(real) == real:
+        raise ValueError("root may not be a whole drive: %r" % root)
+    if norm(root) == norm(os.path.expanduser("~")):
+        raise ValueError("root may not be the home folder")
+    return root
+
+
+def check_job_name(job):
+    if not JOB_RE.match(job or "") or "DELETE-ME" in job.upper() or job == STATE_DIR:
+        raise ValueError("job name not allowed: %r" % job)
+    return job
+
+
+def cmd_make(root, job, scratch):
+    check_root(root)
+    check_job_name(job)
+    folder = os.path.join(root, job)
+    if os.path.lexists(folder):
+        raise ValueError("folder is already there, so it is not mine to make: %s" % folder)
+    if job in read_ledger(root):
+        raise ValueError("job name was used before: %s" % job)
+    os.makedirs(state_dir(root), exist_ok=True)
+    os.mkdir(folder)
+    st = os.stat(folder)
+    made = {"ev": "made", "job": job, "token": secrets.token_hex(16),
+            "ino": st.st_ino, "dev": st.st_dev, "at": int(time.time()),
+            "scratch": sorted(set(scratch or []))}
+    with open(os.path.join(folder, MARKER), "w", encoding="utf-8") as f:
+        json.dump({"job": job, "token": made["token"]}, f)
+    append_line(ledger_path(root), made)
+    print("MADE %s" % folder)
+    return 0
+
+
+def git(repo, *args):
+    """Run git in repo. Returns (ok, stdout). Any failure or timeout is ok=False."""
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    try:
+        r = subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=True,
+                           timeout=GIT_TIMEOUT, env=env, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    return r.returncode == 0, r.stdout
+
+
+def owned(root, job, entry):
+    """Reasons this folder is NOT provably mine. Empty list means it is mine."""
+    folder = os.path.join(root, job)
+    if not JOB_RE.match(job) or "DELETE-ME" in job.upper():
+        return ["job name not allowed"]
+    if entry is None:
+        return ["not in my list (%s), so I did not make it" % ledger_path(root)]
+    if is_link(folder):
+        return ["the folder itself is a link or junction"]
+    if not os.path.isdir(folder):
+        return ["not a folder"]
+    if norm(os.path.dirname(os.path.realpath(folder))) != norm(root):
+        return ["does not sit directly under the root"]
+    made = entry["made"]
+    st = os.stat(folder)
+    if made.get("ino") and (st.st_ino, st.st_dev) != (made["ino"], made.get("dev")):
+        return ["file id differs from the folder I made (it was replaced)"]
+    marker = os.path.join(folder, MARKER)
+    if is_link(marker) or not os.path.isfile(marker):
+        return ["my marker file is missing"]
+    try:
+        with open(marker, encoding="utf-8") as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return ["my marker file is unreadable"]
+    if not isinstance(m, dict) or m.get("token") != made.get("token") or m.get("job") != job:
+        return ["marker token does not match my list"]
+    return []
+
+
+def scan(folder, throwaway):
+    """Walk without following links. Returns (repos, loose_files, links_out, newest_mtime)."""
+    real_top = norm(folder)
+    repos, loose, links_out = [], [], []
+    newest = os.lstat(folder).st_mtime
+
+    def walk(d, in_repo, in_throwaway):
+        nonlocal newest
+        try:
+            entries = list(os.scandir(d))
+        except OSError as e:
+            loose.append("%s (unreadable: %s)" % (d, e))
+            return
+        if not in_repo and not in_throwaway and any(e.name == ".git" for e in entries):
+            repos.append(d)
+            in_repo = True
+        for e in entries:
+            p = e.path
+            try:
+                newest = max(newest, os.lstat(p).st_mtime)
+            except OSError:
+                pass
+            if is_link(p):
+                if not inside(norm(p), real_top):
+                    links_out.append(p)
+                continue
+            if e.is_dir(follow_symlinks=False):
+                walk(p, in_repo, in_throwaway or (not in_repo and e.name in throwaway))
+            elif not in_repo and not in_throwaway:
+                if not (d == folder and e.name == MARKER):
+                    loose.append(p)
+
+    walk(folder, False, False)
+    return repos, loose, links_out, newest
+
+
+def repo_problems(repo, top_real, online):
+    """Reasons this git repo is not saved and pushed."""
+    why = []
+    ok, common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not ok:
+        return ["%s: git could not read it" % repo]
+    if not inside(norm(common.strip()), top_real):
+        return ["%s: is a git worktree of a repo outside this folder; "
+                "use `git worktree remove` for it" % repo]
+    ok, out = git(repo, "worktree", "list", "--porcelain")
+    if not ok:
+        return ["%s: git worktree list failed" % repo]
+    for line in out.splitlines():
+        if line.startswith("worktree ") and not inside(norm(line[9:]), top_real):
+            why.append("%s: has a worktree outside this folder: %s" % (repo, line[9:]))
+    ok, out = git(repo, "status", "--porcelain", "--untracked-files=all")
+    if not ok:
+        return why + ["%s: git status failed" % repo]
+    changed = [l for l in out.splitlines() if l.strip()]
+    if changed:
+        why.append("%s: %d unsaved file(s): %s" % (
+            repo, len(changed), "; ".join(l.strip() for l in changed[:MAX_LISTED])))
+    ok, out = git(repo, "stash", "list")
+    if not ok or out.strip():
+        why.append("%s: has stashed work" % repo)
+    ok, gitdir = git(repo, "rev-parse", "--path-format=absolute", "--git-dir")
+    if ok:
+        for name in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD"):
+            if os.path.lexists(os.path.join(gitdir.strip(), name)):
+                why.append("%s: is in the middle of a merge or rebase" % repo)
+                break
+    ok, out = git(repo, "remote")
+    remotes = out.split() if ok else []
+    if not remotes:
+        return why + ["%s: has no remote, so nothing is pushed" % repo]
+    ok, out = git(repo, "for-each-ref", "--format=%(refname)", "refs/heads")
+    if not ok:
+        return why + ["%s: could not list branches" % repo]
+    refs = ["HEAD"] + out.split()
+    remote_shas = None
+    if online:
+        remote_shas = set()
+        for r in remotes:
+            ok, out = git(repo, "ls-remote", "--heads", "--tags", r)
+            if not ok:
+                return why + ["%s: could not reach remote %s to prove the push" % (repo, r)]
+            remote_shas.update(l.split()[0] for l in out.splitlines() if l.strip())
+    for ref in refs:
+        ok, out = git(repo, "rev-list", "--count", ref, "--not", "--remotes")
+        if not ok:
+            why.append("%s: could not read %s" % (repo, ref))
+            continue
+        if out.strip() != "0":
+            why.append("%s: %s has %s commit(s) not pushed" % (repo, ref, out.strip()))
+            continue
+        if remote_shas is not None:
+            on_remote = any(
+                git(repo, "cat-file", "-e", s + "^{commit}")[0]
+                and git(repo, "merge-base", "--is-ancestor", ref, s)[0]
+                for s in remote_shas)
+            if not on_remote:
+                why.append("%s: %s is not on the remote right now" % (repo, ref))
+    return why
+
+
+def reasons_to_keep(root, job, entry, online, extra_scratch):
+    """Every reason to keep the folder. Empty list means it may be removed."""
+    why = owned(root, job, entry)
+    if why:
+        return why  # not mine: look no further and touch nothing
+    folder = os.path.join(root, job)
+    throwaway = THROWAWAY | set(entry["made"].get("scratch") or []) | set(extra_scratch or [])
+    if os.path.lexists(os.path.join(folder, KEEP_FILE)):
+        why.append("marked to keep (a KEEP file is in it)")
+    repos, loose, links_out, _ = scan(folder, throwaway)
+    for p in links_out[:MAX_LISTED]:
+        why.append("link or junction points outside the folder: %s" % p)
+    if loose:
+        why.append("%d loose file(s) not in any git repo: %s" % (
+            len(loose), "; ".join(loose[:MAX_LISTED])))
+    top_real = norm(folder)
+    for repo in repos:
+        why.extend(repo_problems(repo, top_real, online))
+    rec = receipt_path(root, job)
+    try:
+        if is_link(rec) or os.path.getsize(rec) == 0:
+            why.append("receipt is empty or a link: %s" % rec)
+    except OSError:
+        why.append("no receipt at %s" % rec)
+    return why
+
+
+def remove_tree(folder):
+    """Remove folder and what is in it. Never goes through a link or junction.
+
+    Raises Blocked on the first delete the system refuses.
+    """
+    def rm_link(p):
+        try:
+            os.unlink(p)
+        except IsADirectoryError:
+            os.rmdir(p)
+        except PermissionError:
+            if os.path.isdir(p):
+                os.rmdir(p)  # a junction is removed as an empty folder entry
+            else:
+                raise
+
+    def rm(p):
+        if is_link(p):
+            rm_link(p)
+            return
+        if stat.S_ISDIR(os.lstat(p).st_mode):
+            for e in list(os.scandir(p)):
+                rm(e.path)
+            os.rmdir(p)
+            return
+        try:
+            os.unlink(p)
+        except PermissionError:
+            os.chmod(p, stat.S_IWRITE)  # git marks its object files read-only
+            os.unlink(p)
+
+    try:
+        rm(folder)
+    except OSError as e:
+        raise Blocked(str(e))
+
+
+def handle(root, job, entry, delete, online, scratch):
+    """Check one job and act. Returns 0 removed/would remove, 1 kept, 2 blocked."""
+    folder = os.path.join(root, job)
+    why = reasons_to_keep(root, job, entry, online, scratch)
+    if why:
+        print("KEPT %s" % folder)
+        for w in why:
+            print("WHY  %s" % w)
+        append_line(os.path.join(state_dir(root), "kept.jsonl"),
+                    {"job": job, "at": int(time.time()), "why": why})
+        return 1
+    if not delete:
+        print("WOULD-REMOVE %s (dry run; add --delete)" % folder)
+        return 0
+    try:
+        remove_tree(folder)
+    except Blocked as e:
+        print("BLOCKED %s: %s" % (folder, e))
+        return 2
+    append_line(ledger_path(root), {"ev": "removed", "job": job, "at": int(time.time())})
+    print("REMOVED %s" % folder)
+    return 0
+
+
+def cmd_end(root, job, delete, online, scratch):
+    check_root(root)
+    entry = read_ledger(root).get(job)
+    if entry and not entry["ended"]:
+        append_line(ledger_path(root), {"ev": "ended", "job": job, "at": int(time.time())})
+    return handle(root, job, entry, delete, online, scratch)
+
+
+def cmd_sweep(root, delete, online, stale_hours):
+    check_root(root)
+    jobs = read_ledger(root)
+    worst = 0
+    for job, entry in sorted(jobs.items()):
+        folder = os.path.join(root, job)
+        if entry["removed"] or not os.path.lexists(folder):
+            if not entry["removed"]:
+                print("GONE %s (in my list, no longer on disk)" % folder)
+            continue
+        if not entry["ended"]:
+            if owned(root, job, entry):
+                idle = None
+            else:
+                newest = scan(folder, set())[3]
+                idle = (time.time() - newest) / 3600.0
+            if idle is not None and idle < stale_hours:
+                print("SKIP %s (still in use: changed %.1f h ago)" % (folder, idle))
+                continue
+        worst = max(worst, handle(root, job, entry, delete, online, None))
+    others = [n for n in sorted(os.listdir(root)) if n != STATE_DIR and n not in jobs]
+    if others:
+        print("NOT-MINE %d other item(s) under %s left alone" % (len(others), root))
+    return worst
+
+
+def cmd_list(root):
+    check_root(root)
+    for job, entry in sorted(read_ledger(root).items()):
+        state = "removed" if entry["removed"] else "ended" if entry["ended"] else "open"
+        on_disk = "on disk" if os.path.lexists(os.path.join(root, job)) else "not on disk"
+        print("%s\t%s\t%s" % (job, state, on_disk))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="scratch-reap", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("make", "end", "sweep", "list"):
+        p = sub.add_parser(name)
+        p.add_argument("--root", required=True)
+        if name in ("make", "end"):
+            p.add_argument("--job", required=True)
+            p.add_argument("--scratch", action="append", default=[],
+                           help="folder name that is throwaway when outside a git repo")
+        if name in ("end", "sweep"):
+            p.add_argument("--delete", action="store_true", help="really remove (default: dry run)")
+            p.add_argument("--online", action="store_true", help="ask the remote to prove the push")
+        if name == "sweep":
+            p.add_argument("--stale-hours", type=float, default=24.0)
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "make":
+            return cmd_make(a.root, a.job, a.scratch)
+        if a.cmd == "end":
+            return cmd_end(a.root, a.job, a.delete, a.online, a.scratch)
+        if a.cmd == "sweep":
+            return cmd_sweep(a.root, a.delete, a.online, a.stale_hours)
+        return cmd_list(a.root)
+    except ValueError as e:
+        print("ERROR %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
