@@ -21,8 +21,12 @@ def ago(hours=0, minutes=0, fmt="%Y-%m-%dT%H:%M:%SZ"):
     return (NOW - dt.timedelta(hours=hours, minutes=minutes)).strftime(fmt)
 
 
-def run_query(rows):
-    """rows: (status, result text, created hours ago, edited hours ago, urgent). Returns dict rows."""
+def run_query(rows, now=None):
+    """rows: (status, result text, created hours ago, edited hours ago, urgent). Returns dict rows.
+
+    now: a UTC time such as "2026-12-25 05:10:00". The file's own 'now' is then that time, and "Created" is
+    30 days before it. This is how midnight, a new month, a new year and summer time are tested.
+    """
     db = sqlite3.connect(":memory:")
     db.execute('CREATE TABLE "%s" ("Order ID" TEXT, "Order" TEXT, "Status" TEXT, "Urgent" TEXT, '
                '"Agent" TEXT, "Created" TEXT, "Last edited time" TEXT, "Result" TEXT, url TEXT)' % TABLE)
@@ -30,9 +34,15 @@ def run_query(rows):
         status, result, created, edited, urgent = tuple(row) + (720, 0, False)[len(row) - 2:]
         db.execute('INSERT INTO "%s" VALUES (?,?,?,?,?, ?, ?, ?, ?)' % TABLE,
                    ("ORD-%d" % i, "o", status, "__YES__" if urgent else "__NO__", "Desktop coordinator",
-                    ago(created, fmt="%Y-%m-%d %H:%M:%SZ"), ago(edited), result, "u%d" % i))
+                    "2000-01-01 00:00:00Z" if now else ago(created, fmt="%Y-%m-%d %H:%M:%SZ"), ago(edited), result,
+                    "u%d" % i))
     with open(os.path.join(HERE, "row-stall.sql"), encoding="utf-8") as f:
-        cur = db.execute(f.read())
+        sql = f.read()
+    if now:
+        body = "\n".join(l for l in sql.splitlines() if not l.startswith("--"))
+        assert "'now'" in body and "current_" not in body.lower()
+        sql = body.replace("'now'", "'%s'" % now)
+    cur = db.execute(sql)
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, r)) for r in cur]
 
@@ -83,13 +93,15 @@ class RowStall(unittest.TestCase):
         self.assertFalse(flagged("Doing", line(2, fmt="%Y-%m-%dT%H:%M")))
         self.assertTrue(flagged("Doing", line(8, fmt="%Y-%m-%d %H:%M UTC")))
 
-    def test_a_day_with_no_time_counts_as_the_start_of_that_day(self):
-        today = "[Worker 1] %s moved from the Mac" % NOW.strftime("%Y-%m-%d")
-        self.assertFalse(flagged("Blocked", today))
-        if NOW.hour >= 2:
-            self.assertTrue(flagged("Open", today))
-        yesterday = "[Worker 1] %s moved" % (NOW - dt.timedelta(days=1)).strftime("%Y-%m-%d")
-        self.assertTrue(flagged("Open", yesterday))
+    def test_a_day_with_no_time_is_not_activity(self):
+        # The review's made-up row: an old Blocked row whose Result says "due <today>" was not flagged that day.
+        for text in ("old line; due %s" % NOW.strftime("%Y-%m-%d"), "[Worker 1] %s moved" % NOW.strftime("%Y-%m-%d")):
+            for status in ("Blocked", "Open", "Doing"):
+                got = run_query([(status, text)])
+                self.assertEqual([r["last_line"] for r in got], ["none"], (status, text))
+        for text in ("[Mac orchestrator, Mac] Thu Dec 24. The split is done", "[Desktop Lead] Thu Dec 24: seven done"):
+            got = run_query([("Blocked", text)], now="2026-12-24 20:00:00")
+            self.assertEqual([r["last_line"] for r in got], ["none"], text)
 
     def test_a_time_later_than_now_is_not_counted(self):
         future = "[Worker 1] %s planned" % (NOW + dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -108,6 +120,134 @@ class RowStall(unittest.TestCase):
     def test_urgent_first_then_longest_waiting(self):
         got = run_query([("Doing", line(8)), ("Doing", line(20)), ("Doing", line(7), 720, 0, True)])
         self.assertEqual([r["Order ID"] for r in got], ["ORD-2", "ORD-1", "ORD-0"])
+
+    def test_status_comes_first_then_urgent_then_longest_waiting(self):
+        rows = [("Blocked", None, 900, 0, True), ("Open", None, 800), ("Needs check", None, 700),
+                ("Claimed", None, 600), ("Doing", None, 50), ("Doing", None, 500), ("Doing", None, 10, 0, True),
+                ("Open", None, 5, 0, True), ("Blocked", None, 950)]
+        got = run_query(rows)
+        self.assertEqual([(r["Status"], r["Order ID"]) for r in got], [
+            ("Doing", "ORD-6"), ("Doing", "ORD-5"), ("Doing", "ORD-4"), ("Claimed", "ORD-3"),
+            ("Needs check", "ORD-2"), ("Open", "ORD-7"), ("Open", "ORD-1"), ("Blocked", "ORD-0"), ("Blocked", "ORD-8")])
+
+    def test_old_blocked_rows_cannot_hide_the_rows_an_owner_can_be_woken_for(self):
+        # Live on 24 Dec: 72 of the 100 rows were Blocked, 1 was Doing and no Claimed row showed.
+        rows = [("Blocked", None, 2000 + i, 0, True) for i in range(120)]
+        rows += [("Doing", None, 30), ("Claimed", None, 3), ("Needs check", None, 4), ("Open", None, 2)]
+        got = run_query(rows)
+        self.assertEqual(len(got), 100)
+        self.assertEqual([r["Status"] for r in got[:4]], ["Doing", "Claimed", "Needs check", "Open"])
+        self.assertEqual({r["total"] for r in got}, {124})
+
+    def test_status_total_says_which_status_was_cut(self):
+        rows = [("Doing", None)] * 3 + [("Claimed", None)] * 2 + [("Open", None)] * 60 + [("Blocked", None)] * 70
+        got = run_query(rows)
+        self.assertEqual(len(got), 100)
+        self.assertEqual({(r["Status"], r["status_total"]) for r in got},
+                         {("Doing", 3), ("Claimed", 2), ("Open", 60), ("Blocked", 70)})
+        self.assertEqual(sum(1 for r in got if r["Status"] == "Blocked"), 35)  # 35 of 70: this is the cut one
+        self.assertEqual({r["total"] for r in got}, {135})
+
+
+def last(status, result, now):
+    """(flagged, last_line) for one made-up row at a pinned UTC time."""
+    got = run_query([(status, result)], now=now)
+    return (True, got[0]["last_line"]) if got else (False, None)
+
+
+class BoardForm(unittest.TestCase):
+    """The board's own way of writing a time: "3:17 PM ET Thu Dec 24" (ORD-2234, review blocker 2)."""
+
+    def test_the_board_form_is_read_to_the_minute(self):
+        now = "2026-12-24 21:10:00"  # 4:10 PM ET Thu Dec 24
+        text = "[Mac ZOE lane, Mac] 3:17 PM ET Thu Dec 24 (from date). Did a thing."
+        self.assertEqual(last("Open", text, now), (False, None))  # 53 minutes ago
+        self.assertEqual(last("Open", text, "2026-12-24 21:18:00"), (True, "2026-12-24 20:17:00"))  # 61 minutes
+        self.assertEqual(last("Doing", text, "2026-12-25 02:16:00"), (False, None))  # 5 h 59 min
+        self.assertEqual(last("Doing", text, "2026-12-25 02:18:00"), (True, "2026-12-24 20:17:00"))
+
+    def test_close_variants_found_in_live_rows(self):
+        now = "2026-12-24 23:30:00"  # 6:30 PM ET Thu Dec 24
+        for text, want in (
+                ("[Mac orchestrator, Mac] 12:53 AM ET Thu Dec 24 2026. Mac", "2026-12-24 05:53:00"),
+                ("[Desktop coordinator] 11:14 AM ET Thu Dec 24, free", "2026-12-24 16:14:00"),
+                ("[Dream Loops lane, Desktop] 8:59 AM ET Thu Dec 24: order", "2026-12-24 13:59:00"),
+                ("[Mac orchestrator, Mac] 12:00 PM ET Thu Dec 24. The", "2026-12-24 17:00:00"),
+                ("[Mac orchestrator, Mac] Thu Dec 24, 1:11 PM ET. The split", "2026-12-24 18:11:00"),
+                ("[Mac orchestrator, Mac] Thu Dec 24, about 1:10 PM ET. 5 of", "2026-12-24 18:10:00"),
+                ("[Mac orchestrator, Mac] 14:31 ET Thu Dec 24: tested", "2026-12-24 19:31:00"),
+                ("[Mac orchestrator, Mac] 09:02 EST Thu Dec 24: tested", "2026-12-24 14:02:00"),
+                ("[Desktop] 08:10 EST Thu 24 Dec (date)", "2026-12-24 13:10:00"),
+                ("[Desktop] 10:42 EST 24 Dec (date) step 4", "2026-12-24 15:42:00"),
+                ("3:17 PM ET Thu Dec 24", "2026-12-24 20:17:00"),
+                ("[Max] 7:02 PM ET Wed Dec 23. Zaal", "2026-12-24 00:02:00")):
+            self.assertEqual(last("Blocked", text, "2026-12-25 22:00:00")[1], "none", text)  # out of the 25 hours
+            got = run_query([("Needs check", text)], now=now)
+            self.assertEqual([r["last_line"] for r in got], [want], text)
+
+    def test_the_newest_of_several_board_lines_counts_wherever_it_stands(self):
+        now = "2026-12-24 21:10:00"
+        top = "[A] 3:55 PM ET Thu Dec 24. new<br />[A] 9:41 AM ET Thu Dec 24. old<br />[A] 6:49 PM ET Wed Dec 23. older"
+        bottom = "[A] 6:49 PM ET Wed Dec 23. older<br />[A] 9:41 AM ET Thu Dec 24. old<br />[A] 3:55 PM ET Thu Dec 24. new"
+        for text in (top, bottom):
+            self.assertEqual(last("Open", text, now), (False, None), text)
+            self.assertEqual(last("Open", text, "2026-12-24 22:10:00"), (True, "2026-12-24 20:55:00"), text)
+
+    def test_a_board_line_and_a_utc_line_together(self):
+        now = "2026-12-24 21:10:00"
+        self.assertEqual(last("Needs check", "[W] 2026-12-24T20:40:00Z x<br />[M] 9:41 AM ET Thu Dec 24. y", now), (False, None))
+        self.assertEqual(last("Needs check", "[W] 2026-12-24T14:40:00Z x<br />[M] 3:41 PM ET Thu Dec 24. y", now), (False, None))
+        self.assertEqual(last("Needs check", "[W] 2026-12-24T14:40:00Z x<br />[M] 9:41 AM ET Thu Dec 24. y", now)[0], True)
+
+    def test_midnight_in_et(self):
+        now = "2026-12-25 05:10:00"  # 12:10 AM ET Fri Dec 25
+        self.assertEqual(last("Open", "[A] 11:55 PM ET Thu Dec 24. x", now), (False, None))
+        self.assertEqual(last("Open", "[A] 12:05 AM ET Fri Dec 25. x", now), (False, None))
+        self.assertEqual(last("Open", "[A] 10:05 PM ET Thu Dec 24. x", now), (True, "2026-12-25 03:05:00"))
+        # 12:05 AM on Thursday was a day ago, not five minutes ago
+        self.assertEqual(last("Open", "[A] 12:05 AM ET Thu Dec 24. x", now), (True, "2026-12-24 05:05:00"))
+        # ET is still on the 24th while UTC is already on the 25th
+        self.assertEqual(last("Open", "[A] 7:30 PM ET Thu Dec 24. x", "2026-12-25 00:40:00"), (False, None))
+        self.assertEqual(last("Open", "[A] 7:30 PM ET Thu Dec 24. x", "2026-12-25 01:40:00"), (True, "2026-12-25 00:30:00"))
+
+    def test_a_new_month_and_a_new_year(self):
+        now = "2027-01-01 05:30:00"  # 12:30 AM ET Fri Jan 1
+        self.assertEqual(last("Open", "[A] 11:40 PM ET Thu Dec 31. x", now), (False, None))
+        self.assertEqual(last("Open", "[A] 12:10 AM ET Fri Jan 1. x", now), (False, None))
+        self.assertEqual(last("Doing", "[A] 3:00 PM ET Thu Dec 31. x", now), (True, "2026-12-31 20:00:00"))
+        now = "2026-12-01 14:00:00"  # 9:00 AM ET Tue Dec 1
+        self.assertEqual(last("Open", "[A] 8:30 AM ET Tue Dec 1. x", now), (False, None))
+        self.assertEqual(last("Doing", "[A] 9:30 PM ET Mon Nov 30. x", now), (True, "2026-12-01 02:30:00"))
+
+    def test_summer_time(self):
+        now = "2026-07-10 18:00:00"  # 2:00 PM ET, which is UTC-4 in July
+        self.assertEqual(last("Open", "[A] 1:30 PM ET Fri Jul 10. x", now), (False, None))
+        self.assertEqual(last("Needs check", "[A] 11:30 AM ET Fri Jul 10. x", now), (True, "2026-07-10 15:30:00"))
+        self.assertEqual(last("Needs check", "[A] 11:30 EDT Fri Jul 10. x", now), (True, "2026-07-10 15:30:00"))
+        # the change itself: second Sunday of March 07:00 UTC, first Sunday of November 06:00 UTC
+        self.assertEqual(last("Needs check", "[A] 9:00 PM ET Sat Mar 7. x", "2026-03-08 06:59:00")[1], "2026-03-08 02:00:00")
+        self.assertEqual(last("Needs check", "[A] 3:30 AM ET Sun Mar 8. x", "2026-03-08 15:00:00")[1], "2026-03-08 07:30:00")
+        self.assertEqual(last("Needs check", "[A] 9:00 PM ET Sat Oct 31. x", "2026-11-01 05:59:00")[1], "2026-11-01 01:00:00")
+        self.assertEqual(last("Needs check", "[A] 4:00 AM ET Sun Nov 1. x", "2026-11-01 16:00:00")[1], "2026-11-01 09:00:00")
+
+    def test_the_25_hours(self):
+        now = "2026-12-24 21:10:00"  # 4:10 PM ET Thu Dec 24
+        self.assertEqual(last("Blocked", "[A] 4:30 PM ET Wed Dec 23. x", now), (False, None))  # 23 h 40 min
+        self.assertEqual(last("Blocked", "[A] 3:40 PM ET Wed Dec 23. x", now), (True, "2026-12-23 20:40:00"))  # 24 h 30
+        self.assertEqual(last("Blocked", "[A] 2:00 PM ET Wed Dec 23. x", now), (True, "none"))  # past the 25 hours
+
+    def test_a_time_later_than_now_is_not_counted(self):
+        now = "2026-12-24 19:00:00"  # 2:00 PM ET Thu Dec 24
+        self.assertEqual(last("Open", "next check 5:00 PM ET Thu Dec 24", now), (True, "none"))
+        # 11:11 PM tonight must not be read as 1:11 PM today
+        self.assertEqual(last("Open", "ship by 11:11 PM ET Thu Dec 24", now), (True, "none"))
+        self.assertEqual(last("Open", "ship by 12:30 PM ET Fri Dec 25", now), (True, "none"))
+
+    def test_text_that_is_not_a_dated_line(self):
+        now = "2026-12-24 21:10:00"
+        for text in ("3:17 PM ET", "at 3:17 PM ET. Thu Dec 24 was the day", "3:17 PM Thu Dec 24", "3:17 PM ET Thu Dec 17",
+                     "Thu Dec 24. [A] 3:17 PM ET Wed Dec 16", "resets Thu Dec 24 at 5 PM", "13:41 UTC Thu 24 Dec"):
+            self.assertEqual(last("Open", text, now), (True, "none"), text)
 
     def test_columns_are_the_verified_ones(self):
         with open(os.path.join(HERE, "row-stall.sql"), encoding="utf-8") as f:

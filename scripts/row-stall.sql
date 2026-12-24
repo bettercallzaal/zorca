@@ -1,15 +1,30 @@
 -- Row stall check (ORD-1951, ORD-2234): rows sitting in one status too long.
--- No binding. Returns up to 100 rows past their limit, Urgent first and then the longest-waiting first, so a backlog can never starve the stalest rows. "Agent" is the owner to wake.
--- total = how many rows are past their limit in all. If total is more than the rows you got, the list is cut: handle them and run it again, never read 100 as the whole backlog.
+-- No binding. Returns up to 100 rows past their limit. "Agent" is the owner to wake.
+-- Order: by status first (Doing, Claimed, Needs check, Open, Blocked), then Urgent, then the longest-waiting. The
+-- rows an owner can be woken for come first, and old Blocked rows can no longer push them off the list.
+-- total = how many rows are past their limit in all. status_total = how many of them have this row's status.
+-- If total is more than the rows you got, the list is cut: handle them and run it again, never read 100 as the
+-- whole backlog. A status whose rows you got fewer of than its status_total is the one that was cut.
 -- Columns checked against the live Agent orders schema on 2026-12-24: url, "Order ID", "Order", "Status", "Urgent", "Agent", "Created", "Result".
 -- Age is time since the newest dated line in "Result", not since the last edit (ORD-2234, Zaal 24 Dec 2026:
 -- tidying a row is an edit, and it used to hide the row from this check).
--- A dated line holds a UTC time written as 2026-12-24T15:04 or 2026-12-24 15:04 (seconds and Z may follow), or just
--- the day, 2026-12-24. A day with no time counts as the start of that day. A time later than now is not counted.
--- Notion's SQL has no recursion, so the text is searched for each of the last 25 clock hours. When one hour holds
--- two dated lines, the one that comes first in the text is used.
--- A row with no readable date from the last 25 hours goes by "Created", and last_line says 'none'. Such a row is
--- flagged as soon as it is older than its limit: no readable date is never read as fine.
+-- A dated line holds a time in one of these forms. Only a time from the last 25 hours is looked for.
+--   UTC:    2026-12-24T15:04 or 2026-12-24 15:04 (seconds and Z may follow). Read to the minute.
+--   Board:  3:17 PM ET Thu Dec 24      the board's own form: 12-hour clock, ET, then the day
+--           14:31 ET Wed Dec 23        24-hour clock; EST (or EDT in summer) in place of ET is read too
+--           Thu Dec 24, 1:11 PM ET     the day, a comma, then the time ("about" may stand before the time)
+--           the day may also be written 24 Dec, and the weekday may be left out
+--   ET is New York time: UTC-4 from the second Sunday of March 07:00 UTC to the first Sunday of November
+--   06:00 UTC, else UTC-5. One offset, the one in force now, is used for the whole 25 hours.
+-- A day with no time (2026-12-24, or Thu Dec 24) is NOT counted as activity: "due 2026-12-24" in an old line
+-- must not hide a stalled row. A time later than now is not counted.
+-- Notion's SQL has no recursion, so the text is searched for each of the last 25 clock hours. For the UTC form,
+-- when one hour holds two dated lines, the one that comes first in the text is used. For the board form, a row is
+-- searched only if its text names one of the days those hours fall on, then for each clock hour, then for the
+-- minutes of an hour that was found; when the same clock time is written twice, only the first is read. All of
+-- these lean toward flagging. (Searching every row for every minute was stopped by Notion as too slow.)
+-- A row with no readable time from the last 25 hours goes by "Created", and last_line says 'none'. Such a row is
+-- flagged as soon as it is older than its limit: no readable time is never read as fine.
 -- Limits: Open 1 hour, Claimed 1 hour, Doing 6 hours, Needs check 2 hours, Blocked 24 hours. No limit may pass 24
 -- hours without more hours being added to the list below.
 -- Owner rule: if "Agent" is Zaal, add one line to Waiting on Zaal instead of waking an agent.
@@ -45,11 +60,64 @@ marks AS (
   UNION ALL
   SELECT strftime('%Y-%m-%d %H:', 'now', back) FROM hours
 ),
+digits AS (
+  SELECT 0 AS n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+  UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9
+),
+tens AS (
+  SELECT n AS t FROM digits WHERE n < 6
+),
+tz AS (
+  SELECT CASE WHEN datetime('now') >= datetime(date(strftime('%Y', 'now') || '-03-08', 'weekday 0'), '+7 hours')
+               AND datetime('now') <  datetime(date(strftime('%Y', 'now') || '-11-01', 'weekday 0'), '+6 hours')
+              THEN -4 ELSE -5 END AS off
+),
+ethours AS (
+  SELECT strftime('%Y-%m-%d %H:', 'now', hours.back) AS utc_hour, tz.off,
+         CAST(strftime('%H', 'now', hours.back, tz.off || ' hours') AS INTEGER) AS h24,
+         strftime('%H', 'now', hours.back, tz.off || ' hours') AS hh,
+         substr('JanFebMarAprMayJunJulAugSepOctNovDec',
+                CAST(strftime('%m', 'now', hours.back, tz.off || ' hours') AS INTEGER) * 3 - 2, 3) AS mon,
+         CAST(strftime('%d', 'now', hours.back, tz.off || ' hours') AS INTEGER) AS day
+  FROM (SELECT back FROM hours UNION ALL SELECT '-25 hours') hours CROSS JOIN tz
+),
+board AS (
+  SELECT utc_hour, ' ' || ((h24 + 11) % 12 + 1) || ':' AS pre, CASE WHEN h24 < 12 THEN ' AM ET' ELSE ' PM ET' END AS post,
+         mon || ' ' || day AS md, day || ' ' || mon AS dm
+  FROM ethours
+  UNION ALL
+  SELECT utc_hour, ' ' || hh || ':', ' ET', mon || ' ' || day, day || ' ' || mon FROM ethours
+  UNION ALL
+  SELECT utc_hour, ' ' || hh || ':', CASE WHEN off = -4 THEN ' EDT' ELSE ' EST' END, mon || ' ' || day, day || ' ' || mon
+  FROM ethours
+),
 live AS (
   SELECT "Order ID", "Order", "Status", "Urgent", "Agent", url, datetime("Created") AS made,
          COALESCE("Result", '') AS res
   FROM "collection://41f074f5-adac-813b-98fe-000b6b8e7180"
   WHERE "Status" IN ('Open', 'Claimed', 'Doing', 'Needs check', 'Blocked')
+),
+recent AS (
+  SELECT url, ' ' || res AS txt FROM live
+  WHERE EXISTS (SELECT 1 FROM ethours
+                WHERE instr(live.res, ethours.mon || ' ' || ethours.day) > 0
+                   OR instr(live.res, ethours.day || ' ' || ethours.mon) > 0)
+),
+hit AS (
+  SELECT recent.url, recent.txt, board.utc_hour, board.pre, board.post, board.md, board.dm
+  FROM recent CROSS JOIN board
+  WHERE instr(recent.txt, board.post) > 0 AND instr(recent.txt, board.pre) > 0
+),
+hit10 AS (
+  SELECT hit.url, hit.txt, hit.utc_hour, hit.pre || tens.t AS pre, hit.post, hit.md, hit.dm
+  FROM hit CROSS JOIN tens
+  WHERE instr(hit.txt, hit.pre || tens.t) > 0
+),
+found AS (
+  SELECT hit10.url, hit10.txt, datetime(hit10.utc_hour || substr(hit10.pre, -1) || digits.n || ':00') AS at, hit10.md, hit10.dm,
+         instr(hit10.txt, hit10.pre || digits.n || hit10.post) AS pos, length(hit10.pre || digits.n || hit10.post) AS len
+  FROM hit10 CROSS JOIN digits
+  WHERE instr(hit10.txt, hit10.pre || digits.n || hit10.post) > 0
 ),
 cand AS (
   SELECT url, made AS at, 0 AS dated FROM live WHERE made IS NOT NULL
@@ -57,8 +125,11 @@ cand AS (
   SELECT live.url, datetime(substr(live.res, instr(live.res, marks.mark), 16)), 1
   FROM live JOIN marks ON instr(live.res, marks.mark) > 0
   UNION ALL
-  SELECT url, datetime('now', 'start of day'), 1 FROM live
-  WHERE instr(res, strftime('%Y-%m-%d', 'now')) > 0
+  SELECT url, at, 1 FROM found
+  WHERE instr(substr(txt, pos + len, 11), md) > 0
+     OR instr(substr(txt, pos + len, 11), dm) > 0
+     OR instr(substr(txt, CASE WHEN pos > 14 THEN pos - 14 ELSE 1 END, CASE WHEN pos > 14 THEN 14 ELSE pos - 1 END),
+              md || ',') > 0
 ),
 newest AS (
   SELECT url, MAX(at) AS since, MAX(CASE WHEN dated = 1 THEN at END) AS last_line
@@ -67,7 +138,8 @@ newest AS (
   GROUP BY url
 )
 SELECT live."Order ID", live."Order", live."Status", live."Urgent", live."Agent", live.url,
-       COALESCE(newest.last_line, 'none') AS last_line, COUNT(*) OVER () AS total
+       COALESCE(newest.last_line, 'none') AS last_line, COUNT(*) OVER () AS total,
+       COUNT(*) OVER (PARTITION BY live."Status") AS status_total
 FROM live LEFT JOIN newest ON newest.url = live.url
 WHERE newest.since IS NULL
    OR (live."Status" = 'Open'        AND newest.since < datetime('now', '-1 hour'))
@@ -75,5 +147,7 @@ WHERE newest.since IS NULL
    OR (live."Status" = 'Doing'       AND newest.since < datetime('now', '-6 hours'))
    OR (live."Status" = 'Needs check' AND newest.since < datetime('now', '-2 hours'))
    OR (live."Status" = 'Blocked'     AND newest.since < datetime('now', '-24 hours'))
-ORDER BY live."Urgent" DESC, newest.since ASC
+ORDER BY CASE live."Status" WHEN 'Doing' THEN 1 WHEN 'Claimed' THEN 2 WHEN 'Needs check' THEN 3
+                             WHEN 'Open' THEN 4 ELSE 5 END,
+         live."Urgent" DESC, newest.since ASC
 LIMIT 100;

@@ -33,18 +33,25 @@ def run_query(rows):
 class UrgentCheck(unittest.TestCase):
     def test_rows_older_than_24_hours_are_not_skipped(self):
         got = run_query([(1, "Open", True, 2, AGENT), (2, "Open", True, 30, AGENT), (3, "Open", True, 24 * 40, AGENT)])
-        self.assertEqual(got, [(1, 3), (2, 3), (3, 3)])
+        self.assertEqual(got, [(3, 3), (2, 3), (1, 3)])  # oldest first
 
     def test_only_my_open_urgent_rows(self):
         got = run_query([(1, "Open", False, 2, AGENT), (2, "Doing", True, 2, AGENT),
                          (3, "Open", True, 2, "Orca orchestrator"), (4, "Open", True, 900, AGENT)])
         self.assertEqual(got, [(4, 1)])
 
-    def test_total_says_when_the_list_is_cut(self):
+    def test_52_rows_all_come_back_oldest_first(self):
+        # Live on 24 Dec: 52 rows matched, 20 came back newest first, and the 32 oldest were never seen.
         got = run_query([(i, "Open", True, 100 + i, AGENT) for i in range(52)])
-        self.assertEqual(len(got), 20)
+        self.assertEqual(len(got), 52)
         self.assertEqual({total for _, total in got}, {52})
-        self.assertEqual(got[0][0], 0)  # newest first
+        self.assertEqual([oid for oid, _ in got], list(range(51, -1, -1)))
+
+    def test_total_says_when_the_list_is_cut_and_the_cut_keeps_the_longest_wait(self):
+        got = run_query([(i, "Open", True, 100 + i, AGENT) for i in range(130)])
+        self.assertEqual(len(got), 100)
+        self.assertEqual({total for _, total in got}, {130})
+        self.assertEqual([oid for oid, _ in got], list(range(129, 29, -1)))  # the 30 newest are the ones cut
 
     def test_nothing_urgent_is_an_empty_list(self):
         self.assertEqual(run_query([(1, "Open", False, 2, AGENT)]), [])

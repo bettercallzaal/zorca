@@ -14,7 +14,7 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 
 ## How to read
 
-- Rows by SQL only (`scripts/`), selecting "Order ID", "Order", "Status", "Urgent", LIMIT 20. Details only for the row you work.
+- Rows by SQL only (`scripts/`), selecting "Order ID", "Order", "Status", "Urgent", total; say so when total is more than the rows you got. Details only for the row you work.
 - Never fetch Waiting on Zaal, a day page or the laws page whole.
 - Target: under 25% context after start. Past 60%, ask for /compact. Never /clear.
 
@@ -28,7 +28,7 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 ## Rules
 
 - Needs check only when the WHOLE order is done. Part done: the row stays Doing, and its newest Result entry ends with "Next step: <the next concrete action>" (the Result keeps the newest entry on top). A job picks up your own Doing rows that have a Next step, the same as its Open rows (Zaal, 11 Dec 2026, ORD-2171).
-- Every status has one owner queue: see `owners.md`. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings. Run `scripts/row-stall.sql` and `scripts/watcher/pr-stall` when a job asks for them and wake the owner of anything stalled (Zaal, 8 Dec 2026, ORD-1951).
+- Every status has one owner queue: see `owners.md`. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings. Run `scripts/row-stall.sql` (read total, status_total and last_line) and `scripts/watcher/pr-stall` when a job asks for them and wake the owner of anything stalled (Zaal, 8 Dec 2026, ORD-1951).
 - A scheduled run never starts a step that needs a click at the Mac. That step goes straight to Waiting on Zaal as one line with a link.
 - Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. No PR merges itself, docs-only and tests-only included (Zaal, 17 Dec 2026; replaces the Dec 7 and ORD-2389 2b self-merge exception).
 - Before routing any row, read the "Repos and surfaces" section of `owners.md` and send it to the repo or surface's one owner. Not listed: file a row, do not guess (ORD-2013 D).

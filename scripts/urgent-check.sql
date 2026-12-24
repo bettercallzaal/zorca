@@ -1,7 +1,7 @@
 -- On demand (no 10-minute check, Zaal, 17 Dec 2026): my Open Urgent rows, of any age (ORD-2234: a row older than
 -- 24 hours used to be skipped, so the longest-waiting urgent rows were the ones never seen).
--- total = how many rows match in all. Up to 20 come back, newest first. If total is more than the rows you got,
--- the list is cut: say so, and never read 20 as the whole list.
+-- total = how many rows match in all. Up to 100 come back, oldest first, so a cut never drops the longest wait.
+-- If total is more than the rows you got, the list is cut: say so, and never read 100 as the whole list.
 -- Bind ?1 to the agent name: 'Orca orchestrator' (Mac) or 'Desktop coordinator' (Desktop).
 -- Columns checked against the live Agent orders schema on 2026-12-06: url, "Order ID", "Order", "Status", "Urgent", "Agent", "Created".
 -- The Desktop's [IMan] lane rows are left out: scripts/iman-lanes.sql lists every one of them (ORD-2180).
@@ -12,5 +12,5 @@ WHERE "Agent" = ?
   AND NOT ("Agent" = 'Desktop coordinator'
            AND (COALESCE("Order", '') LIKE '[IMan] OPEN LANE:%' OR COALESCE("Order", '') LIKE '[IMan] CLOSE LANE:%'))
   AND "Urgent" = '__YES__'
-ORDER BY datetime("Created") DESC
-LIMIT 20;
+ORDER BY datetime("Created") ASC
+LIMIT 100;
