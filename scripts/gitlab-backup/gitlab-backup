@@ -5,6 +5,7 @@
 # Needs: gh (logged in), git, curl, jq.
 # Git LFS: NOT mirrored. A mirror push carries git history only; LFS objects need a separate "git lfs push --all". Known gap.
 # A repo with no branches, or one that is not the repo the local copy was cloned from, is FAILED and left as it is.
+# The GitLab project description holds the GitHub repo id. A project with another id, or with code and no id, is FAILED and not pushed, so a machine with no local copy cannot overwrite it.
 # One real run at a time: the lock is the folder $WORK/.lock. A run killed hard can leave it behind; remove it by hand.
 # Exit: 0 all mirrored, 1 some repo or repo list failed (summary still printed), 2 cannot run (lock held, no token, or the GitLab group is unreadable).
 set -uo pipefail
@@ -38,7 +39,8 @@ for org in "${ORGS[@]}"; do
     # create the project if missing, then set private every run. Never widen it: this runs before the checks that the
     # GitHub repo is still the one backed up, so a new public repo under an old name must not expose the old private code
     api POST projects --data-urlencode "name=$slug" --data-urlencode "path=$slug" --data "namespace_id=$GID&visibility=private" >/dev/null 2>&1 || true
-    pid="$(api GET "projects/$(jq -rn --arg p "$GROUP_PATH/$slug" '$p|@uri')" 2>/dev/null | jq -r .id 2>/dev/null)"
+    proj="$(api GET "projects/$(jq -rn --arg p "$GROUP_PATH/$slug" '$p|@uri')" 2>/dev/null)" || proj=""
+    pid="$(printf '%s' "$proj" | jq -r .id 2>/dev/null)"
     if [ -z "$pid" ] || [ "$pid" = null ]; then fail=$((fail+1)); echo "FAILED $slug (project)" >&2; continue; fi
     api PUT "projects/$pid" --data "visibility=private" >/dev/null 2>&1 || { fail=$((fail+1)); echo "FAILED $slug (visibility)" >&2; continue; }
     d="$WORK/$slug.git"
@@ -63,6 +65,14 @@ for org in "${ORGS[@]}"; do
       git -C "$d" config zao.repoid "$id" </dev/null || { fail=$((fail+1)); echo "FAILED $slug (record id)" >&2; continue; }
     fi
     [ -n "$(git -C "$d" for-each-ref --count=1 refs/heads </dev/null)" ] || { fail=$((fail+1)); echo "FAILED $slug (local copy has no branches)" >&2; continue; }
+    # GitLab answers for which repo it holds, also when this machine has never seen it. Only a project that is
+    # certainly empty may be claimed; the id is recorded before the push so no backup ever sits there without one
+    mark="github-repo-id:$id"
+    if ! printf '%s' "$proj" | jq -e --arg m "$mark" '.description == $m' >/dev/null 2>&1; then
+      printf '%s' "$proj" | jq -e '.empty_repo == true and ((.description // "") | startswith("github-repo-id:") | not)' >/dev/null 2>&1 \
+        || { fail=$((fail+1)); echo "FAILED $slug (GitLab backup is another repo's, or has no id recorded; left as it is)" >&2; continue; }
+      api PUT "projects/$pid" --data-urlencode "description=$mark" >/dev/null 2>&1 || { fail=$((fail+1)); echo "FAILED $slug (record id on GitLab)" >&2; continue; }
+    fi
     # token via environment config, not argv, so ps cannot show it
     # git over HTTPS uses HTTP Basic (username oauth2, token as password), built in-process
     basic="$(printf 'oauth2:%s' "$TOKEN" | base64 | tr -d '\n')"

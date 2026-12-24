@@ -56,14 +56,20 @@ elif tool == "curl":
             sys.exit(22)
         projects[data["path"]] = data["visibility"]
         state["seen"].append(data["visibility"])
+        state["desc"][data["path"]] = data.get("description", "")
     else:
         slug = urllib.parse.unquote(route.split("/", 1)[1]).split("/")[-1]
         if slug not in projects:
             sys.exit(22)
-        if method == "PUT":
+        if method == "PUT" and "visibility" in data:
             projects[slug] = data["visibility"]
             state["seen"].append(data["visibility"])
-        print(json.dumps({"id": urllib.parse.quote(state["group"] + "/" + slug, safe="")}))
+        if method == "PUT" and "description" in data:
+            state["desc"][slug] = data["description"]
+        remote = path.parent / "gitlab" / (slug + ".git")
+        refs = subprocess.check_output(["git", "-C", str(remote), "for-each-ref"]) if remote.exists() else b""
+        print(json.dumps({"id": urllib.parse.quote(state["group"] + "/" + slug, safe=""),
+                          "description": state["desc"].get(slug, ""), "empty_repo": not refs}))
     path.write_text(json.dumps(state))
 else:
     sys.exit("unexpected stub call: %s %s" % (tool, args))
@@ -104,7 +110,7 @@ class Sandbox:
             STUB_STATE=str(self.state),
         )
         self.env.pop("GITLAB_GROUP", None)
-        self.save({"group": "zao-creatorz", "repos": [], "projects": {}, "seen": []})
+        self.save({"group": "zao-creatorz", "repos": [], "projects": {}, "desc": {}, "seen": []})
 
     def load(self):
         return json.loads(self.state.read_text())
@@ -148,7 +154,7 @@ class Sandbox:
         )
 
 
-class GitlabBackupVisibilityTests(unittest.TestCase):
+class GitlabBackupTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -205,6 +211,41 @@ class GitlabBackupVisibilityTests(unittest.TestCase):
         self.box.git("-C", str(bare), "update-ref", "-d", "refs/heads/main")
         state = self.box.load()
         state["repos"][0]["private"] = False
+        self.box.save(state)
+        self.assert_backup_kept_and_never_public(self.box.run())
+
+    def use_new_machine(self):
+        # same GitHub and GitLab, but no local copy of anything
+        self.box.work = self.box.root / "work2"
+        self.box.env["GITLAB_BACKUP_DIR"] = self.box.work.as_posix()
+
+    def test_first_backup_records_github_id_on_gitlab(self):
+        self.first_private_backup()
+        self.assertEqual(self.box.load()["desc"]["bettercallzaal-app"], "github-repo-id:R1")
+
+    def test_new_machine_backs_up_the_same_repo(self):
+        self.first_private_backup()
+        self.use_new_machine()
+        res = self.box.run()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.box.backup_head("app"), "secret")
+
+    def test_new_machine_replaced_repo_does_not_overwrite_backup(self):
+        self.first_private_backup()
+        self.use_new_machine()
+        state = self.box.load()
+        state["repos"] = []
+        self.box.save(state)
+        self.replace_with_public()
+        self.assert_backup_kept_and_never_public(self.box.run())
+        # the clone made by the failed run must not unlock the next one
+        self.assert_backup_kept_and_never_public(self.box.run())
+
+    def test_new_machine_backup_without_id_is_left_alone(self):
+        self.first_private_backup()
+        self.use_new_machine()
+        state = self.box.load()
+        state["desc"] = {}
         self.box.save(state)
         self.assert_backup_kept_and_never_public(self.box.run())
 
