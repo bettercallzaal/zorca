@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Offline tests: a fake gh, fake pages, a fake camera and a fake clock."""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import aftermerge  # noqa: E402
+import zaalcheck  # noqa: E402
+
+REPO = "o/site"
+SITES = {REPO: ["site.example"]}
+SHA = "a" * 40
+MERGED = "2026-12-24T12:00:00Z"
+START = aftermerge.epoch(MERGED) + 60
+
+
+def block(**over):
+    f = {"Visible": "yes", "Sensitive": "no", "Page": "https://site.example/fractal",
+         "Preview path": "/fractal", "Before": "No meeting number", "After": "Meeting number shows",
+         "Exact spot": "Next Fractal box", "Spot selector": "none", "Proof text": "meeting 127",
+         "User test": "Read the box", "Admin test": "none", "Order": "ORD-2574"}
+    f.update({k.replace("_", " "): v for k, v in over.items()})
+    return "Words\n\n## Zaal check\n" + "\n".join(f"{k}: {v}" for k, v in f.items()) + "\n\n## Other\n"
+
+
+def pr(number=1, body=None, files=("app/page.tsx",)):
+    return {"number": number, "title": f"PR {number}", "body": block() if body is None else body,
+            "mergedAt": MERGED, "mergeCommit": {"oid": SHA}, "url": f"https://github.com/o/site/pull/{number}",
+            "files": [{"path": p} for p in files]}
+
+
+class Fake:
+    def __init__(self):
+        self.prs = [pr()]
+        self.visibility = "PUBLIC"
+        self.deploy = "success"
+        self.page = "<p>Next Fractal &middot; <b>meeting</b> 127</p>"
+        self.status = 200
+        self.final = None
+        self.version = None
+        self.compare = "behind"
+        self.clock = START
+        self.shots = True
+        self.broken_gh = False
+        self.fetched = []
+        self.after_scripts = ""
+
+    def gh(self, args):
+        if self.broken_gh:
+            raise aftermerge.ReadError("gh: no sign-in")
+        if args[:2] == ["repo", "view"]:
+            return {"visibility": self.visibility}
+        if args[:2] == ["pr", "list"]:
+            return self.prs
+        path = args[1]
+        if "/statuses" in path:
+            return [{"state": self.deploy}]
+        if "/deployments?" in path:
+            return [] if self.deploy is None else [{"id": 7}]
+        if "/compare/" in path:
+            return {"status": self.compare}
+        raise AssertionError(args)
+
+    def get(self, url):
+        self.fetched.append(url)
+        if "version.json" in url:
+            return (200, url, json.dumps({"sha": self.version})) if self.version else (404, url, "")
+        return self.status, self.final or url, self.page
+
+    def shot(self, url, out):
+        if not self.shots:
+            return False
+        with open(out, "wb") as f:
+            f.write(self.page.encode())
+        return True
+
+    def rendered(self, url):
+        return self.after_scripts
+
+    def sleep(self, seconds):
+        self.clock += seconds
+
+
+class Block(unittest.TestCase):
+    def check(self, body):
+        return zaalcheck.problems(zaalcheck.parse(body), REPO, SITES)
+
+    def test_full_block_is_ready(self):
+        self.assertEqual(self.check(block()), [])
+
+    def test_not_visible_needs_three_lines(self):
+        self.assertEqual(self.check("## Zaal check\nVisible: no\nSensitive: no\nOrder: ORD-1\n"), [])
+
+    def test_missing_block_and_empty_line(self):
+        self.assertTrue(self.check("nothing here"))
+        self.assertIn("missing or empty: proof text", self.check(block(Proof_text="")))
+
+    def test_unfilled_template_is_not_ready(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "zaal-check.md"), encoding="utf-8") as f:
+            self.assertTrue(self.check(f.read()))
+
+    def test_long_line_and_bad_page(self):
+        self.assertTrue(self.check(block(After="one two three four five six seven eight nine ten eleven twelve")))
+        for bad in ("http://site.example/a", "https://evil.example/", "https://site.example@evil.example/",
+                    "https://site.example:8443/", "file:///etc/passwd"):
+            self.assertTrue(self.check(block(Page=bad)), bad)
+
+
+class Run(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fake = Fake()
+
+    def tearDown(self):
+        self.runner.db.close()
+        self.tmp.cleanup()
+
+    def run_once(self, wait=900):
+        f = self.fake
+        if hasattr(self, "runner"):
+            self.runner.db.close()
+        self.runner = aftermerge.Runner(self.tmp.name, SITES, f.gh, f.get, f.shot, lambda: f.clock, f.sleep,
+                                        f.rendered)
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            self.code = self.runner.run(wait=wait)
+        return out.getvalue()
+
+    def cards(self):
+        d = os.path.join(self.tmp.name, "cards")
+        out = {}
+        for name in sorted(os.listdir(d)):
+            if name.endswith(".md"):
+                with open(os.path.join(d, name), encoding="utf-8") as fh:
+                    out[name] = fh.read()
+        return out
+
+    def state(self, number=1):
+        return self.runner.rows("number=?", (number,))[0]["state"]
+
+    def test_live_merge_writes_one_card_once(self):
+        self.run_once()
+        self.run_once()
+        (name, text), = self.cards().items()
+        self.assertIn("-look", name)
+        self.assertEqual(text.split("\n")[:3],
+                         ["Meeting number shows", "https://site.example/fractal", "Read the box"])
+        self.assertIn("live, commit not proven", text)
+        self.assertIn("[Like it]  [Not right]", text)
+        self.assertEqual(self.state(), "card")
+        with open(os.path.join(self.tmp.name, "cards", name[:-3] + ".json"), encoding="utf-8") as fh:
+            handoff = json.load(fh)
+        self.assertEqual(handoff["options"], ["Like it", "Not right"])
+        self.assertNotIn(self.tmp.name, handoff["text"])
+
+    def test_two_merges_on_one_site_make_one_card(self):
+        self.fake.prs = [pr(1), pr(2)]
+        self.run_once()
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_waits_then_keeps_the_before_picture(self):
+        self.fake.deploy, self.fake.page = "pending", "old words"
+
+        def sleep(seconds):
+            self.fake.clock += seconds
+            self.fake.deploy, self.fake.page = "success", "meeting 127"
+
+        self.fake.sleep = sleep
+        self.run_once()
+        text, = self.cards().values()
+        line = [l for l in text.split("\n") if l.startswith("Before picture: ")][0]
+        with open(line.split(": ", 1)[1], "rb") as fh:
+            self.assertEqual(fh.read(), b"old words")
+
+    def test_build_failure_is_broken_with_no_like_button(self):
+        self.fake.deploy = "failure"
+        self.run_once()
+        text, = self.cards().values()
+        self.assertIn("BROKEN after merge", text)
+        self.assertNotIn("Like it", text)
+
+    def test_page_down_and_login_redirect_are_broken(self):
+        self.fake.final = "https://vercel.com/login"
+        self.run_once()
+        self.assertEqual(self.state(), "broken")
+
+    def test_unreachable_page_waits_instead_of_saying_broken(self):
+        self.fake.status = 0
+        self.run_once(wait=0)
+        self.assertEqual(self.state(), "waiting")
+
+    def test_stuck_is_said_once_then_the_look_card_follows(self):
+        self.fake.page = "old words"
+        self.run_once()
+        self.assertEqual(self.state(), "stuck")
+        self.run_once()
+        self.assertEqual(len(self.cards()), 1)
+        self.fake.page = "meeting 127"
+        self.run_once()
+        self.assertEqual(self.state(), "card")
+        self.assertEqual(len(self.cards()), 2)
+
+    def test_text_only_inside_a_script_does_not_count(self):
+        self.fake.page = "<script>var a='meeting 127'</script>"
+        self.run_once(wait=0)
+        self.assertEqual(self.state(), "waiting")
+        self.assertEqual(self.cards(), {})
+
+    def test_text_added_by_scripts_counts(self):
+        self.fake.page, self.fake.after_scripts = "<p>old words</p>", "<p>meeting 127</p>"
+        self.run_once()
+        self.assertEqual(self.state(), "card")
+
+    def test_version_json(self):
+        self.fake.version = "b" * 40
+        self.run_once(wait=0)
+        self.assertEqual(self.state(), "waiting")
+        self.fake.compare = "ahead"
+        self.run_once()
+        self.assertIn("live, commit matches", list(self.cards().values())[0])
+
+    def test_no_deployment_record(self):
+        self.fake.deploy = None
+        self.run_once()
+        self.assertIn("no deployment record", list(self.cards().values())[0])
+        self.assertGreaterEqual(self.fake.clock, START + 240)
+
+    def test_picture_failure_still_writes_the_card(self):
+        self.fake.shots = False
+        self.run_once()
+        self.assertIn("After picture (top of the page): no picture", list(self.cards().values())[0])
+
+    def test_quiet_kinds_write_no_card_and_fetch_nothing(self):
+        self.fake.prs = [pr(1, "## Zaal check\nVisible: no\nSensitive: no\nOrder: ORD-1"),
+                         pr(2, "no block"), pr(3, block(Sensitive="money")),
+                         pr(4, files=("app/auth/route.ts",))]
+        out = self.run_once()
+        self.assertEqual([self.state(n) for n in (1, 2, 3, 4)],
+                         ["nothing_to_see", "not_ready", "one_at_a_time", "one_at_a_time"])
+        self.assertEqual(self.cards(), {})
+        self.assertEqual(self.fake.fetched, [])
+        self.assertIn("not ready, no card: o/site#2", out)
+
+    def test_block_added_later_is_picked_up(self):
+        self.fake.prs = [pr(1, "no block")]
+        self.run_once()
+        self.fake.prs = [pr(1)]
+        self.run_once()
+        self.assertEqual(self.state(), "card")
+
+    def test_private_repo_is_skipped(self):
+        self.fake.visibility = "PRIVATE"
+        self.run_once()
+        self.assertEqual(self.runner.rows(), [])
+
+    def test_gh_failure_is_loud(self):
+        self.fake.broken_gh = True
+        out = self.run_once()
+        self.assertEqual(self.code, 2)
+        self.assertIn("COULD NOT READ", out)
+
+    def test_answer_survives_a_later_run(self):
+        self.run_once()
+        self.runner.save(REPO, 1, "not_right", words="too small")
+        self.run_once()
+        self.assertEqual(self.state(), "not_right")
+        self.assertEqual(len(self.cards()), 1)
+
+
+class Lock(unittest.TestCase):
+    def test_one_run_at_a_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            first = aftermerge.lock(d)
+            self.assertIsNone(aftermerge.lock(d))
+            first.close()
+            second = aftermerge.lock(d)
+            self.assertIsNotNone(second)
+            second.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
