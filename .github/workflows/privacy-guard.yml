@@ -1,0 +1,15 @@
+name: Privacy guard
+
+# Stops a PR that would publish a call transcript, a private message or someone's
+# contact details (ORD-2540). The check itself lives in ZAOOS, so there is one copy
+# to keep right. Not pull_request_target: GitHub refuses that on public repos.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    uses: bettercallzaal/ZAOOS/.github/workflows/privacy-guard.yml@main
