@@ -350,8 +350,7 @@ class UnreadableVerdict(unittest.TestCase):
         rc, out = audit(p)
         self.assertEqual(rc, 1, out)
         self.assertIn("FLAG MERGED_WITHOUT_CLEAN_AT_HEAD", out)
-        # A plain verdict with a later colon still reads.
-        self.assertEqual(VA.parse_line(self.SEAT + "**CLEAN**, note: checked twice"), ("CLEAN", H))
+        # A NEEDS_WORK may carry a reason: it can never read as a CLEAN.
         self.assertEqual(VA.parse_line(self.SEAT + "**NEEDS_WORK**, reason: CLEAN was premature"), ("NEEDS_WORK", H))
 
     def test_comments_that_are_not_verdict_lines_leave_the_clean_standing(self):
@@ -359,6 +358,134 @@ class UnreadableVerdict(unittest.TestCase):
                                 "Mac second-opinion verdict (not a gate), head %s: **NOT CLEAN**" % H,
                                 "> " + self.LINES[0] + "\n\nThis is fixed now."))
         self.assertEqual(rc, 0, out)
+
+
+class OneStrictShape(unittest.TestCase):
+    """zorca 73, 2026-12-24: only one line shape can be a CLEAN; all else that opens like a verdict is UNREADABLE."""
+
+    SEAT = "Seat evaluator verdict (read-only), head %s" % H
+
+    CLEAN_LINES = (  # spellings our graders really used, October to December 2026
+        "Seat evaluator verdict (fresh-context subagent (Claude), read-only), head %s: **CLEAN**" % H,
+        "Seat evaluator re-verdict 2 (PR evaluator, desktop), head %s: **CLEAN**" % H,
+        "Seat evaluator re-verdict (desktop, ORD-1655) at head %s: **CLEAN pending CI green**" % H,
+        "Seat evaluator verdict (the merge lane; delta since NEEDS_WORK at c1ee9120 read), head %s: **CLEAN**" % H,
+        SEAT + ": **CLEAN** pending CI green",
+        SEAT + ": CLEAN.",
+        SEAT + ": CLEAN pending CI green.",
+        SEAT + ": **CLEAN** pending CI green (graded without a local run)",  # on the closed list of old endings
+        SEAT + ": **CLEAN**\\n\\nThe body, posted with its line ends as text.",
+        "VERDICT: CLEAN at %s" % H,
+        "VERDICT: CLEAN at %s (Codex read-only, Mac orchestrator, standing grader ORD-1135)" % H,
+        "\n\n" + SEAT + ": **CLEAN**\nNotes, with NEEDS_WORK in them.",
+    )
+    NOT_CLEAN_LINES = (
+        # The bracket after the head, and its neighbours.
+        "Seat evaluator verdict, head %s (was: CLEAN): NEEDS_WORK" % H,
+        SEAT + " (was: CLEAN): **NEEDS_WORK**",
+        SEAT + " (was: CLEAN",
+        SEAT + " (NOT CLEAN, note: CLEAN earlier): CLEAN",
+        SEAT + " (same head): **CLEAN**",
+        "Seat evaluator verdict (read-only, head %s: **CLEAN**" % H,
+        # CLEAN first, taken back later on the line.
+        SEAT + ": CLEAN -> retracted, NEEDS_WORK",
+        SEAT + ": CLEAN? No. NEEDS_WORK",
+        SEAT + ": **CLEAN** - retracted",
+        SEAT + ": **CLEAN** (retracted)",
+        SEAT + ": **CLEAN**, no: NEEDS_WORK",
+        SEAT + ": **CLEAN** pending CI green, withdrawn",
+        SEAT + ": ~~**CLEAN**~~ NEEDS_WORK",
+        "VERDICT: CLEAN at %s, retracted" % H,
+        "VERDICT: CLEAN at %s (Codex read-only, retracted)" % H,
+        "VERDICT: CLEAN at %s (withdrawn)" % H,
+        # Other shapes graders have used.
+        SEAT + ": **NOT CLEAN**",
+        SEAT + ": clean",
+        SEAT + " **CLEAN**",
+        "Seat evaluator verdict: CLEAN at %s" % H,
+        "Seat evaluator verdict above is withdrawn",
+        "VERDICT: CLEAN",
+        "Verdict: CLEAN at %s" % H,
+        "Zaal, " + SEAT + ": **NEEDS_WORK**",
+        "~~" + SEAT + ": **CLEAN**~~",
+        "NEEDS_WORK %s" % H,
+        "CLEAN %s" % H,
+        "**NOT CLEAN**",
+        "**CLEAN** at head `%s`" % H,
+    )
+
+    def test_real_clean_spellings_read_clean(self):
+        for line in self.CLEAN_LINES:
+            with self.subTest(line=line):
+                self.assertEqual(VA.parse_line(line), ("CLEAN", H))
+
+    def test_any_other_shape_is_unreadable_and_flags_the_merge(self):
+        for line in self.NOT_CLEAN_LINES:
+            with self.subTest(line=line):
+                self.assertEqual(VA.parse_line(line), (VA.UNREADABLE, None))
+                later = {"user": {"login": G}, "created_at": "2026-12-10T10:01:00Z", "body": line + "\n\nbody"}
+                rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z", "runs": [run("ci")],
+                                     "comments": [verdict("CLEAN"), later]}})
+                self.assertEqual(rc, 1, out)
+                self.assertIn("FLAG MERGED_WITHOUT_CLEAN_AT_HEAD; newest verdict UNREADABLE", out)
+
+    def test_needs_work_with_any_reason_reads_needs_work(self):
+        for end in ("**NEEDS_WORK** (security)", "NEEDS_WORK.", "**NEEDS_WORK**: the CLEAN above was early"):
+            with self.subTest(end=end):
+                self.assertEqual(VA.parse_line(SEAT_H + end), ("NEEDS_WORK", H))
+
+    def test_ordinary_comments_are_not_verdicts(self):
+        for body in ("Clean build now.", "Cleaned up the wording.", "> " + self.SEAT + ": **NOT CLEAN**",
+                     "Mac second-opinion verdict, head %s: **NEEDS_WORK**" % H, "", None):
+            with self.subTest(body=body):
+                self.assertEqual(VA.parse_line(body), (None, None))
+
+
+SEAT_H = OneStrictShape.SEAT + ": "
+
+
+class CleanAfterTheMerge(unittest.TestCase):
+    """zorca 73, 2026-12-24: a CLEAN posted after the merge read OK and cleared the PR."""
+
+    def pr(self, *comments, runs=(run("ci"),)):
+        return {1: {"head": H, "merged_at": "2026-12-10T11:00:00Z", "comments": list(comments), "runs": list(runs)}}
+
+    def test_a_clean_posted_after_the_merge_does_not_clear_it(self):
+        for runs in ((run("ci"),), ()):
+            for at in ("2026-12-10T11:00:01Z", "2026-12-10T12:00:00Z", "2026-12-11T12:00:00Z"):
+                with self.subTest(at=at, runs=len(runs)):
+                    rc, out = audit(self.pr(verdict("CLEAN", at=at), runs=runs))
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("FLAG MERGED_WITHOUT_CLEAN_AT_HEAD; newest verdict UNGRADED at the merge, "
+                                  "CLEAN only after it", out)
+
+    def test_needs_work_at_the_merge_is_not_cleared_later(self):
+        rc, out = audit(self.pr(verdict("NEEDS_WORK"), verdict("CLEAN", at="2026-12-10T12:00:00Z")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("newest verdict NEEDS_WORK at the merge", out)
+
+    def test_a_clean_by_the_merge_stands_when_it_is_repeated_after(self):
+        for at in ("2026-12-10T10:00:00Z", "2026-12-10T11:00:00Z"):
+            with self.subTest(at=at):
+                rc, out = audit(self.pr(verdict("CLEAN", at=at), verdict("CLEAN", at="2026-12-10T12:00:00Z")))
+                self.assertEqual(rc, 0, out)
+
+    def test_ci_is_judged_at_the_clean_that_cleared_the_merge(self):
+        # The check went green between that CLEAN and the merge; the later CLEAN must not hide it.
+        rc, out = audit(self.pr(verdict("CLEAN"), verdict("CLEAN", at="2026-12-10T12:00:00Z"),
+                                runs=[run("ci", done="2026-12-10T10:30:00Z")]))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("CLEAN_BEFORE_CI:ci", out)
+
+    def test_needs_work_after_the_merge_still_flags(self):
+        rc, out = audit(self.pr(verdict("CLEAN"), verdict("NEEDS_WORK", at="2026-12-10T12:00:00Z")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("newest verdict NEEDS_WORK", out)
+
+    def test_a_clean_with_no_time_does_not_clear_a_merge(self):
+        rc, out = audit(self.pr(verdict("CLEAN", at=None)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MERGED_WITHOUT_CLEAN_AT_HEAD", out)
 
 
 class OpenAndFailClosed(unittest.TestCase):
@@ -409,6 +536,16 @@ class OpenAndFailClosed(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("acme/widgets#1 FLAG", out)
         self.assertNotIn("CANNOT_READ", out)
+
+    def test_a_bad_merged_since_date_is_refused_before_any_read(self):
+        for since in ("2026-13-01", "2026-02-30", "2026-12-1", "12/01/2026", "yesterday", "2026-12-01 ", "9999-01-01"):
+            with self.subTest(since=since):
+                fake, out = FakeGh({}), io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = VA.main([R, "--merged-since", since], gh=VA.Gh(fake))
+                self.assertEqual(rc, 2, out.getvalue())
+                self.assertIn("CANNOT_READ args: --merged-since", out.getvalue())
+                self.assertEqual(fake.calls, [])
 
     def test_bad_args_refused(self):
         self.assertEqual(audit({}, argv=["not-a-repo", "1"])[0], 2)

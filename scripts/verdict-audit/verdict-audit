@@ -14,12 +14,16 @@ that went around the gate.
     options: --grader LOGIN (default bettercallzaal)  --json
 
 READ ONLY. It runs `gh` reads and changes nothing: no comment, no label, no merge.
-Python 3 standard library only. Verdicts are read with scripts/ready-merge/
-verdict_parser.py, the same parser the merge tools use. Only comments by the
-grader login count; on a public repo anyone can post a verdict-shaped comment.
-"Seat evaluator re-verdict" lines count as verdicts (the shared parser skips them).
-A verdict line that cannot be read ("**NOT CLEAN**", "VERDICT: HOLD") is never
-skipped: as the newest verdict it reads UNREADABLE, which is not a CLEAN.
+Python 3 standard library only. Only comments by the grader login count; on a
+public repo anyone can post a verdict-shaped comment.
+
+Line 1 of a verdict comment must have one exact shape (see parse_line):
+  Seat evaluator verdict (who graded), head <sha>: **CLEAN**
+  VERDICT: CLEAN at <sha>
+with "re-verdict", "pending CI green" and NEEDS_WORK as the only variants. Any
+other line that opens like a verdict ("**NOT CLEAN**", "**CLEAN** -> retracted",
+"VERDICT: HOLD") is never skipped and never guessed at: as the newest verdict it
+reads UNREADABLE, which is not a CLEAN. Notes belong below line 1.
 
 One line per PR:
   OK           <why>
@@ -28,8 +32,10 @@ One line per PR:
   CANNOT_READ  <what>      a read failed; nothing is assumed
 
 Reasons:
-  MERGED_WITHOUT_CLEAN_AT_HEAD  merged, and the newest grader verdict is not a
-                                CLEAN naming the full 40-character merged head
+  MERGED_WITHOUT_CLEAN_AT_HEAD  merged, and the newest grader verdict, now or at
+                                the merge, is not a CLEAN naming the full
+                                40-character merged head (a CLEAN posted after
+                                the merge does not count)
   SHORT_HEAD_CLEAN              the newest grader verdict is CLEAN on a short head
   CLEAN_ON_NOT_GREEN:<check>    the run of that check in force at the CLEAN was
                                 not green (pending-CI CLEAN: in force at the merge)
@@ -48,6 +54,8 @@ Exit codes: 0 no flag, 1 at least one FLAG, 2 at least one CANNOT_READ
 (a partial audit is never reported as clean).
 """
 import argparse
+import datetime
+import hashlib
 import importlib.util
 import json
 import os
@@ -74,61 +82,98 @@ def load_parser(path=PARSER):
 VP = load_parser()
 
 
-RE_VERDICT = re.compile(r"^(\s*Seat evaluator )re-verdict\b", re.IGNORECASE)
-# The opening of a verdict line, whatever it goes on to say. A quoted line (">") is not one.
-VERDICT_SHAPED = re.compile(
-    r"^[\s*_#]*(?:(?:Seat evaluator|Desktop coordinator) (?:re-)?verdict\b|VERDICT\s*:)", re.IGNORECASE)
 UNREADABLE = "UNREADABLE"
-SEAT_OPENING = re.compile(r"^\s*Seat evaluator verdict\b", re.IGNORECASE)
-WORD_AFTER_COLON = re.compile(r"\s*\**\s*(CLEAN|NEEDS_WORK)\b", re.IGNORECASE)
+# The one seat shape. The bracket is who graded: free text, at most one bracket deep
+# inside it, and it always closes before ", head <sha>: ".
+SEAT_LINE = re.compile(
+    r"Seat evaluator (?:re-)?verdict(?: \d+)?(?: \((?:[^()]|\([^()]*\))*\))?(?:,| at) "
+    r"head ([0-9a-f]{7,40}): (?:\*\*)?(CLEAN|NEEDS_WORK)\b(.*)")
+LEGACY_LINE = re.compile(r"VERDICT: (CLEAN|NEEDS_WORK) at ([0-9a-f]{7,40})\b(.*)")
+# All that may follow the word CLEAN on line 1: the closing bold, or (until October
+# 2026) a full stop without bold, with or without "pending CI green". A literal
+# backslash-n is a line end that a posting tool failed to turn into one; what
+# follows it is the comment body.
+CLEAN_END = re.compile(r"(?:\*\*(?: pending CI green)?| pending CI green\*\*|(?: pending CI green)?\.)(?:\\n.*)?")
+LEGACY_END = re.compile(
+    r"(?: \((?:Codex|Claude Sonnet|Gemini) read-only"
+    r"(?:, (?:Mac orchestrator|Grader-Gemini|(?:standing grader )?ORD-\d+))*\))?")
+# Real CLEAN lines posted up to 2026-12-24 that carry a note on line 1: the first 16
+# hex characters of the sha256 of the exact text after the word CLEAN. The list is
+# closed: it keeps old verdicts readable and is not a way to accept new wording.
+OLD_CLEAN_ENDS = frozenset("""
+00230b0a8be3b5b6 03ae3b6e68cab7df 0a2b59fcc9f27e8d 0f50421c55a112f7 11de12ba44e51561
+122f1da5a9219658 145de8caf1f1e546 16c1976cb345cb39 17f8a670d498494a 1b7a25ca6581bd53
+1dca24da5ff3dad0 200ce0cef18c13b5 26b8f90ee0345be6 26dc6fce709df5a0 2a3b4081d2b14619
+2b16d1bb293d66b9 2c0460b4f5cb9ea1 2c2c659d43226fa9 300104482fe45650 30e70a449f5c8754
+3553fe032f0b6758 35e2c44bb7f38fa9 39c178d91e907bc8 3d0a99442ca771b1 40fab38f6ea6c067
+45c3ce904d8eca6a 4716d06d66535686 499f7a761d494d76 4a2d35201f137bd8 4e72b3bcc93ab16b
+52b451918c405558 5546c1aae1338844 58f56ceefa6dc13c 598b8b2a4eec8918 59c56645f08abb07
+59d94366d40ee9f9 59dba67ab30d793f 5d3b38acfce7c306 60754b310efa1ed7 637ecdbe159425c2
+6397791ce52bf0d2 67937ceeb2a3f137 67d5812217146528 6836d7ba03214799 6ae660c6784af532
+6f5510a460cd2799 707065863f7b2829 70b25fc4b5c934cc 7708fedb7b6c8f10 7730cfc8b37c0d2b
+7f0d6a931bf1147f 7f7032afa27bacd0 804dd943d6e2692c 8385ffdd79e916de 8502cbeb586e3f88
+8521167d88ec812e 87720bce47a56323 886098f33383121c 88cf72dcd7ce40ea 8b1db1355a96197b
+8ce8cf1f1ac49064 8e2a69c62b8f49ae 8ea37bb3d495fcf3 8fb5e35363b8031f 914b86af2f52da0c
+9387c0e1d3d2d79e 93be2c7479e95a4d 93ea2654e533e266 98eddedfe0493e98 99cea1230e26c733
+9a81ba75591078e3 9b5c04ad0a028fd1 9d2a68091c0ec019 a1cfd4cb9a3aa4c9 a44d3c250248ca7a
+a5268c81738d356f a57a277ab0eaa584 a73d935a40a69b14 ab16225d0df6d2f6 ae8470e44bb4f5fb
+b18dd0973f0294f2 b58d5de904b71cca b59dee96a90fb162 b71bb46d277d447b b9ad5720e4f5950e
+bbf679b96c2b9334 c319d02531c0019c c39826262f1de4c2 c6d0f26b5edbc035 cb785dba98a78b57
+d2a169a2f9de893c d9fe39084fe99ae4 ded13567642127de df78c17d2ab7fa60 dffc12aba51a7fa0
+e4217c2f033e86e7 e5184fc4b73a3ac2 e90c607f20dc467d e953094e91951365 ec0118837f61be45
+ec52097fcb270d5c eccf36422052e6ff ed651f2eadd49299 ed8dce21e250ab91 ef10df36bd038b33
+f275386ae1ab7e51 f48bac0ed9255474 f5be03a53cc6328f f656aead3e1125a7 f6ba61371a1424f7
+f71a04a3b5834f7b fecee95ff7189845
+""".split())
+# The opening of a verdict line, whatever it goes on to say. A quoted line (">") is not
+# one. The bare words count only in capitals, so "Clean build" is not a verdict.
+VERDICT_SHAPED = re.compile(
+    r"[\s*_#~`]*(?:(?i:(?:Zaal,\s+)?(?:Seat evaluator|Desktop coordinator) (?:re-)?verdict\b|VERDICT\s*:)"
+    r"|(?:NOT[\s*_]+)?(?:CLEAN|NEEDS_WORK)\b)")
 
 
-def word_is_first(body, v, sha):
-    """True when a seat line gives its verdict right after the first colon that follows the head.
-
-    The shared parser takes the first ": CLEAN" anywhere on the line, so
-    "head <sha>: **NOT CLEAN**, reason: CLEAN was premature" reads there as CLEAN.
-    """
-    line = body.lstrip().split("\n", 1)[0]
-    if not SEAT_OPENING.match(line):
-        return True  # the "VERDICT: WORD at <sha>" form is anchored already
-    m = re.search(r"\bhead\s+%s\b([^:]*):(.*)" % re.escape(sha), line, re.IGNORECASE)
-    w = WORD_AFTER_COLON.match(m.group(2)) if m else None
-    return bool(w) and w.group(1).upper() == v
+def first_line(body):
+    """The first line of a comment that is not blank, stripped, or ""."""
+    if not isinstance(body, str):
+        return ""
+    return next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
 
 
 def parse_line(body):
-    """verdict_parser.parse_verdict_line, plus "Seat evaluator re-verdict" lines.
+    """Read line 1 of a comment: (CLEAN or NEEDS_WORK, sha), (UNREADABLE, None) or (None, None).
 
-    The shared parser's seat pattern matches only "Seat evaluator verdict", so a
-    re-verdict is skipped there, and a NEEDS_WORK re-verdict after a CLEAN at the
-    same head would leave the CLEAN standing. Here a re-verdict is read as a verdict.
-
-    A first line that opens like a verdict but does not parse is (UNREADABLE, None),
-    never (None, None): it may be a retraction, so the caller must not skip it.
-    The same holds for a seat line whose verdict word is not the first thing after
-    the colon that follows the head.
+    One shape is accepted, whole line, and nothing is searched for inside a line:
+    three reviews each found new wording that a looser reader took for a CLEAN.
+    After CLEAN only CLEAN_END (or LEGACY_END) or a listed old ending may follow.
+    After NEEDS_WORK anything may follow, as that can never read as a CLEAN.
+    Any other line that opens like a verdict is UNREADABLE, never (None, None): it
+    may be a retraction, so the caller must not skip it.
     """
-    if isinstance(body, str):
-        body = RE_VERDICT.sub(r"\1verdict", body.lstrip("\r\n"), count=1)
-    v, sha = VP.parse_verdict_line(body)
-    if v in ("CLEAN", "NEEDS_WORK") and sha and word_is_first(body, v, sha):
-        return v, sha
-    if v or VERDICT_SHAPED.match(body or ""):
+    line = first_line(body)
+    m = SEAT_LINE.fullmatch(line)
+    if m:
+        sha, word, end, plain = m.group(1), m.group(2), m.group(3), CLEAN_END
+    else:
+        m = LEGACY_LINE.fullmatch(line)
+        if m:
+            word, sha, end, plain = m.group(1), m.group(2), m.group(3), LEGACY_END
+    if m and (word == "NEEDS_WORK" or plain.fullmatch(end)
+              or hashlib.sha256(end.encode("utf-8")).hexdigest()[:16] in OLD_CLEAN_ENDS):
+        return word, sha
+    if m or VERDICT_SHAPED.match(line):
         return UNREADABLE, None
     return None, None
 
 
 def classify(comments, head):
-    """verdict_parser.classify_pr_verdict over comments with re-verdicts normalised.
+    """verdict_parser.classify_pr_verdict over the verdicts that parse_line reads.
 
     When the newest verdict line cannot be read the status is UNREADABLE, so a
     CLEAN before it does not stand. A readable verdict after it counts again.
     """
     fixed, unreadable = [], False
     for c in comments:
-        b = c.get("body")
-        v, sha = parse_line(b)
+        v, sha = parse_line(c.get("body"))
         if v:
             unreadable = v == UNREADABLE
         if v and sha:
@@ -265,6 +310,14 @@ def audit_pr(gh, repo, n, grader):
     if status == "SHORT_SHA_CLEAN":
         reasons.append("SHORT_HEAD_CLEAN")
     pinned_clean = status == "CLEAN" and pinned
+    if pinned_clean and merged_at:
+        # Only what was posted by the merge can have cleared it. A comment with no
+        # time cannot be shown to be before it, so it does not count.
+        comments = [c for c in comments if c.get("created_at") and c["created_at"] <= merged_at]
+        then, then_pinned, _ = classify(comments, head)
+        if not (then == "CLEAN" and then_pinned):
+            pinned_clean = False
+            status = "%s at the merge, CLEAN only after it" % then
     if not pinned_clean:
         if not merged_at:
             if not reasons:
@@ -281,8 +334,7 @@ def audit_pr(gh, repo, n, grader):
     if pinned_clean:
         clean = newest_clean_at(comments, head)
         clean_at = clean.get("created_at") or ""
-        line1 = (clean.get("body") or "").splitlines()[0] if clean.get("body") else ""
-        pending_ok = bool(PENDING_CI.search(line1))
+        pending_ok = bool(PENDING_CI.search(first_line(clean.get("body"))))
     # Each check is judged by the run in force at the moment that matters: at
     # the CLEAN, and at the merge. A rerun after either does not change it.
     before_clean, green_at_merge, green_now, running_now = 0, 0, 0, 0
@@ -330,6 +382,19 @@ def audit_pr(gh, repo, n, grader):
     return "OK", ["CLEAN at head, %d check(s) green before it" % len(checks)] + notes, head
 
 
+def bad_since(text):
+    """Why --merged-since cannot be used, or None. GitHub may answer a bad date with an empty list."""
+    try:
+        day = datetime.datetime.strptime(text, "%Y-%m-%d").date()
+    except ValueError:
+        day = None
+    if day is None or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        return "--merged-since must be a real date, YYYY-MM-DD"
+    if day > datetime.datetime.now(datetime.timezone.utc).date():
+        return "--merged-since is in the future"
+    return None
+
+
 def main(argv=None, gh=None):
     ap = argparse.ArgumentParser(description="Audit merges and CLEAN verdicts against CI at the exact head (ORD-2408).")
     ap.add_argument("repo")
@@ -344,6 +409,10 @@ def main(argv=None, gh=None):
         return 2
     if bool(a.prs) == bool(a.merged_since):
         print("CANNOT_READ args: give PR numbers or --merged-since, not both or neither")
+        return 2
+    why_not = bad_since(a.merged_since) if a.merged_since else None
+    if why_not:
+        print("CANNOT_READ args: %s" % why_not)
         return 2
     gh = gh or Gh()
     cut = False

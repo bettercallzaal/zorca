@@ -7,7 +7,9 @@ picked for fit (19 of 30 sampled rows fit it). It reads GitHub and reports, per 
 - `MERGED_WITHOUT_CLEAN_AT_HEAD`: merged, and the newest grader verdict is not a
   CLEAN naming the full 40-character merged head (sparkz 533: no CLEAN pinned at
   its merged head; its comment list holds only a vercel[bot] comment, with no
-  reviews and no review comments, read with gh on 2026-12-14).
+  reviews and no review comments, read with gh on 2026-12-14). A CLEAN posted
+  after the merge does not count: the newest verdict at the merge must be a CLEAN
+  too, and the CI times are judged against that one.
 - `SHORT_HEAD_CLEAN`: a CLEAN naming a short head (the morning list of Dec 13:
   11 PRs whose only CLEAN named 8 characters).
 - `CLEAN_ON_NOT_GREEN:<check>`: the run of that check in force when the CLEAN
@@ -39,15 +41,37 @@ With `--merged-since`, when more merged PRs exist than `--limit`, the PRs read
 are still audited, a `CANNOT_READ ... merged PR list cut at --limit N` line is
 printed and the exit is 2. Raise `--limit` to read them all.
 It changes nothing on GitHub. Only comments by the grader login (default
-`bettercallzaal`) count. Verdicts are parsed by `scripts/ready-merge/verdict_parser.py`;
-"Seat evaluator re-verdict" lines are read too, because that parser skips them.
+`bettercallzaal`) count. `--merged-since` must be a real date, YYYY-MM-DD, not in
+the future; anything else exits 2 before GitHub is asked.
 
-A verdict line that cannot be read, such as "**NOT CLEAN**" or "VERDICT: HOLD",
-is not skipped. A seat line must give its verdict right after the colon that
-follows the head, so "**NOT CLEAN**, reason: CLEAN was premature" is unreadable too. If it is the newest verdict, the PR reads "newest verdict
-UNREADABLE" and an earlier CLEAN does not stand: a merged PR is flagged
-`MERGED_WITHOUT_CLEAN_AT_HEAD`, an open one reads OPEN. A readable verdict
-posted after it counts again.
+## The verdict line
+
+Line 1 of a verdict comment must be, whole and exactly, one of:
+
+```
+Seat evaluator verdict (who graded), head <sha>: **CLEAN**
+VERDICT: CLEAN at <sha>
+```
+
+Allowed variants, all taken from real verdicts: "re-verdict", with or without a
+number; "at head" for ", head"; "pending CI green" after CLEAN; `CLEAN.` with a
+full stop and no bold; a known grader in brackets after the `VERDICT:` form.
+NEEDS_WORK goes in the place of CLEAN and may be followed by a reason. Put every
+other note below line 1.
+
+Any other line that opens like a verdict is UNREADABLE: "**NOT CLEAN**",
+"VERDICT: HOLD", "(was: CLEAN): NEEDS_WORK", "**CLEAN** -> retracted", "CLEAN <sha>".
+The script never looks for a verdict inside such a line. If it is the newest
+verdict, an earlier CLEAN does not stand: a merged PR is flagged
+`MERGED_WITHOUT_CLEAN_AT_HEAD`, an open one reads OPEN. A readable verdict posted
+after it counts again.
+
+Real CLEAN lines from before 2026-12-25 that carried a note on line 1 still read:
+their 112 endings are a closed list of hashes, `OLD_CLEAN_ENDS` (hashes, because
+some come from a private repo). Do not add to it.
+
+What is in the first bracket is who graded, and is not read. Which head a verdict
+stands for is still decided by `scripts/ready-merge/verdict_parser.py`.
 
 A head with no CI is noted, not flagged: its suite evidence is in the verdict
 body, which this audit cannot run.
