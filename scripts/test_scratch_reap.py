@@ -349,9 +349,56 @@ class Links(Base):
         self.assertIn("BLOCKED", out)
         self.assertIn("refused by hook", out)
         self.assertLessEqual(len(calls), 2, "must stop at the first refusal")
+        self.assertTrue(os.path.isfile(os.path.join(folder, sr.MARKER)), "marker goes last")
         self.assertTrue(os.path.isdir(repo))
         code, out = run("list", "--root", self.root)
         self.assertIn("job1\tended\ton disk", out)
+
+    def test_stopped_removal_is_finished_by_the_next_run(self):
+        folder = self.make()
+        repo = self.clean_repo(folder)
+        self.receipt()
+        real_rmdir, seen = os.rmdir, []
+
+        def refuse_git_dir(p, *a, **k):  # let files go, then refuse one folder
+            if os.path.basename(p) == ".git":
+                seen.append(p)
+                raise PermissionError(13, "refused", p)
+            return real_rmdir(p, *a, **k)
+
+        with mock.patch.object(sr.os, "rmdir", refuse_git_dir):
+            code, out = self.end("job1", "--delete")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(os.path.isfile(os.path.join(folder, sr.MARKER)), "marker goes last")
+        self.assertTrue(os.path.isdir(repo))  # half removed: git can no longer read it
+        code, out = run("sweep", "--root", self.root, "--delete")
+        self.assertEqual(code, 0, out)
+        self.assertIn("REMOVED", out)
+        self.assertFalse(os.path.lexists(folder))
+
+    def test_stopped_removal_still_refuses_a_swapped_folder(self):
+        folder = self.make()
+        self.clean_repo(folder)
+        self.receipt()
+        with mock.patch.object(sr, "remove_tree", side_effect=sr.Blocked("refused")):
+            self.assertEqual(self.end("job1", "--delete")[0], 2)
+        os.rename(folder, folder + "-moved")
+        write(os.path.join(folder, "real.txt"))
+        self.assertKept(folder, *self.end("job1", "--delete"), "file id differs")
+
+    def test_paths_longer_than_260_characters(self):
+        folder = self.make("job1", "--scratch", "store")
+        self.clean_repo(folder)
+        self.receipt()
+        deep = sr.lp(os.path.join(folder, "store", *["d" * 50] * 6))
+        os.makedirs(deep)
+        with open(os.path.join(deep, "f.txt"), "w", encoding="utf-8") as f:
+            f.write("x")
+        self.assertGreater(len(deep), 300)
+        code, out = self.end("job1", "--delete")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.lexists(folder))
 
 
 class CrashSweep(Base):

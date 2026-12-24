@@ -34,7 +34,12 @@ as a failed check, so a broken read is never taken for clean.
 
 The remover never goes through a link or junction: it removes the link itself
 and leaves what the link points to. If the system refuses a delete it stops at
-once, prints BLOCKED with the exact message, and tries no other way.
+once, prints BLOCKED with the exact message, and tries no other way. Before the
+first delete it writes "removing" in its list and it removes its marker last,
+so a removal that was stopped half way can be finished by the next `end` or
+`sweep`: the folder is still provably mine, and the saved and pushed checks
+already passed before anything was touched. Windows paths longer than 260
+characters (pnpm makes them) are handled.
 
 Usage:
   scratch-reap make  --root ROOT --job JOB [--scratch NAME ...]
@@ -77,6 +82,17 @@ class Blocked(Exception):
 
 def norm(p):
     return os.path.normcase(os.path.realpath(p))
+
+
+def lp(path):
+    """Windows only: the long form of a path, so paths over 260 characters work."""
+    if os.name != "nt" or path.startswith("\\\\?\\"):
+        return path
+    return "\\\\?\\" + os.path.abspath(path)
+
+
+def show(path):
+    return path[4:] if path.startswith("\\\\?\\") else path
 
 
 def is_link(path):
@@ -130,9 +146,11 @@ def read_ledger(root):
         except (ValueError, KeyError, TypeError):
             continue
         if kind == "made":
-            jobs[job] = {"made": ev, "ended": False, "removed": False}
+            jobs[job] = {"made": ev, "ended": False, "removed": False, "removing": False}
         elif job in jobs and kind == "ended":
             jobs[job]["ended"] = True
+        elif job in jobs and kind == "removing":
+            jobs[job]["removing"] = True
         elif job in jobs and kind == "removed":
             jobs[job]["removed"] = True
     return jobs
@@ -220,6 +238,7 @@ def owned(root, job, entry):
 
 def scan(folder, throwaway):
     """Walk without following links. Returns (repos, loose_files, links_out, newest_mtime)."""
+    folder = lp(folder)
     real_top = norm(folder)
     repos, loose, links_out = [], [], []
     newest = os.lstat(folder).st_mtime
@@ -229,10 +248,10 @@ def scan(folder, throwaway):
         try:
             entries = list(os.scandir(d))
         except OSError as e:
-            loose.append("%s (unreadable: %s)" % (d, e))
+            loose.append("%s (unreadable: %s)" % (show(d), e))
             return
         if not in_repo and not in_throwaway and any(e.name == ".git" for e in entries):
-            repos.append(d)
+            repos.append(show(d))
             in_repo = True
         for e in entries:
             p = e.path
@@ -242,13 +261,13 @@ def scan(folder, throwaway):
                 pass
             if is_link(p):
                 if not inside(norm(p), real_top):
-                    links_out.append(p)
+                    links_out.append(show(p))
                 continue
             if e.is_dir(follow_symlinks=False):
                 walk(p, in_repo, in_throwaway or (not in_repo and e.name in throwaway))
             elif not in_repo and not in_throwaway:
                 if not (d == folder and e.name == MARKER):
-                    loose.append(p)
+                    loose.append(show(p))
 
     walk(folder, False, False)
     return repos, loose, links_out, newest
@@ -260,14 +279,14 @@ def repo_problems(repo, top_real, online):
     ok, common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if not ok:
         return ["%s: git could not read it" % repo]
-    if not inside(norm(common.strip()), top_real):
+    if not inside(norm(lp(common.strip())), top_real):
         return ["%s: is a git worktree of a repo outside this folder; "
                 "use `git worktree remove` for it" % repo]
     ok, out = git(repo, "worktree", "list", "--porcelain")
     if not ok:
         return ["%s: git worktree list failed" % repo]
     for line in out.splitlines():
-        if line.startswith("worktree ") and not inside(norm(line[9:]), top_real):
+        if line.startswith("worktree ") and not inside(norm(lp(line[9:])), top_real):
             why.append("%s: has a worktree outside this folder: %s" % (repo, line[9:]))
     ok, out = git(repo, "status", "--porcelain", "--untracked-files=all")
     if not ok:
@@ -326,6 +345,11 @@ def reasons_to_keep(root, job, entry, online, extra_scratch):
         return why  # not mine: look no further and touch nothing
     folder = os.path.join(root, job)
     throwaway = THROWAWAY | set(entry["made"].get("scratch") or []) | set(extra_scratch or [])
+    if entry.get("removing"):
+        # Every check passed before the first delete; the folder is now half removed
+        # by me. Only make sure nothing in what is left points out of it.
+        return ["link or junction points outside the folder: %s" % p
+                for p in scan(folder, throwaway)[2][:MAX_LISTED]]
     if os.path.lexists(os.path.join(folder, KEEP_FILE)):
         why.append("marked to keep (a KEEP file is in it)")
     repos, loose, links_out, _ = scan(folder, throwaway)
@@ -334,7 +358,7 @@ def reasons_to_keep(root, job, entry, online, extra_scratch):
     if loose:
         why.append("%d loose file(s) not in any git repo: %s" % (
             len(loose), "; ".join(loose[:MAX_LISTED])))
-    top_real = norm(folder)
+    top_real = norm(lp(folder))
     for repo in repos:
         why.extend(repo_problems(repo, top_real, online))
     rec = receipt_path(root, job)
@@ -377,8 +401,18 @@ def remove_tree(folder):
             os.chmod(p, stat.S_IWRITE)  # git marks its object files read-only
             os.unlink(p)
 
+    folder = lp(folder)
     try:
-        rm(folder)
+        if is_link(folder) or not os.path.isdir(folder):
+            rm(folder)
+            return
+        marker = os.path.join(folder, MARKER)
+        for e in list(os.scandir(folder)):
+            if e.name != MARKER:
+                rm(e.path)
+        if os.path.lexists(marker):
+            rm(marker)  # last, so a stopped removal is still provably mine
+        os.rmdir(folder)
     except OSError as e:
         raise Blocked(str(e))
 
@@ -397,6 +431,8 @@ def handle(root, job, entry, delete, online, scratch):
     if not delete:
         print("WOULD-REMOVE %s (dry run; add --delete)" % folder)
         return 0
+    if not entry.get("removing"):
+        append_line(ledger_path(root), {"ev": "removing", "job": job, "at": int(time.time())})
     try:
         remove_tree(folder)
     except Blocked as e:
