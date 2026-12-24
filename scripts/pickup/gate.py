@@ -11,8 +11,11 @@ Files in --state:
   OFF        present means off. Written by watch.py, or by hand. Never removed here.
   sign.json  watch.py's fresh sign. No fresh sign, no start.
   run.json   the run in flight, written by a launcher. None exists in shadow.
-  gate.json  every order that has already woken, so none wakes twice.
+  gate.json  every order that has already woken, and when, so none wakes twice
+             unless the launcher refused that wake before any start.
   wake.json  the last wake, for watch.py to judge.
+  refused.json  read only. launch.py lists each wake it turned down before a start.
+  started.json  read only. launch.py lists every order it started, or might have.
   shadow.jsonl  one line per check.
   gate.lock   held while one gate runs. A second gate exits 2.
 """
@@ -91,6 +94,34 @@ def is_new(order_id, urgent, woke):
     return order_id not in woke or (urgent and not woke[order_id])
 
 
+def refused_before_start(state_dir, order, last_wake, woke_again_at=None):
+    """True when the launcher turned down this order's last wake before any start.
+
+    launch.py lists each wake it refused in refused.json, and every order it started, or
+    might have started, in started.json. An order on the started list never wakes again.
+    watch.py gives the time of the new wake: a start made at or after that wake is in order.
+    Anything unreadable counts as not refused, so the order stays quiet until a person looks.
+    """
+    refused = (read_json(os.path.join(state_dir, "refused.json")) or {}).get("orders")
+    if not isinstance(last_wake, str) or not isinstance(refused, dict):
+        return False
+    if not isinstance(refused.get(order), list) or last_wake not in refused[order]:
+        return False
+    path = os.path.join(state_dir, "started.json")
+    started = read_json(path)
+    if started is None:
+        return not os.path.exists(path)
+    orders = started.get("orders")
+    if not isinstance(orders, dict):
+        return False
+    if order not in orders:
+        return True
+    try:
+        return woke_again_at is not None and parse(orders[order]["at"]) >= parse(woke_again_at)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def pick(orders):
     """Urgent first, then newest created, as scripts/open-rows.sql orders them."""
     return max(orders, key=lambda o: (bool(o["urgent"]), o["created"], o["id"]))["id"]
@@ -164,9 +195,11 @@ def judge(snapshot_path, approved_path, usage_path, state_dir, free_gb, now):
         if state is None and os.path.exists(state_path):
             return ERROR, {"result": "error", "why": "gate state unreadable"}, []
         woke = (state or {}).get("woke", {})
-        if not isinstance(woke, dict):
+        woke_at = (state or {}).get("woke_at", {})
+        if not isinstance(woke, dict) or not isinstance(woke_at, dict):
             return ERROR, {"result": "error", "why": "gate state unreadable"}, []
-        new = [o for o in ready if is_new(o["id"], o["urgent"], woke)]
+        new = [o for o in ready if is_new(o["id"], o["urgent"], woke)
+               or refused_before_start(state_dir, o["id"], woke_at.get(o["id"]))]
         chosen = pick(new) if new else None
         urgent = any(o["urgent"] for o in new if o["id"] == chosen)
     except (KeyError, TypeError):
@@ -178,9 +211,10 @@ def judge(snapshot_path, approved_path, usage_path, state_dir, free_gb, now):
         # Nothing is saved, so the order is picked up once the block clears.
         return SKIP, {"result": "blocked", "would_pick": chosen, "blocked_by": blocked}, []
     woke[chosen] = urgent
+    woke_at[chosen] = now.strftime(ISO)
     wake = {"at": now.strftime(ISO), "order": chosen, "urgent": urgent}
     return WAKE, {"result": "would-start", "order": chosen}, [
-        (os.path.join(state_dir, "wake.json"), wake), (state_path, {"woke": woke})]
+        (os.path.join(state_dir, "wake.json"), wake), (state_path, {"woke": woke, "woke_at": woke_at})]
 
 
 def free_gb_of(path):

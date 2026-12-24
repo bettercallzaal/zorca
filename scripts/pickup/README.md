@@ -60,14 +60,34 @@ what it does on an unclear answer are in the docstring at the top of the file.
 
 - The order's text never reaches a command. The worker gets the id and the link
   in a brief file and reads the order itself.
+- The brief's first step is a check: the page's Order ID is this order and its
+  Status is Open. If not, the worker writes the receipt and stops.
 - The brief forbids merging, publishing, posting, sending, deleting, restarts,
-  settings, money and keys, and tells the worker to write to no Notion row.
+  settings, money and keys, installing anything, starting or messaging another
+  agent or worker, and changing the pickup scripts, the approved list or the
+  state folder (except the receipt). It tells the worker to write to no Notion row.
 - `run.json` and `started.json` are written before Orca is called. An order in
   `started.json` is never started again, by this launcher, for any reason.
+- A refusal or an error before those two files are written starts nothing. The
+  launcher then lists the gate's wake in `refused.json`, and the gate may wake
+  that order again on a later check. One refusal allows one more wake. An order
+  in `started.json` never wakes again, whatever `refused.json` says.
 - The owner's notice (`notify:owner`) is a line in `NOTICE.txt` in the state
   folder. Nothing sends it. Sending it needs a message tool, which is not here.
 - The job limit is three live Orca workers on this machine, counted from
   `orca orchestration worker-list`. If the count cannot be read, no start.
+  The list must say it covers every Run (`scope.source` is `all`). From a
+  terminal with a Run bound it counts that Run only, and the launcher refuses.
+  So run it from a terminal with no Run bound.
+- A real start from the command line needs `--worktree` naming a checkout nobody
+  is using, such as `name:pickup-test`. `current` is the caller's own checkout,
+  where the worker would switch branches, and is refused with `--test-start`.
+
+## One state folder, kept
+
+"Already started once" is remembered only in the state folder. Use one fixed
+folder outside the repo and keep it. A second state folder forgets every earlier
+start, so the same order can be started again from it.
 
 `snap.json`: `{"read_at": "2026-01-01T12:00:00Z", "switch": "on", "orders": [{"id": "ORD-1",
 "status": "Open", "agent": "Desktop coordinator", "machine": "Desktop", "urgent": false,
@@ -80,15 +100,15 @@ what it does on an unclear answer are in the docstring at the top of the file.
 - No real worker has been started by `launch.py`. Every test uses a fake `orca`.
   The shape of the real `worker-start` answer is assumed: `ok: true` and a
   `dispatchId`. Anything else is kept as "unknown" and turns the loop off.
-- `--worktree current` works from a terminal inside Orca. From a scheduled job
-  outside Orca it is untested.
+- A start from a scheduled job outside Orca is untested.
 - The hourly session that runs the two queries and saves the results is not
   written. Nothing schedules any of this.
 - The phone switch has no source. The switch file is set by hand.
 - The usage records hold whatever the status line saw. Which account a percent
   belongs to is not checked.
-- An order the gate woke and the launcher then refused does not wake again by
-  itself: the gate remembers it in `gate.json`. A person clears that.
+- A launcher that is killed before it writes `started.json` lists no refusal,
+  so that order does not wake again by itself. A person clears it from
+  `gate.json`. The same holds when `refused.json` or `started.json` cannot be read.
 
 ## Limits
 
@@ -98,16 +118,20 @@ what it does on an unclear answer are in the docstring at the top of the file.
 - The approved list is only safe if the run cannot write it. The gate never
   writes it, but a run under the same user account could. Set file permissions
   before anything is launched.
-- `watch.py` keeps its own list of orders that woke (`woken.json`), so a gate
-  that forgets what it woke is caught.
-- A change is a new order, or one that has become urgent. Editing an order's
-  text, or reopening one that already woke, does not wake again.
+- `watch.py` keeps its own list of orders that woke (`woken.json`, with the
+  times in `woken_at.json`), so a gate that forgets what it woke is caught. It
+  accepts a second wake only when the first is in `refused.json` and no start
+  came before the second.
+- A change is a new order, one that has become urgent, or one whose last wake
+  the launcher refused before any start. Editing an order's text, or reopening
+  one that already woke, does not wake again.
 - A receipt counts only when its `at` field and the file's own time are both
   before the deadline.
 - `watch.py` cannot see a run that finishes on time with poor work. That work
   goes to review as normal.
 - A run past its deadline is counted by `watch.py`. `launch.py` then refuses every
   later start and prints the one `worker-stop` command; it runs it only with
-  `--stop-overdue`.
+  `--stop-overdue`. This check comes before the OFF check, so it still works
+  after an unclear start turned the loop off. It never starts anything.
 - The launcher asks for 15 GB free on C and on D. The gate's own floor on C is
   25 GB, so 25 is what holds on C.

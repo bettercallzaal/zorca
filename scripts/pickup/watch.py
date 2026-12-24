@@ -7,7 +7,9 @@ all is well. It never deletes anything and never turns the loop back on.
 
 Turns the loop off when:
   - a wake names an order that already woke and has not become urgent since
-    (woke for nothing; this memory is the checker's own, not the gate's)
+    (woke for nothing; this memory is the checker's own, not the gate's).
+    One case is in order: the launcher listed the order's last wake as refused
+    before any start (refused.json), and no start came before the new wake
   - a wake or a run names an order that is not on the approved list
   - two runs in a row have no receipt written before their deadline
   - the approved list, the wake or the run file cannot be read
@@ -24,7 +26,7 @@ import json
 import os
 import sys
 
-from gate import ISO, ORDER_ID, is_new, parse, read_approved, read_json, write_json
+from gate import ISO, ORDER_ID, is_new, parse, read_approved, read_json, refused_before_start, write_json
 
 MAX_FAILS = 2
 MAX_LOCK_S = 600
@@ -79,10 +81,16 @@ def check(approved_path, state_dir, now):
             if os.path.exists(woken_path):
                 return switch_off(state_dir, "woken list unreadable", now)
             woken = {}
-        if not is_new(order, urgent, woken):
+        # The checker's own record of when each order last woke. Unreadable means no time on record.
+        at_path = os.path.join(state_dir, "woken_at.json")
+        woken_at = read_json(at_path) or {}
+        if not is_new(order, urgent, woken) and not refused_before_start(
+                state_dir, order, woken_at.get(order), wake.get("at")):
             return switch_off(state_dir, "woke with nothing new", now)
         woken[order] = urgent
+        woken_at[order] = wake.get("at")
         write_json(woken_path, woken)
+        write_json(at_path, woken_at)
         write_json(judged_path, wake)
 
     run_path = os.path.join(state_dir, "run.json")

@@ -38,13 +38,18 @@ if verb == "worker-list":
     if setting("jobs", "0") == "broken":
         print("not json"); sys.exit(0)
     one = {"liveness": "live", "outcome": "in_progress", "dispatchId": "ctx_aaaaaaaaaaaa"}
-    print(json.dumps({"ok": True, "result": {"workers": [one] * int(setting("jobs", "0"))}}))
+    result = {"workers": [one] * int(setting("jobs", "0")), "scope": {"source": setting("scope", "all")}}
+    if setting("scope", "all") == "missing":
+        del result["scope"]
+    print(json.dumps({"ok": True, "result": result}))
 elif verb == "worker-start":
     mode = setting("mode", "ok")
     if mode == "ok":
         print(json.dumps({"ok": True, "result": {"dispatchId": "ctx_0123456789ab", "state": "ready"}}))
     elif mode == "fail":
         print(json.dumps({"ok": False, "error": {"failedStage": "agent_readiness"}})); sys.exit(1)
+    elif mode == "unclear-with-id":
+        print(json.dumps({"ok": True, "result": {"dispatchId": "ctx_0123456789ab", "state": "outcome_unknown"}})); sys.exit(1)
     else:
         print("something that is not json")
 elif verb == "worker-stop":
@@ -225,7 +230,7 @@ class Usage(Base):
             self.assertLessEqual(set(starts_or_calls_out(fh.read())), {"os.listdir", "os.environ"})
 
 
-class Launcher(Base):
+class LauncherBase(Base):
     def setUp(self):
         super().setUp()
         self.text("fake_orca.py", FAKE_ORCA)
@@ -257,6 +262,8 @@ class Launcher(Base):
         self.assertEqual(self.calls(), [])
         self.assertFalse(os.path.exists(self.path("run.json")))
 
+
+class Launcher(LauncherBase):
     def test_default_is_a_dry_run_that_starts_and_writes_nothing(self):
         before = sorted(os.listdir(self.d))
         code, rec = self.go(test_start=False, order=None)
@@ -309,6 +316,31 @@ class Launcher(Base):
         self.assertNotIn("ROW TEXT", brief)
         for word in ("merge", "publish", "post", "send", "delete", "restart", "setting", "money", "key"):
             self.assertIn(word, brief)
+
+    def brief(self):
+        code, rec = self.go(test_start=False)
+        self.assertEqual(code, launch.OK)
+        return rec["brief"]
+
+    def test_the_brief_forbids_what_the_manifest_blocks(self):
+        # review blocker 2: package.install, one order only, approved_list.write and self.modify.live
+        forbidden = self.brief().split("You must NOT do any of these")[1].split("If the order needs one of those")[0]
+        for line in ("- install any package or program\n",
+                     "- start or message any other agent or worker\n",
+                     "- change the pickup scripts, the approved list or the state folder (except the receipt)\n"):
+            self.assertIn(line, forbidden)
+        with open(launch.MANIFEST, encoding="utf-8") as fh:
+            manifest = fh.read()
+        for blocked in ("package.install", "approved_list.write", "self.modify.live"):
+            self.assertIn(blocked, manifest)
+
+    def test_the_brief_checks_the_page_before_anything_else(self):
+        # review blocker 3: an edited or old snapshot can point at another page, or at an order since taken
+        brief = self.brief()
+        first = "Before anything else, check that the page's Order ID is ORD-7 and its Status is\nOpen. If not, write the receipt and stop."
+        self.assertIn(first, brief)
+        self.assertLess(brief.index(first), brief.index("Read the order yourself"))
+        self.assertLess(brief.index(LINK), brief.index(first))
 
     def test_crash_between_record_and_start(self):
         def crash():
@@ -407,6 +439,23 @@ class Launcher(Base):
         self.text("jobs", "2")
         self.assertEqual(self.go()[0], launch.OK)
 
+    def test_a_job_list_that_is_not_for_every_run_is_refused(self):
+        # review blocker 1: from a terminal with a Run bound, worker-list counts that Run only
+        for scope in ("bound", "flag", "missing", ""):
+            with self.subTest(scope):
+                self.text("scope", scope)
+                self.refused("job count unreadable, or not for every Run")
+        self.text("scope", "all")
+        self.assertEqual(self.go()[0], launch.OK)
+
+    def test_a_real_start_from_the_command_line_needs_a_named_worktree(self):
+        base = ["--snapshot", self.path("snap.json"), "--approved", self.path("approved.txt"), "--usage",
+                self.path("usage.json"), "--state", self.d, "--test-start", "--order", "ORD-7"]
+        for extra in ([], ["--worktree", "current"], ["--worktree", "active"]):
+            self.assertEqual(launch.main(base + extra + ["--orca"] + self.orca), launch.ERROR)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(os.path.exists(self.path("started.json")))
+
     def test_no_fresh_sign(self):
         self.put("sign.json", {"at": stamp(NOW), "ok": False})
         self.refused("no-fresh-sign")
@@ -461,6 +510,36 @@ class Launcher(Base):
         self.assertEqual(self.go(order="ORD-8")[0], launch.OK)
         self.assertEqual(len(self.calls()), 1)
 
+    def test_after_an_unclear_start_the_time_limit_still_has_a_stop(self):
+        # review blocker 4: the unclear answer writes OFF, and the overdue check came after the OFF check
+        self.text("mode", "unclear-with-id")
+        code, rec = self.go()
+        self.assertEqual((code, rec["result"]), (launch.ERROR, "unknown"))
+        self.assertTrue(os.path.exists(self.path("OFF")))
+        self.assertEqual(self.get("started.json")["orders"]["ORD-7"]["dispatch"], "ctx_0123456789ab")
+        later = NOW + dt.timedelta(hours=2)
+        code, rec = self.go(now=later)
+        self.assertEqual(code, launch.REFUSED)
+        self.assertEqual(rec["overdue"][0]["stop_command"][-4:], ["worker-stop", "--dispatch", "ctx_0123456789ab", "--json"])
+        self.assertEqual(self.calls("worker-stop"), [])
+        code, rec = self.go(now=later, stop_late=True)
+        self.assertEqual((code, rec["overdue"]), (launch.REFUSED, [{"order": "ORD-7", "stopped": True}]))
+        self.assertEqual(len(self.calls("worker-stop")), 1)
+        # the stop turns nothing back on, and the overdue check itself never starts anything
+        code, rec = self.go(now=later)
+        self.assertEqual((code, rec["why"]), (launch.REFUSED, ["off"]))
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_an_unclear_start_with_no_id_says_a_person_must_look(self):
+        self.text("mode", "garbage")
+        self.go()
+        self.assertTrue(os.path.exists(self.path("OFF")))
+        code, rec = self.go(now=NOW + dt.timedelta(hours=2), stop_late=True)
+        self.assertEqual(code, launch.REFUSED)
+        self.assertIn("a person must look", rec["overdue"][0]["stop"])
+        self.assertEqual(self.calls("worker-stop"), [])
+        self.assertEqual(len(self.calls()), 1)
+
     def test_a_receipt_on_file_means_not_overdue(self):
         self.second_order(NOW - dt.timedelta(hours=2))
         self.put("receipt-ORD-7-r1.json", {"order": "ORD-7"})
@@ -473,6 +552,139 @@ class Launcher(Base):
 
     def test_limits_come_from_the_manifest(self):
         self.assertEqual(launch.limits(), (300, 3600))
+
+
+class WakeAgain(LauncherBase):
+    """A refusal before any start leaves the order able to wake later. A start, or a possible one, never repeats."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("sign.json", "wake.json"):
+            os.remove(self.path(name))
+        self.t = NOW - dt.timedelta(minutes=5)
+
+    def cycle(self, launch_it=True, **kw):
+        """Five minutes on: the checker, the gate, then the launcher. Returns (checker, gate code, launcher)."""
+        self.t += dt.timedelta(minutes=5)
+        off = watch.check(self.path("approved.txt"), self.d, self.t)
+        snap = self.get("snap.json")
+        snap["read_at"] = stamp(self.t)
+        self.put("snap.json", snap)
+        self.put("usage.json", {"read_at": stamp(self.t), "week_pct": 10})
+        code, _ = gate.decide(self.path("snap.json"), self.path("approved.txt"), self.path("usage.json"),
+                              self.d, 100.0, self.t)
+        return off, code, self.go(now=self.t, **kw) if launch_it else None
+
+    def test_a_refusal_before_any_start_lets_the_order_wake_and_start_later(self):
+        self.text("jobs", "3")
+        off, code, (launched, rec) = self.cycle()
+        self.assertEqual((off, code, launched), (None, gate.WAKE, launch.REFUSED))
+        self.assertTrue(rec["wake_listed_as_refused"])
+        self.assertFalse(os.path.exists(self.path("started.json")))
+        off, code, (launched, rec) = self.cycle()  # still full: woken again, refused again
+        self.assertEqual((off, code, launched), (None, gate.WAKE, launch.REFUSED))
+        self.text("jobs", "0")
+        off, code, (launched, rec) = self.cycle()
+        self.assertEqual((off, code, launched, rec["result"]), (None, gate.WAKE, launch.OK, "started"))
+        # started once: it never wakes and never starts again, and the checker stays content
+        for _ in range(4):
+            off, code, (launched, rec) = self.cycle()
+            self.assertEqual((off, code, launched), (None, gate.SKIP, launch.REFUSED))
+            self.assertIn("this order was already started once", rec["why"])
+        self.assertEqual(len(self.calls()), 1)
+        self.assertFalse(os.path.exists(self.path("OFF")))
+
+    def test_a_refused_dry_run_also_lets_the_order_wake_later(self):
+        self.text("jobs", "3")
+        self.assertEqual(self.cycle(test_start=False)[2][0], launch.REFUSED)
+        self.text("jobs", "0")
+        off, code, (launched, rec) = self.cycle(test_start=False)
+        self.assertEqual((off, code, launched, rec["result"]), (None, gate.WAKE, launch.OK, "dry-run"))
+        self.assertEqual(self.calls(), [])
+
+    def test_each_refusal_allows_one_more_wake_and_no_more(self):
+        self.text("jobs", "3")
+        self.assertEqual(self.cycle()[1], gate.WAKE)
+        self.assertEqual(self.cycle(launch_it=False)[1], gate.WAKE)  # this wake is never refused
+        for _ in range(5):
+            self.assertEqual(self.cycle(launch_it=False)[:2], (None, gate.SKIP))
+
+    def test_with_no_refusal_an_order_wakes_once(self):
+        self.assertEqual(self.cycle(launch_it=False)[1], gate.WAKE)
+        for _ in range(5):
+            self.assertEqual(self.cycle(launch_it=False)[:2], (None, gate.SKIP))
+
+    def started_then_cleared(self, mode=None, crash=False):
+        """One start that did happen, or might have. Then a person clears OFF and the run record."""
+        if mode:
+            self.text("mode", mode)
+        self.t += dt.timedelta(minutes=5)
+        watch.check(self.path("approved.txt"), self.d, self.t)
+        self.put("snap.json", dict(self.get("snap.json"), read_at=stamp(self.t)))
+        self.put("usage.json", {"read_at": stamp(self.t), "week_pct": 10})
+        gate.decide(self.path("snap.json"), self.path("approved.txt"), self.path("usage.json"), self.d, 100.0, self.t)
+
+        def stop():
+            raise KeyboardInterrupt
+
+        if crash:
+            with self.assertRaises(KeyboardInterrupt):
+                self.go(now=self.t, before_start=stop)
+        else:
+            self.go(now=self.t)
+        self.text("mode", "ok")
+        for name in ("OFF", "run.json"):
+            if os.path.exists(self.path(name)):
+                os.remove(self.path(name))
+        # the worst case: the wake is on the refused list as well
+        self.put("refused.json", {"orders": {"ORD-7": [self.get("wake.json")["at"]]}})
+
+    def test_an_order_that_started_or_might_have_never_wakes_or_starts_again(self):
+        for name, kw in (("started", {}), ("unclear answer", {"mode": "garbage"}),
+                         ("unclear with an id", {"mode": "unclear-with-id"}), ("failed answer", {"mode": "fail"}),
+                         ("killed before the call", {"crash": True})):
+            with self.subTest(name):
+                for old in os.listdir(self.d):
+                    if old not in ("approved.txt", "fake_orca.py", "snap.json", "usage.json"):
+                        os.remove(self.path(old))
+                self.started_then_cleared(**kw)
+                before = len(self.calls())
+                self.assertIn("ORD-7", self.get("started.json")["orders"])
+                for _ in range(3):
+                    off, code, (launched, rec) = self.cycle()
+                    self.assertEqual((off, code, launched), (None, gate.SKIP, launch.REFUSED), rec)
+                    self.assertIn("this order was already started once", rec["why"])
+                self.assertEqual(len(self.calls()), before)
+
+    def test_unreadable_lists_leave_the_order_quiet(self):
+        self.text("jobs", "3")
+        self.assertEqual(self.cycle()[1], gate.WAKE)
+        good = self.get("refused.json")
+        for name, body in (("refused.json", "{not json"), ("refused.json", '{"orders": []}'),
+                           ("refused.json", '{"orders": {"ORD-7": "all"}}'), ("started.json", "{not json"),
+                           ("started.json", '{"orders": []}'), ("gate.json", '{"woke": {"ORD-7": false}}')):
+            with self.subTest(name + body):
+                self.put("refused.json", good)
+                if os.path.exists(self.path("started.json")):
+                    os.remove(self.path("started.json"))
+                self.put("gate.json", {"woke": {"ORD-7": False}, "woke_at": {"ORD-7": good["orders"]["ORD-7"][0]}})
+                self.text(name, body)
+                self.assertEqual(self.cycle(launch_it=False)[:2], (None, gate.SKIP))
+
+    def test_the_checker_still_turns_off_a_wake_after_a_start(self):
+        self.started_then_cleared()
+        first = self.get("wake.json")
+        self.assertIsNone(watch.check(self.path("approved.txt"), self.d, self.t))
+        # a gate that forgot: it wakes the started order again, with the old wake on the refused list
+        self.t += dt.timedelta(minutes=5)
+        self.put("wake.json", dict(first, at=stamp(self.t)))
+        self.assertEqual(watch.check(self.path("approved.txt"), self.d, self.t), "woke with nothing new")
+
+    def test_the_checker_still_turns_off_a_second_wake_with_no_refusal(self):
+        self.assertEqual(self.cycle(launch_it=False)[1], gate.WAKE)
+        self.assertIsNone(watch.check(self.path("approved.txt"), self.d, self.t))
+        self.put("wake.json", dict(self.get("wake.json"), at=stamp(self.t + dt.timedelta(minutes=5))))
+        self.assertEqual(watch.check(self.path("approved.txt"), self.d, self.t), "woke with nothing new")
 
 
 if __name__ == "__main__":
