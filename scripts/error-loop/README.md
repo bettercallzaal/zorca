@@ -20,6 +20,8 @@ nothing:
 1. `python -B runner.py queries` prints the fixed read-only calls.
 2. The session makes each call and saves the raw answer as a file.
 3. `python -B runner.py run --answers DIR --state DIR` reads the files and prints the results.
+   The first run ever adds `--first-run`. With no history and no `--first-run` it
+   prints `CANNOT RUN`, so a lost history is never taken for a first run.
 4. The session writes back the lines under `WRITE BACK`, exactly as printed.
 
 Each SQL answer carries its own read time and its own count, both made by Notion
@@ -34,25 +36,49 @@ a count that is not a whole number, has fewer rows than the count says, repeats
 a row, or has other columns. Test 4 is NOT READ when Orca does not answer or its
 list is cut short. Test 3 is NOT READ when a listed page is not in the answer.
 
-## The rules (all in `step()` in `runner.py`)
+## The rules (in `step()` and `run()` in `runner.py`)
 
-- The first FAIL prints one `ORDER-NOTE` line for the order that owns the error.
-- Still failing 24 hours later prints one `ZAAL` line, once.
-- Solved needs two passes at least 20 hours apart with no FAIL between. The
-  runner then says the row can be marked Enforced. It marks nothing itself.
-- A FAIL after a pass reopens it and prints the note again.
-- NOT READ never counts as a pass or a fail. A test NOT READ for 2 hours prints one `ZAAL` line.
+- A FAIL prints one `ORDER-NOTE` line for the order that owns the error. An order
+  gets at most one note a day; a note that is held is printed when the day is
+  over, if the test still fails. The note does not tick Urgent.
+- Still failing 24 hours later is told to Zaal once. A run prints at most one
+  `ZAAL` line, and it lists every test still failing after 24 hours.
+- Solved needs passes 24 hours apart with no FAIL between and a pass read in most
+  of the hours between. The runner then says the row can be marked Enforced. It
+  marks nothing itself.
+- A FAIL after a pass reopens it and the note is due again.
+- NOT READ never counts as a pass or a fail. A test NOT READ for 2 hours is told in the `ZAAL` line.
+- A test marked `number_only` in `tests.json` (test 5 today) reports its number
+  and gets no order note and no place in the 24 hour list.
 - An error at level 5 or higher that is not closed and has no test prints
-  `FAILING: no test` every run. The note for its row is written once, five rows a run at most.
+  `FAILING: no test` every run. On the first day none is written back: the rows
+  are listed for the lead. After that the note for a row is written once, five
+  rows a run at most.
 - `CANARY` is the recurring made-up test. It must FAIL every hour. If it passes or
   is NOT READ, the runner prints "the loop is down".
 - If the run before this one is more than 2 hours old, the runner prints "the loop is down".
+- A history line that cannot be read: nothing is called SOLVED on that run, every
+  pass clock starts again, and Zaal is told once.
+- Two runs cannot overlap: a run holds `run.lock` in the state folder. A lock
+  older than 30 minutes was left by a run that died and is taken over.
 
 The state folder holds one file, `history.jsonl`, one line per test per run. Every
 rule is worked out by reading it from the top. It must be outside any git repo;
 the runner refuses a folder inside one. It holds test ids, numbers, times and
 error row ids, and no order title or row text. The answers folder does hold raw
-row text, so keep it outside the repo too.
+row text, so keep it outside the repo too. Use full paths for both folders:
+Windows PowerShell does not expand `~`.
+
+## What each test reads
+
+- Test 1: Urgent orders that are Open for over an hour with no dated line from
+  the last hour, or Claimed or Doing with no edit for 24 hours. A dated line is
+  a time like `2026-12-24T16:14` or like `11:14 AM ET Thu Dec 24`. A line the
+  loop wrote itself is not counted as somebody being on the order. Rows marked
+  standing are left out.
+- Test 2: a link needs `://`. The bare word http, as in "HTTP 200", is not one.
+- Test 5: only the newest dated line of the Result, taken from its first and
+  last line. A number only.
 
 ## Noticing "no result for 2 hours" from outside the loop
 
@@ -61,7 +87,8 @@ A loop that has stopped cannot report itself. So:
     python -B runner.py watchdog --state DIR
 
 reads only `history.jsonl`. It exits 0 when the newest run is under 2 hours old
-and the made-up test failed in it. If not, it prints "the loop is down" and exits 2.
+and the made-up test failed in it. If not, or if the newest run is dated in the
+future, it prints "the loop is down" and exits 2.
 
 What already runs on the Desktop is the Windows scheduled task `ZAO-Task-Alert`.
 Every hour it reads Task Scheduler for every task named `ZAO-*`, and tells Zaal
@@ -77,15 +104,20 @@ search finds today. The list is in `tests.json` under `T3`, for Zaal to correct:
 
 - Fleet status (live): https://app.notion.com/p/434074f5adac8160a2a9cf76adf6d0e7
 - IMan Desk (live mirror): https://app.notion.com/p/c66074f5adac83da9be0015b84ffa8c8
-- Desktop watch, Tue Dec 22 (live): https://app.notion.com/p/43e074f5adac81b6a878c79358b2524c
+
+A dated day page, one with a day such as "Tue Dec 22" in its name, is left out:
+it is not meant to change after its day. "Desktop watch, Tue Dec 22 (live)" is
+under `left_out` for that reason.
 
 ## Test 4 and Orca
 
 Test 4 runs `orca terminal list --json` and `orca worktree list --json` on the
 machine it runs on. Both only read. A tab or lane name must start with the name
-of this machine and a colon (`Desktop:` or `Mac:`). Lane names that start with a
-number in brackets are left alone for now, as the naming rule says, and archived
-lanes are not counted.
+of this machine as its first word, with or without a colon (`Desktop: lead` and
+`Desktop coordinator` both pass). Lane names that start with a number in brackets
+are left alone for now, as the naming rule says. Archived lanes are not counted,
+and neither are tabs with the name Orca gives its own workers (`worker-task_` and
+an id).
 
 ## Run the unit tests
 
