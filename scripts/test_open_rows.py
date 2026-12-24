@@ -16,7 +16,7 @@ TABLE = "collection://41f074f5-adac-813b-98fe-000b6b8e7180"
 AGENT = "Desktop coordinator"
 
 
-def run_query(rows):
+def run_all(rows):
     """rows: (id, status, urgent, created_hours_ago, edited_hours_ago, agent)."""
     db = sqlite3.connect(":memory:")
     db.execute('CREATE TABLE "%s" ("Order ID" INTEGER, "Order" TEXT, "Status" TEXT, "Urgent" TEXT, '
@@ -27,7 +27,15 @@ def run_query(rows):
                     "-%d hours" % created, "-%d hours" % edited, "u%d" % oid))
     with open(os.path.join(HERE, "open-rows.sql"), encoding="utf-8") as f:
         sql = f.read()
-    return [(r[0], r[5]) for r in db.execute(sql, (AGENT,))]
+    return list(db.execute(sql, (AGENT,)))
+
+
+def run_query(rows):
+    return [(r[0], r[5]) for r in run_all(rows)]
+
+
+def totals(rows):
+    return [r[6] for r in run_all(rows)]
 
 
 class OpenRows(unittest.TestCase):
@@ -72,6 +80,11 @@ class OpenRows(unittest.TestCase):
         got = run_query([(i, "Open", False, 100 + i, 100 + i, AGENT) for i in range(30)])
         self.assertEqual(len(got), 20)
         self.assertEqual(got[0], (29, "BACKLOG"))
+
+    def test_total_says_when_the_list_is_cut(self):
+        # ORD-2234: 20 rows come back, and each one carries the real count, so 20 is never read as all.
+        self.assertEqual(totals([(i, "Open", False, 100 + i, 100 + i, AGENT) for i in range(30)]), [30] * 20)
+        self.assertEqual(totals([(1, "Open", False, 5, 5, AGENT), (2, "Done", False, 5, 5, AGENT)]), [1])
 
     def test_columns_are_the_verified_ones(self):
         with open(os.path.join(HERE, "open-rows.sql"), encoding="utf-8") as f:
