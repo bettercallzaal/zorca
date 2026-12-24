@@ -8,8 +8,8 @@ picked for fit (19 of 30 sampled rows fit it). It reads GitHub and reports, per 
   CLEAN naming the full 40-character merged head (sparkz 533: no CLEAN pinned at
   its merged head; its comment list holds only a vercel[bot] comment, with no
   reviews and no review comments, read with gh on 2026-12-14). A CLEAN posted
-  after the merge does not count: the newest verdict at the merge must be a CLEAN
-  too, and the CI times are judged against that one.
+  or edited after the merge does not count: the newest verdict at the merge must
+  be a CLEAN too, and the CI times are judged against that one.
 - `SHORT_HEAD_CLEAN`: a CLEAN naming a short head (the morning list of Dec 13:
   11 PRs whose only CLEAN named 8 characters).
 - `CLEAN_ON_NOT_GREEN:<check>`: the run of that check in force when the CLEAN
@@ -29,7 +29,16 @@ green now, R still running".
 Each check is judged by its run history at the head (check runs with
 `filter=all`, and the full commit statuses list, both paginated): the run in
 force at a moment is the last one completed at or before it. A rerun that ends
-after the CLEAN or the merge does not change the result.
+after the CLEAN or the merge does not change the result. A check is its name plus
+its check suite; a commit status is a check of its own. Two that share a name do
+not cover each other: red on one flags even when the other is green. A new workflow
+run at the same head is a new suite, so it does not clear a red run of the first
+one; re-running the red run does.
+
+A comment's time is the later of `created_at` and `updated_at`. A verdict that was
+edited after the merge counts as UNREADABLE at the merge, because what it said then
+is not known; so a real CLEAN edited after the merge flags. Verdicts are read in
+the order they were posted, not the order they were edited.
 
 ```
 scripts/verdict-audit/verdict-audit OWNER/REPO N [N ...]
@@ -37,6 +46,10 @@ scripts/verdict-audit/verdict-audit OWNER/REPO --merged-since 2026-12-01 [--limi
 ```
 
 Exit 0 no flag, 1 a flag, 2 a read failed (a partial audit is never "clean").
+Exit 0 is not a pass on its own: an open PR with no CLEAN at its head prints OPEN
+and exits 0. To use this as a gate before a merge, require exit 0 and a row that
+reads `OK`. A "pending CI" CLEAN on an open PR reads `OK` with checks still running,
+so for that row also require "0 still running" and all of them green now.
 With `--merged-since`, when more merged PRs exist than `--limit`, the PRs read
 are still audited, a `CANNOT_READ ... merged PR list cut at --limit N` line is
 printed and the exit is 2. Raise `--limit` to read them all.
@@ -66,9 +79,8 @@ verdict, an earlier CLEAN does not stand: a merged PR is flagged
 `MERGED_WITHOUT_CLEAN_AT_HEAD`, an open one reads OPEN. A readable verdict posted
 after it counts again.
 
-Real CLEAN lines from before 2026-12-25 that carried a note on line 1 still read:
-their 112 endings are a closed list of hashes, `OLD_CLEAN_ENDS` (hashes, because
-some come from a private repo). Do not add to it.
+Older CLEAN lines that carry a note on line 1 read UNREADABLE too. There is no list
+of exceptions.
 
 What is in the first bracket is who graded, and is not read. Which head a verdict
 stands for is still decided by `scripts/ready-merge/verdict_parser.py`.

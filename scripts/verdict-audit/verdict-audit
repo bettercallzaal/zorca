@@ -23,7 +23,11 @@ Line 1 of a verdict comment must have one exact shape (see parse_line):
 with "re-verdict", "pending CI green" and NEEDS_WORK as the only variants. Any
 other line that opens like a verdict ("**NOT CLEAN**", "**CLEAN** -> retracted",
 "VERDICT: HOLD") is never skipped and never guessed at: as the newest verdict it
-reads UNREADABLE, which is not a CLEAN. Notes belong below line 1.
+reads UNREADABLE, which is not a CLEAN. Notes belong below line 1; an old CLEAN
+with a note on line 1 reads UNREADABLE too.
+
+A comment's time is the later of created_at and updated_at: a comment can be
+edited to say CLEAN, and the edit is when it said so.
 
 One line per PR:
   OK           <why>
@@ -34,8 +38,8 @@ One line per PR:
 Reasons:
   MERGED_WITHOUT_CLEAN_AT_HEAD  merged, and the newest grader verdict, now or at
                                 the merge, is not a CLEAN naming the full
-                                40-character merged head (a CLEAN posted after
-                                the merge does not count)
+                                40-character merged head (a CLEAN posted or
+                                edited after the merge does not count)
   SHORT_HEAD_CLEAN              the newest grader verdict is CLEAN on a short head
   CLEAN_ON_NOT_GREEN:<check>    the run of that check in force at the CLEAN was
                                 not green (pending-CI CLEAN: in force at the merge)
@@ -46,16 +50,18 @@ Reasons:
                                 not green (it went red after a green CLEAN)
 Checks are judged by run history (filter=all plus the statuses list): the run
 in force at a moment is the last one completed at or before it, so a rerun
-after the CLEAN or the merge changes nothing.
+after the CLEAN or the merge changes nothing. Check runs with one name in two
+check suites, and a commit status with that name, are separate checks: green on
+one does not cover red on another.
 A head with no CI at all is noted ("no CI at head"), not flagged: a repo with no
 runner has its suite evidenced in the verdict body, which this audit cannot run.
 
 Exit codes: 0 no flag, 1 at least one FLAG, 2 at least one CANNOT_READ
-(a partial audit is never reported as clean).
+(a partial audit is never reported as clean). Exit 0 is not a pass on its own: an
+OPEN row exits 0 too. A gate must require exit 0 and a row that reads OK.
 """
 import argparse
 import datetime
-import hashlib
 import importlib.util
 import json
 import os
@@ -97,34 +103,6 @@ CLEAN_END = re.compile(r"(?:\*\*(?: pending CI green)?| pending CI green\*\*|(?:
 LEGACY_END = re.compile(
     r"(?: \((?:Codex|Claude Sonnet|Gemini) read-only"
     r"(?:, (?:Mac orchestrator|Grader-Gemini|(?:standing grader )?ORD-\d+))*\))?")
-# Real CLEAN lines posted up to 2026-12-24 that carry a note on line 1: the first 16
-# hex characters of the sha256 of the exact text after the word CLEAN. The list is
-# closed: it keeps old verdicts readable and is not a way to accept new wording.
-OLD_CLEAN_ENDS = frozenset("""
-00230b0a8be3b5b6 03ae3b6e68cab7df 0a2b59fcc9f27e8d 0f50421c55a112f7 11de12ba44e51561
-122f1da5a9219658 145de8caf1f1e546 16c1976cb345cb39 17f8a670d498494a 1b7a25ca6581bd53
-1dca24da5ff3dad0 200ce0cef18c13b5 26b8f90ee0345be6 26dc6fce709df5a0 2a3b4081d2b14619
-2b16d1bb293d66b9 2c0460b4f5cb9ea1 2c2c659d43226fa9 300104482fe45650 30e70a449f5c8754
-3553fe032f0b6758 35e2c44bb7f38fa9 39c178d91e907bc8 3d0a99442ca771b1 40fab38f6ea6c067
-45c3ce904d8eca6a 4716d06d66535686 499f7a761d494d76 4a2d35201f137bd8 4e72b3bcc93ab16b
-52b451918c405558 5546c1aae1338844 58f56ceefa6dc13c 598b8b2a4eec8918 59c56645f08abb07
-59d94366d40ee9f9 59dba67ab30d793f 5d3b38acfce7c306 60754b310efa1ed7 637ecdbe159425c2
-6397791ce52bf0d2 67937ceeb2a3f137 67d5812217146528 6836d7ba03214799 6ae660c6784af532
-6f5510a460cd2799 707065863f7b2829 70b25fc4b5c934cc 7708fedb7b6c8f10 7730cfc8b37c0d2b
-7f0d6a931bf1147f 7f7032afa27bacd0 804dd943d6e2692c 8385ffdd79e916de 8502cbeb586e3f88
-8521167d88ec812e 87720bce47a56323 886098f33383121c 88cf72dcd7ce40ea 8b1db1355a96197b
-8ce8cf1f1ac49064 8e2a69c62b8f49ae 8ea37bb3d495fcf3 8fb5e35363b8031f 914b86af2f52da0c
-9387c0e1d3d2d79e 93be2c7479e95a4d 93ea2654e533e266 98eddedfe0493e98 99cea1230e26c733
-9a81ba75591078e3 9b5c04ad0a028fd1 9d2a68091c0ec019 a1cfd4cb9a3aa4c9 a44d3c250248ca7a
-a5268c81738d356f a57a277ab0eaa584 a73d935a40a69b14 ab16225d0df6d2f6 ae8470e44bb4f5fb
-b18dd0973f0294f2 b58d5de904b71cca b59dee96a90fb162 b71bb46d277d447b b9ad5720e4f5950e
-bbf679b96c2b9334 c319d02531c0019c c39826262f1de4c2 c6d0f26b5edbc035 cb785dba98a78b57
-d2a169a2f9de893c d9fe39084fe99ae4 ded13567642127de df78c17d2ab7fa60 dffc12aba51a7fa0
-e4217c2f033e86e7 e5184fc4b73a3ac2 e90c607f20dc467d e953094e91951365 ec0118837f61be45
-ec52097fcb270d5c eccf36422052e6ff ed651f2eadd49299 ed8dce21e250ab91 ef10df36bd038b33
-f275386ae1ab7e51 f48bac0ed9255474 f5be03a53cc6328f f656aead3e1125a7 f6ba61371a1424f7
-f71a04a3b5834f7b fecee95ff7189845
-""".split())
 # The opening of a verdict line, whatever it goes on to say. A quoted line (">") is not
 # one. The bare words count only in capitals, so "Clean build" is not a verdict.
 VERDICT_SHAPED = re.compile(
@@ -144,7 +122,7 @@ def parse_line(body):
 
     One shape is accepted, whole line, and nothing is searched for inside a line:
     three reviews each found new wording that a looser reader took for a CLEAN.
-    After CLEAN only CLEAN_END (or LEGACY_END) or a listed old ending may follow.
+    After CLEAN only CLEAN_END (or LEGACY_END) may follow.
     After NEEDS_WORK anything may follow, as that can never read as a CLEAN.
     Any other line that opens like a verdict is UNREADABLE, never (None, None): it
     may be a retraction, so the caller must not skip it.
@@ -157,8 +135,7 @@ def parse_line(body):
         m = LEGACY_LINE.fullmatch(line)
         if m:
             word, sha, end, plain = m.group(1), m.group(2), m.group(3), LEGACY_END
-    if m and (word == "NEEDS_WORK" or plain.fullmatch(end)
-              or hashlib.sha256(end.encode("utf-8")).hexdigest()[:16] in OLD_CLEAN_ENDS):
+    if m and (word == "NEEDS_WORK" or plain.fullmatch(end)):
         return word, sha
     if m or VERDICT_SHAPED.match(line):
         return UNREADABLE, None
@@ -249,8 +226,39 @@ def grader_comments(gh, repo, n, grader):
     return out
 
 
+def comment_time(c):
+    """When a comment came to say what it says now: the later of created_at and updated_at.
+
+    None when either is missing, so the time is never guessed.
+    """
+    made, edited = c.get("created_at"), c.get("updated_at")
+    return max(made, edited) if made and edited else None
+
+
+def comments_at(comments, when):
+    """The comments as they can be shown to have stood at `when`.
+
+    One created later is left out. A verdict edited later (or with no time) stands
+    as UNREADABLE: what it said then is not known, and dropping it could let an
+    older CLEAN stand in its place.
+    """
+    out = []
+    for c in comments:
+        if c.get("created_at") and c["created_at"] > when:
+            continue
+        t = comment_time(c)
+        if t and t <= when:
+            out.append(c)
+        elif parse_line(c.get("body"))[0]:
+            out.append({"body": "VERDICT: not known at that time"})
+    return out
+
+
 def checks_at(gh, repo, sha):
-    """Return {name: [(completed_at or None, conclusion or None), ...]}: every run, not only the latest.
+    """Return {(name, source): [(completed_at or None, conclusion or None), ...]}: every run, not only the latest.
+
+    The source is the check suite id, or "status" for a commit status, so two
+    different checks that share a name never cover each other.
 
     Check runs are read with filter=all and commit statuses from the full
     statuses list, both paginated, so a rerun after the CLEAN or the merge does
@@ -264,7 +272,10 @@ def checks_at(gh, repo, sha):
             if not isinstance(r, dict):
                 raise CannotRead("check-runs (bad item)")
             done = r.get("status") == "completed" and r.get("completed_at")
-            res.setdefault(r.get("name") or "?", []).append(
+            suite = (r.get("check_suite") or {}).get("id")
+            if suite is None:
+                raise CannotRead("check-runs (no check suite id)")
+            res.setdefault((r.get("name") or "?", "suite %s" % suite), []).append(
                 (r.get("completed_at") if done else None, r.get("conclusion") if done else None))
     for page in gh.pages("repos/%s/commits/%s/statuses?per_page=100" % (repo, sha), "commit statuses"):
         if not isinstance(page, list):
@@ -274,7 +285,7 @@ def checks_at(gh, repo, sha):
                 raise CannotRead("commit statuses (bad item)")
             state = st.get("state")
             done = state in ("success", "failure", "error") and st.get("updated_at")
-            res.setdefault(st.get("context") or "?", []).append(
+            res.setdefault((st.get("context") or "?", "status"), []).append(
                 (st.get("updated_at") if done else None, state if done else None))
     return res
 
@@ -311,9 +322,8 @@ def audit_pr(gh, repo, n, grader):
         reasons.append("SHORT_HEAD_CLEAN")
     pinned_clean = status == "CLEAN" and pinned
     if pinned_clean and merged_at:
-        # Only what was posted by the merge can have cleared it. A comment with no
-        # time cannot be shown to be before it, so it does not count.
-        comments = [c for c in comments if c.get("created_at") and c["created_at"] <= merged_at]
+        # Only what was said by the merge can have cleared it.
+        comments = comments_at(comments, merged_at)
         then, then_pinned, _ = classify(comments, head)
         if not (then == "CLEAN" and then_pinned):
             pinned_clean = False
@@ -333,13 +343,13 @@ def audit_pr(gh, repo, n, grader):
     clean_at, pending_ok = "", False
     if pinned_clean:
         clean = newest_clean_at(comments, head)
-        clean_at = clean.get("created_at") or ""
+        clean_at = comment_time(clean) or ""
         pending_ok = bool(PENDING_CI.search(first_line(clean.get("body"))))
     # Each check is judged by the run in force at the moment that matters: at
     # the CLEAN, and at the merge. A rerun after either does not change it.
     before_clean, green_at_merge, green_now, running_now = 0, 0, 0, 0
-    for name in sorted(checks):
-        runs = checks[name]
+    for key in sorted(checks):
+        name, runs = key[0], checks[key]
         if pinned_clean:
             at_clean = state_at(runs, clean_at)
             if at_clean is None:

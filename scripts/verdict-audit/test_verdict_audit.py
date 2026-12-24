@@ -26,14 +26,14 @@ H2 = "b" * 40
 G = "bettercallzaal"
 
 
-def verdict(word, head=H, re_=False, extra="", who=G, at="2026-12-10T10:00:00Z"):
+def verdict(word, head=H, re_=False, extra="", who=G, at="2026-12-10T10:00:00Z", edited=None):
     kind = "re-verdict" if re_ else "verdict"
-    return {"user": {"login": who}, "created_at": at,
+    return {"user": {"login": who}, "created_at": at, "updated_at": edited or at,
             "body": "Seat evaluator %s (read-only), head %s: **%s**%s\n\nbody" % (kind, head, word, extra)}
 
 
-def run(name, done="2026-12-10T09:00:00Z", concl="success", status="completed"):
-    return {"name": name, "status": status, "conclusion": concl, "completed_at": done}
+def run(name, done="2026-12-10T09:00:00Z", concl="success", status="completed", suite=1):
+    return {"name": name, "check_suite": {"id": suite}, "status": status, "conclusion": concl, "completed_at": done}
 
 
 class FakeGh:
@@ -172,14 +172,14 @@ class CodexRoundOne(unittest.TestCase):
 
     def test_legacy_verdict_line_on_a_short_head_is_short_head_clean(self):
         legacy = {"user": {"login": G}, "created_at": "2026-12-10T10:00:00Z",
-                  "body": "VERDICT: CLEAN at %s\n\nbody" % H[:8]}
+                  "updated_at": "2026-12-10T10:00:00Z", "body": "VERDICT: CLEAN at %s\n\nbody" % H[:8]}
         rc, out = audit({1: {"head": H, "comments": [legacy], "runs": [run("test")]}})
         self.assertEqual(rc, 1, out)
         self.assertIn("FLAG SHORT_HEAD_CLEAN", out)
 
     def test_legacy_verdict_line_on_the_full_head_counts_as_clean(self):
         legacy = {"user": {"login": G}, "created_at": "2026-12-10T10:00:00Z",
-                  "body": "VERDICT: CLEAN at %s\n\nbody" % H}
+                  "updated_at": "2026-12-10T10:00:00Z", "body": "VERDICT: CLEAN at %s\n\nbody" % H}
         rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z",
                              "comments": [legacy], "runs": [run("test")]}})
         self.assertEqual(rc, 0, out)
@@ -311,7 +311,8 @@ class UnreadableVerdict(unittest.TestCase):
 
     def pr(self, *bodies, merged=True):
         cs = [verdict("CLEAN")] + [
-            {"user": {"login": G}, "created_at": "2026-12-10T10:%02d:00Z" % (i + 1), "body": b + "\n\nbody"}
+            {"user": {"login": G}, "created_at": "2026-12-10T10:%02d:00Z" % (i + 1),
+             "updated_at": "2026-12-10T10:%02d:00Z" % (i + 1), "body": b + "\n\nbody"}
             for i, b in enumerate(bodies)]
         p = {"head": H, "comments": cs, "runs": [run("ci")]}
         if merged:
@@ -373,7 +374,6 @@ class OneStrictShape(unittest.TestCase):
         SEAT + ": **CLEAN** pending CI green",
         SEAT + ": CLEAN.",
         SEAT + ": CLEAN pending CI green.",
-        SEAT + ": **CLEAN** pending CI green (graded without a local run)",  # on the closed list of old endings
         SEAT + ": **CLEAN**\\n\\nThe body, posted with its line ends as text.",
         "VERDICT: CLEAN at %s" % H,
         "VERDICT: CLEAN at %s (Codex read-only, Mac orchestrator, standing grader ORD-1135)" % H,
@@ -395,6 +395,8 @@ class OneStrictShape(unittest.TestCase):
         SEAT + ": **CLEAN**, no: NEEDS_WORK",
         SEAT + ": **CLEAN** pending CI green, withdrawn",
         SEAT + ": ~~**CLEAN**~~ NEEDS_WORK",
+        # A note on line 1: no list of old endings lets it through.
+        SEAT + ": **CLEAN** pending CI green (graded without a local run)",
         "VERDICT: CLEAN at %s, retracted" % H,
         "VERDICT: CLEAN at %s (Codex read-only, retracted)" % H,
         "VERDICT: CLEAN at %s (withdrawn)" % H,
@@ -423,7 +425,8 @@ class OneStrictShape(unittest.TestCase):
         for line in self.NOT_CLEAN_LINES:
             with self.subTest(line=line):
                 self.assertEqual(VA.parse_line(line), (VA.UNREADABLE, None))
-                later = {"user": {"login": G}, "created_at": "2026-12-10T10:01:00Z", "body": line + "\n\nbody"}
+                later = {"user": {"login": G}, "created_at": "2026-12-10T10:01:00Z",
+                         "updated_at": "2026-12-10T10:01:00Z", "body": line + "\n\nbody"}
                 rc, out = audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z", "runs": [run("ci")],
                                      "comments": [verdict("CLEAN"), later]}})
                 self.assertEqual(rc, 1, out)
@@ -488,7 +491,94 @@ class CleanAfterTheMerge(unittest.TestCase):
         self.assertIn("MERGED_WITHOUT_CLEAN_AT_HEAD", out)
 
 
+class EditedComment(unittest.TestCase):
+    """zorca 73, round 3: a CLEAN written into an existing comment after the merge read OK."""
+
+    LATE = "2026-12-10T12:00:00Z"
+    pr = CleanAfterTheMerge.pr
+
+    def test_a_clean_edited_in_after_the_merge_does_not_clear_it(self):
+        rc, out = audit(self.pr(verdict("CLEAN", edited=self.LATE)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FLAG MERGED_WITHOUT_CLEAN_AT_HEAD", out)
+
+    def test_ci_is_judged_at_the_edit(self):
+        # Red at the edit, green when the comment was created.
+        runs = [run("ci"), run("ci", done="2026-12-10T10:20:00Z", concl="failure")]
+        rc, out = audit({1: {"head": H, "comments": [verdict("CLEAN", edited="2026-12-10T10:30:00Z")], "runs": runs}})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("CLEAN_ON_NOT_GREEN:ci=failure", out)
+
+    def test_a_clean_edited_before_the_merge_still_counts(self):
+        rc, out = audit(self.pr(verdict("CLEAN", edited="2026-12-10T10:30:00Z")))
+        self.assertEqual(rc, 0, out)
+
+    def test_a_verdict_edited_after_the_merge_does_not_uncover_an_older_clean(self):
+        for word in ("NEEDS_WORK", "CLEAN"):
+            with self.subTest(word=word):
+                rc, out = audit(self.pr(verdict("CLEAN"),
+                                        verdict(word, at="2026-12-10T10:05:00Z", edited=self.LATE),
+                                        verdict("CLEAN", at="2026-12-10T12:30:00Z")))
+                self.assertEqual(rc, 1, out)
+                self.assertIn("newest verdict UNREADABLE at the merge", out)
+
+    def test_an_ordinary_comment_edited_after_the_merge_changes_nothing(self):
+        note = dict(verdict("CLEAN", edited=self.LATE), body="Thanks, merged.")
+        rc, out = audit(self.pr(verdict("CLEAN"), note))
+        self.assertEqual(rc, 0, out)
+
+    def test_a_comment_with_no_updated_at_does_not_clear_a_merge(self):
+        c = verdict("CLEAN")
+        del c["updated_at"]
+        rc, out = audit(self.pr(c))
+        self.assertEqual(rc, 1, out)
+
+
+class SameNameChecks(unittest.TestCase):
+    """zorca 73, round 3: two different checks with one name were read as one history."""
+
+    GREEN_LATER = "2026-12-10T09:05:00Z"
+
+    def check(self, runs, statuses=()):
+        return audit({1: {"head": H, "merged_at": "2026-12-10T11:00:00Z", "comments": [verdict("CLEAN")],
+                          "runs": runs, "statuses": list(statuses)}})
+
+    def test_green_in_one_suite_does_not_cover_red_in_another(self):
+        rc, out = self.check([run("build", concl="failure", suite=1), run("build", done=self.GREEN_LATER, suite=2)])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("CLEAN_ON_NOT_GREEN:build=failure", out)
+        self.assertIn("MERGED_RED_CI:build=failure", out)
+
+    def test_a_status_and_a_check_run_do_not_cover_each_other(self):
+        status = lambda state, at: {"context": "build", "state": state, "updated_at": at}
+        for runs, st in (([run("build", concl="failure")], status("success", self.GREEN_LATER)),
+                         ([run("build", done=self.GREEN_LATER)], status("failure", "2026-12-10T09:00:00Z"))):
+            with self.subTest(status=st["state"]):
+                rc, out = self.check(runs, [st])
+                self.assertEqual(rc, 1, out)
+                self.assertIn("CLEAN_ON_NOT_GREEN:build=failure", out)
+
+    def test_a_green_rerun_in_the_same_suite_counts(self):
+        rc, out = self.check([run("build", concl="failure"), run("build", done=self.GREEN_LATER)])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 check(s) green before it", out)
+
+    def test_a_check_run_with_no_suite_is_cannot_read(self):
+        rc, out = self.check([dict(run("build"), check_suite=None)])
+        self.assertEqual(rc, 2, out)
+        self.assertIn("CANNOT_READ check-runs (no check suite id)", out)
+
+
 class OpenAndFailClosed(unittest.TestCase):
+    def test_an_open_row_exits_0_so_the_text_must_ask_a_gate_for_ok(self):
+        rc, out = audit({1: {"head": H, "comments": [verdict("NEEDS_WORK")]}})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("OPEN newest verdict NEEDS_WORK", out)
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as f:
+            readme = " ".join(f.read().split())
+        for text in (readme, " ".join(VA.__doc__.split())):
+            self.assertIn("require exit 0 and a row that reads", text)
+
     def test_open_ungraded_is_not_a_fault(self):
         rc, out = audit({1: {"head": H}})
         self.assertEqual(rc, 0)
