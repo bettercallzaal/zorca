@@ -97,7 +97,7 @@ Zaal's words: "move all to be children of the main orchestrator when we make new
 - When a job asks for a fleet count (no hourly line, Zaal, 17 Dec 2026), write one line to the Fleet status page (https://app.notion.com/p/434074f5adac8160a2a9cf76adf6d0e7), replacing the old one: `[Mac orchestrator, Mac] <time from date> Agent sessions, Mac: claude <n> / cap <cap>, codex <n>, shells <n>, orphans <n>, memory <used> of 24 GB`, from `fleet-count --json`. The Desktop coordinator writes its own line the same way (`roles/coordinator.md`).
 - Never close a pane yourself with live work in it. Orchestrator, watcher, grader and coordinator panes are never closed for idleness.
 - Naming: see "Naming tabs, threads and workspaces" below. Read what a tab actually runs before naming it. Never close or delete a workspace to tidy up: an idle one with no live order behind it goes on the Result for Zaal.
-- Loops and multi-line shell never go inline: put them in a script under `scripts/` and run it by path, also under Monitor (`scripts/watch-prs`, `scripts/rename-lanes`).
+- Loops and multi-line shell never go inline: put them in a script under `scripts/` and run it by path, also under Monitor (`scripts/watch-prs`).
 - Code and tests: `scripts/pane-guard/`. Load or reload with `scripts/pane-guard/install-launchd`.
 
 ## Naming tabs, threads and workspaces (Zaal, 23 Dec 2026, ORD-2550)
