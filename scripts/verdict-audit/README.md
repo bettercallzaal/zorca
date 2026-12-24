@@ -35,12 +35,16 @@ scripts/verdict-audit/verdict-audit OWNER/REPO --merged-since 2026-12-01 [--limi
 ```
 
 Exit 0 no flag, 1 a flag, 2 a read failed (a partial audit is never "clean").
+With `--merged-since`, when more merged PRs exist than `--limit`, the PRs read
+are still audited, a `CANNOT_READ ... merged PR list cut at --limit N` line is
+printed and the exit is 2. Raise `--limit` to read them all.
 It changes nothing on GitHub. Only comments by the grader login (default
 `bettercallzaal`) count. Verdicts are parsed by `scripts/ready-merge/verdict_parser.py`;
 "Seat evaluator re-verdict" lines are read too, because that parser skips them.
 
 A verdict line that cannot be read, such as "**NOT CLEAN**" or "VERDICT: HOLD",
-is not skipped. If it is the newest verdict, the PR reads "newest verdict
+is not skipped. A seat line must give its verdict right after the colon that
+follows the head, so "**NOT CLEAN**, reason: CLEAN was premature" is unreadable too. If it is the newest verdict, the PR reads "newest verdict
 UNREADABLE" and an earlier CLEAN does not stand: a merged PR is flagged
 `MERGED_WITHOUT_CLEAN_AT_HEAD`, an open one reads OPEN. A readable verdict
 posted after it counts again.

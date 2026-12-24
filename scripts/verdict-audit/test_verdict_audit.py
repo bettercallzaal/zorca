@@ -48,8 +48,9 @@ class FakeGh:
         for f in self.fail:
             if f in path:
                 return 1, ""
-        if args[0] == "pr":
-            return 0, json.dumps([{"number": n} for n in sorted(self.pulls)])
+        if args[0] == "pr":  # newest first, and no more than --limit, as gh does
+            limit = int(args[args.index("--limit") + 1])
+            return 0, json.dumps([{"number": n} for n in sorted(self.pulls, reverse=True)[:limit]])
         n = int(path.split("/")[4].split("?")[0]) if "/pulls/" in path or "/issues/" in path else None
         if "/pulls/" in path:
             p = self.pulls[n]
@@ -336,6 +337,23 @@ class UnreadableVerdict(unittest.TestCase):
         rc, out = audit(self.pr(self.LINES[0], self.SEAT + "**NEEDS_WORK**"))
         self.assertIn("newest verdict NEEDS_WORK", out)
 
+    def test_a_not_clean_line_that_says_clean_later_is_not_a_clean(self):
+        # Mac review, 2026-12-24: the shared parser takes the later ": CLEAN" on this line.
+        line = self.SEAT + "**NOT CLEAN**, reason: CLEAN was premature"
+        self.assertEqual(VA.parse_line(line), (VA.UNREADABLE, None))
+        rc, out = audit(self.pr(line))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("newest verdict UNREADABLE", out)
+        # With no CLEAN before it, the line alone must not count as one.
+        p = self.pr(line)
+        del p[1]["comments"][0]
+        rc, out = audit(p)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FLAG MERGED_WITHOUT_CLEAN_AT_HEAD", out)
+        # A plain verdict with a later colon still reads.
+        self.assertEqual(VA.parse_line(self.SEAT + "**CLEAN**, note: checked twice"), ("CLEAN", H))
+        self.assertEqual(VA.parse_line(self.SEAT + "**NEEDS_WORK**, reason: CLEAN was premature"), ("NEEDS_WORK", H))
+
     def test_comments_that_are_not_verdict_lines_leave_the_clean_standing(self):
         rc, out = audit(self.pr("Fixed the wording, not a verdict.", "",
                                 "Mac second-opinion verdict (not a gate), head %s: **NOT CLEAN**" % H,
@@ -370,6 +388,27 @@ class OpenAndFailClosed(unittest.TestCase):
                         argv=[R, "--merged-since", "2026-12-01"])
         self.assertEqual(rc, 1)
         self.assertIn("acme/widgets#7 FLAG", out)
+
+    def test_a_merged_list_cut_at_the_limit_is_cannot_read_not_clean(self):
+        # Mac review, 2026-12-24: three merges, the oldest with no verdict, --limit 2 read as clean.
+        ok = lambda h: {"head": h, "merged_at": "2026-12-10T11:00:00Z", "comments": [verdict("CLEAN", head=h)],
+                        "runs": [run("ci")]}
+        pulls = {1: {"head": "c" * 40, "merged_at": "2026-12-10T11:00:00Z"}, 2: ok(H), 3: ok(H2)}
+        rc, out = audit(pulls, argv=[R, "--merged-since", "2026-12-01", "--limit", "2"])
+        self.assertEqual(rc, 2, out)
+        self.assertIn("CANNOT_READ acme/widgets merged PR list cut at --limit 2", out)
+        self.assertIn("acme/widgets#2 OK", out)
+        self.assertIn("acme/widgets#3 OK", out)
+        self.assertNotIn("acme/widgets#1 ", out)
+        self.assertIn("checked 2: 0 flag, 0 cannot read", out)
+        rc, out = audit(pulls, argv=[R, "--merged-since", "2026-12-01", "--limit", "2", "--json"])
+        self.assertEqual((rc, json.loads(out)["exit"]), (2, 2))
+        self.assertIn("cut at --limit 2", json.loads(out)["cannot_read"])
+        # A list of exactly the limit is whole: the faulty PR is read and flagged.
+        rc, out = audit(pulls, argv=[R, "--merged-since", "2026-12-01", "--limit", "3"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("acme/widgets#1 FLAG", out)
+        self.assertNotIn("CANNOT_READ", out)
 
     def test_bad_args_refused(self):
         self.assertEqual(audit({}, argv=["not-a-repo", "1"])[0], 2)

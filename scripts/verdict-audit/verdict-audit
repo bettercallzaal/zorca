@@ -79,6 +79,22 @@ RE_VERDICT = re.compile(r"^(\s*Seat evaluator )re-verdict\b", re.IGNORECASE)
 VERDICT_SHAPED = re.compile(
     r"^[\s*_#]*(?:(?:Seat evaluator|Desktop coordinator) (?:re-)?verdict\b|VERDICT\s*:)", re.IGNORECASE)
 UNREADABLE = "UNREADABLE"
+SEAT_OPENING = re.compile(r"^\s*Seat evaluator verdict\b", re.IGNORECASE)
+WORD_AFTER_COLON = re.compile(r"\s*\**\s*(CLEAN|NEEDS_WORK)\b", re.IGNORECASE)
+
+
+def word_is_first(body, v, sha):
+    """True when a seat line gives its verdict right after the first colon that follows the head.
+
+    The shared parser takes the first ": CLEAN" anywhere on the line, so
+    "head <sha>: **NOT CLEAN**, reason: CLEAN was premature" reads there as CLEAN.
+    """
+    line = body.lstrip().split("\n", 1)[0]
+    if not SEAT_OPENING.match(line):
+        return True  # the "VERDICT: WORD at <sha>" form is anchored already
+    m = re.search(r"\bhead\s+%s\b([^:]*):(.*)" % re.escape(sha), line, re.IGNORECASE)
+    w = WORD_AFTER_COLON.match(m.group(2)) if m else None
+    return bool(w) and w.group(1).upper() == v
 
 
 def parse_line(body):
@@ -90,11 +106,13 @@ def parse_line(body):
 
     A first line that opens like a verdict but does not parse is (UNREADABLE, None),
     never (None, None): it may be a retraction, so the caller must not skip it.
+    The same holds for a seat line whose verdict word is not the first thing after
+    the colon that follows the head.
     """
     if isinstance(body, str):
         body = RE_VERDICT.sub(r"\1verdict", body.lstrip("\r\n"), count=1)
     v, sha = VP.parse_verdict_line(body)
-    if v in ("CLEAN", "NEEDS_WORK") and sha:
+    if v in ("CLEAN", "NEEDS_WORK") and sha and word_is_first(body, v, sha):
         return v, sha
     if v or VERDICT_SHAPED.match(body or ""):
         return UNREADABLE, None
@@ -160,12 +178,16 @@ class Gh:
         return v
 
     def merged_numbers(self, repo, since, limit):
+        """Up to `limit` merged PR numbers, and whether the list was cut there.
+
+        One more than the limit is asked for, so a list of exactly `limit` is whole.
+        """
         v = self._json(["pr", "list", "-R", repo, "--state", "merged",
-                        "--search", "merged:>=%s" % since, "--limit", str(limit),
+                        "--search", "merged:>=%s" % since, "--limit", str(limit + 1),
                         "--json", "number"], "merged PR list")
         if not isinstance(v, list) or not all(isinstance(x, dict) and isinstance(x.get("number"), int) for x in v):
             raise CannotRead("merged PR list (bad shape)")
-        return sorted(x["number"] for x in v)
+        return sorted(x["number"] for x in v[:max(limit, 0)]), len(v) > limit
 
 
 def grader_comments(gh, repo, n, grader):
@@ -324,8 +346,12 @@ def main(argv=None, gh=None):
         print("CANNOT_READ args: give PR numbers or --merged-since, not both or neither")
         return 2
     gh = gh or Gh()
+    cut = False
     try:
-        prs = a.prs or gh.merged_numbers(a.repo, a.merged_since, a.limit)
+        if a.prs:
+            prs = a.prs
+        else:
+            prs, cut = gh.merged_numbers(a.repo, a.merged_since, a.limit)
     except CannotRead as e:
         print("CANNOT_READ %s %s" % (a.repo, e))
         return 2
@@ -342,11 +368,21 @@ def main(argv=None, gh=None):
             rc = 2
         elif word == "FLAG" and rc == 0:
             rc = 1
+    cut_why = None
+    if cut:
+        # The PRs past the limit were never read, so this is not a whole audit.
+        rc = 2
+        cut_why = "merged PR list cut at --limit %d: more merged PRs were not read" % a.limit
     if a.json:
-        print(json.dumps({"rows": rows, "exit": rc}, indent=1))
+        out = {"rows": rows, "exit": rc}
+        if cut_why:
+            out["cannot_read"] = cut_why
+        print(json.dumps(out, indent=1))
     else:
         for r in rows:
             print("%s#%d %s %s" % (r["repo"], r["pr"], r["result"], "; ".join(r["why"])))
+        if cut_why:
+            print("CANNOT_READ %s %s" % (a.repo, cut_why))
         print("checked %d: %d flag, %d cannot read" % (
             len(rows), sum(r["result"] == "FLAG" for r in rows), sum(r["result"] == "CANNOT_READ" for r in rows)))
     return rc
