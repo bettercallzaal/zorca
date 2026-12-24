@@ -294,6 +294,55 @@ class RunHistory(unittest.TestCase):
         self.assertIn("CLEAN pending CI at head, 1 of 2 check(s) green before it, 1 of 2 green now, 1 still running", out)
 
 
+class UnreadableVerdict(unittest.TestCase):
+    """zorca 73, 2026-12-20: a retraction that does not parse must not leave an older CLEAN standing."""
+
+    SEAT = "Seat evaluator verdict (read-only), head %s: " % H
+    LINES = (
+        SEAT + "**NOT CLEAN**",
+        SEAT + "NOT **CLEAN** - **NEEDS_WORK**",
+        SEAT.replace("verdict", "re-verdict") + "**NOT CLEAN**",
+        "VERDICT: HOLD at %s (Codex read-only)" % H,
+        "VERDICT: NEEDS_WORK",
+        "**VERDICT: NEEDS_WORK at %s**" % H,
+        "Desktop coordinator verdict, CORRECTION (read-only), head %s: **NEEDS_WORK**" % H,
+    )
+
+    def pr(self, *bodies, merged=True):
+        cs = [verdict("CLEAN")] + [
+            {"user": {"login": G}, "created_at": "2026-12-10T10:%02d:00Z" % (i + 1), "body": b + "\n\nbody"}
+            for i, b in enumerate(bodies)]
+        p = {"head": H, "comments": cs, "runs": [run("ci")]}
+        if merged:
+            p["merged_at"] = "2026-12-10T11:00:00Z"
+        return {1: p}
+
+    def test_unreadable_line_after_a_clean_is_flagged_on_a_merged_pr(self):
+        for line in self.LINES:
+            with self.subTest(line=line):
+                rc, out = audit(self.pr(line))
+                self.assertEqual(rc, 1, out)
+                self.assertIn("FLAG MERGED_WITHOUT_CLEAN_AT_HEAD", out)
+                self.assertIn("newest verdict UNREADABLE", out)
+
+    def test_unreadable_line_after_a_clean_is_not_ok_on_an_open_pr(self):
+        rc, out = audit(self.pr(self.LINES[0], merged=False))
+        self.assertIn("OPEN newest verdict UNREADABLE", out)
+        self.assertNotIn(" OK ", out)
+
+    def test_a_readable_verdict_after_the_unreadable_line_counts(self):
+        rc, out = audit(self.pr(self.LINES[0], self.SEAT + "**CLEAN**"))
+        self.assertEqual(rc, 0, out)
+        rc, out = audit(self.pr(self.LINES[0], self.SEAT + "**NEEDS_WORK**"))
+        self.assertIn("newest verdict NEEDS_WORK", out)
+
+    def test_comments_that_are_not_verdict_lines_leave_the_clean_standing(self):
+        rc, out = audit(self.pr("Fixed the wording, not a verdict.", "",
+                                "Mac second-opinion verdict (not a gate), head %s: **NOT CLEAN**" % H,
+                                "> " + self.LINES[0] + "\n\nThis is fixed now."))
+        self.assertEqual(rc, 0, out)
+
+
 class OpenAndFailClosed(unittest.TestCase):
     def test_open_ungraded_is_not_a_fault(self):
         rc, out = audit({1: {"head": H}})

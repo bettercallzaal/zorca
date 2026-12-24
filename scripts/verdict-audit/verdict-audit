@@ -18,6 +18,8 @@ Python 3 standard library only. Verdicts are read with scripts/ready-merge/
 verdict_parser.py, the same parser the merge tools use. Only comments by the
 grader login count; on a public repo anyone can post a verdict-shaped comment.
 "Seat evaluator re-verdict" lines count as verdicts (the shared parser skips them).
+A verdict line that cannot be read ("**NOT CLEAN**", "VERDICT: HOLD") is never
+skipped: as the newest verdict it reads UNREADABLE, which is not a CLEAN.
 
 One line per PR:
   OK           <why>
@@ -73,6 +75,10 @@ VP = load_parser()
 
 
 RE_VERDICT = re.compile(r"^(\s*Seat evaluator )re-verdict\b", re.IGNORECASE)
+# The opening of a verdict line, whatever it goes on to say. A quoted line (">") is not one.
+VERDICT_SHAPED = re.compile(
+    r"^[\s*_#]*(?:(?:Seat evaluator|Desktop coordinator) (?:re-)?verdict\b|VERDICT\s*:)", re.IGNORECASE)
+UNREADABLE = "UNREADABLE"
 
 
 def parse_line(body):
@@ -81,20 +87,36 @@ def parse_line(body):
     The shared parser's seat pattern matches only "Seat evaluator verdict", so a
     re-verdict is skipped there, and a NEEDS_WORK re-verdict after a CLEAN at the
     same head would leave the CLEAN standing. Here a re-verdict is read as a verdict.
+
+    A first line that opens like a verdict but does not parse is (UNREADABLE, None),
+    never (None, None): it may be a retraction, so the caller must not skip it.
     """
     if isinstance(body, str):
         body = RE_VERDICT.sub(r"\1verdict", body.lstrip("\r\n"), count=1)
-    return VP.parse_verdict_line(body)
+    v, sha = VP.parse_verdict_line(body)
+    if v in ("CLEAN", "NEEDS_WORK") and sha:
+        return v, sha
+    if v or VERDICT_SHAPED.match(body or ""):
+        return UNREADABLE, None
+    return None, None
 
 
 def classify(comments, head):
-    """verdict_parser.classify_pr_verdict over comments with re-verdicts normalised."""
-    fixed = []
+    """verdict_parser.classify_pr_verdict over comments with re-verdicts normalised.
+
+    When the newest verdict line cannot be read the status is UNREADABLE, so a
+    CLEAN before it does not stand. A readable verdict after it counts again.
+    """
+    fixed, unreadable = [], False
     for c in comments:
         b = c.get("body")
         v, sha = parse_line(b)
+        if v:
+            unreadable = v == UNREADABLE
         if v and sha:
             fixed.append({"body": "Seat evaluator verdict, head %s: **%s**" % (sha, v)})
+    if unreadable:
+        return UNREADABLE, False, None
     return VP.classify_pr_verdict(fixed, head)
 
 
