@@ -8,6 +8,7 @@
 -- The Agent orders views TODAY and BACKLOG show the same split, in whole days.
 -- Nothing is closed for age: the bucket only sets the pull order.
 -- Columns checked against the live Agent orders schema on 2026-12-13: url, "Order ID", "Order", "Status", "Urgent", "Agent", "Created", "Last edited time".
+-- The Desktop's [IMan] lane rows are left out: scripts/iman-lanes.sql lists every one of them (ORD-2180).
 WITH mine AS (
   SELECT "Order ID", "Order", "Status", "Urgent", url, "Created",
          CASE WHEN ("Urgent" = '__YES__'
@@ -18,6 +19,8 @@ WITH mine AS (
   FROM "collection://41f074f5-adac-813b-98fe-000b6b8e7180"
   WHERE "Agent" = ?
     AND "Status" = 'Open'
+    AND NOT ("Agent" = 'Desktop coordinator'
+             AND (COALESCE("Order", '') LIKE '[IMan] OPEN LANE:%' OR COALESCE("Order", '') LIKE '[IMan] CLOSE LANE:%'))
 )
 SELECT "Order ID", "Order", "Status", "Urgent", url, bucket
 FROM mine

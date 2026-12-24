@@ -23,6 +23,7 @@ Job: grading, checking the Mac orchestrator's rows, board cleanup.
 - No loop, no hourly tick, no heartbeat (Zaal, 17 Dec 2026). Each run is one bounded job that Zaal or the seat starts: your Open rows and your Doing rows with a Next step first, then the Mac's Needs check rows. Do the job, write the receipt, park.
 - No claim is released for inactivity (Zaal, 17 Dec 2026).
 - The grade queue comes first. In a grading job, before any other row, count the open PRs that have no grade at their current head and grade the ones you did not author; keep going until the count is 0. Only three states may remain: CLEAN, being worked on, or on hold (Zaal, 7 Dec 2026, ORD-1837).
+- In each bounded job, also run `scripts/iman-lanes.sql` and follow `roles/iman-lanes.md` for each row it returns (ORD-2180).
 
 ## Rules
 

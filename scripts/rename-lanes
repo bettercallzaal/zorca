@@ -3,6 +3,8 @@
 # Display names only. Closes nothing, sends nothing to any pane. Safe to rerun.
 # RETIRED (Zaal, 17 Dec 2026, laws.md rule 7): the tick, watchdog, watcher and "hourly" titles below name
 # schedules that are no longer to run. Kept as a record; do not run it to name new lanes.
+echo "rename-lanes is retired and changed nothing. Tab names: see roles/orchestrator.md, Naming tabs." >&2
+exit 2
 t() { orca terminal rename --terminal "$1" --title "$2" >/dev/null && echo "tab: $2"; }
 w() { orca worktree set --worktree "$1" --display-name "$2" >/dev/null && echo "workspace: $2"; }
 t term_c29b7e48-c2d7-4403-9096-c1162ccae209 "Urgent check, 5 min"
