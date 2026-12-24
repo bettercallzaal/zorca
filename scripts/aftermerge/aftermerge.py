@@ -15,6 +15,7 @@ import datetime
 import glob
 import hashlib
 import html
+import http.client
 import json
 import os
 import re
@@ -30,9 +31,13 @@ import urllib.request
 import zaalcheck
 
 DEPLOY_GRACE = 300  # no deployment record after this long: say so
+RETRY_5XX = 30  # seconds before the second look at a server error
+PAGE_MAX = 3_000_000
+FILES_MAX = 100  # gh returns no more changed files than this
 # Files that make a change sensitive even when the block says it is not.
 SENSITIVE_PATHS = re.compile(
-    r"(^|/)(auth|login|signin|sign-in|payments?|checkout|billing|migrations|supabase|secrets?)(/|\.|-|_|$)|(^|/)\.env",
+    r"(^|/)(auth|oauth|login|signin|sign-in|sessions?|middleware|keys?|wallet|pay|payments?|checkout|billing"
+    r"|admin|private|schema|migrations|supabase|secrets?)(/|\.|-|_|$)|(^|/)\.env|\.(sol|sql)$",
     re.I)
 # Rows in these states are finished: a later run never touches them again.
 FINAL = ("card", "broken", "nothing_to_see", "one_at_a_time", "liked", "not_right", "other_run")
@@ -61,10 +66,14 @@ def fetch(url):
                                                "User-Agent": "aftermerge-check"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            return r.status, r.geturl(), r.read(3_000_000).decode("utf-8", "replace")
+            body = r.read(PAGE_MAX)
+            stated = r.headers.get("Content-Length")
+            if stated and stated.isdigit() and len(body) < min(int(stated), PAGE_MAX):
+                return 0, url, ""  # cut off: not the page
+            return r.status, r.geturl(), body.decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.geturl(), ""
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return 0, url, ""
 
 
@@ -176,6 +185,7 @@ class Runner:
             if found_problems:
                 state = "not_ready"
             elif (fields["sensitive"].lower() != "no"
+                  or len(pr.get("files") or []) >= FILES_MAX  # the rest were not listed
                   or any(SENSITIVE_PATHS.search(f["path"]) for f in pr.get("files") or [])):
                 state = "one_at_a_time"
             elif fields["visible"].lower() == "no":
@@ -227,10 +237,13 @@ class Runner:
             return "wait", "no deployment record yet"
         page = fields["page"]
         status, final, text = self.get(page)
+        if status >= 500:
+            self.sleep(RETRY_5XX)
+            status, final, text = self.get(page)
         if status == 0:
             return "wait", "the page could not be reached"
         if status != 200 or not zaalcheck.page_allowed(final, self.sites[repo]):
-            return "broken", f"the page does not load (status {status}, ended at {final})"
+            return "broken", f"the page does not load (status {status}, ended at {zaalcheck.clean(final)})"
         proven = self.live_commit(repo, page, sha)
         if proven is False:
             return "wait", "the real domain still serves an older commit"
@@ -266,7 +279,7 @@ class Runner:
         pictured = set()
         for number, data, note in items:
             f = data["fields"]
-            lines = [f["after"] if ok else f"{head}: {data['title']}", f["page"]]
+            lines = [f["after"] if ok else f"{head}: {zaalcheck.clean(data['title'])}", f["page"]]
             lines.append(f["user test"] if ok else note)
             if ok:
                 lines += [f"Before: {f['before']}", f"Where: {f['exact spot']}"]

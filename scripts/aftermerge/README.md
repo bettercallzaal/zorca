@@ -19,6 +19,11 @@ python scripts/aftermerge/zaalcheck.py --pr 12 --repo owner/name
 python scripts/aftermerge/zaalcheck.py --body-file body.md
 ```
 
+The lines that go into the card (Before, After, Exact spot, User test, Admin
+test) take plain words only: no web address, quotes, apostrophes, backticks, `$`
+or backslash. A PR with 100 or more changed files is treated as sensitive,
+because the rest are not listed.
+
 `Visible: no` needs only Visible, Sensitive and Order. A PR without a ready
 block gets no card and is listed as not ready. Nothing blocks the merge itself.
 
@@ -32,6 +37,9 @@ python scripts/aftermerge/aftermerge.py mark owner/name 12 not-right --words "hi
 
 State, cards and pictures go to `~/.zao/aftermerge/`. Only the public repos and
 hosts in `sites.json` are read.
+
+A server error (5xx) is looked at a second time, 30 seconds later, before the
+card says broken.
 
 A site counts as live when its Production build for the merge commit succeeded
 (or there is no record after 5 minutes), the page loads on an approved host, and
@@ -48,10 +56,12 @@ waiting or on an earlier card for the same page.
 ## Handing a card to ZOE
 
 Each card has a `.json` next to it: `qid`, `text`, `options`. ZOE's existing
-question script takes exactly those, from a machine that is allowed to use it:
+question script takes exactly those, from a machine that is allowed to use it.
+Read them from the file. Do not paste the text into a command:
 
 ```
-zao-ask <qid> "<text>" "Like it" "Not right"
+card=~/.zao/aftermerge/cards/<name>.json
+zao-ask "$(jq -r .qid "$card")" "$(jq -r .text "$card")" "Like it" "Not right"
 ```
 
 `zao-ask-check <qid>` reads the tap back. That path sends text and number

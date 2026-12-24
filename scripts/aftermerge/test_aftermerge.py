@@ -5,7 +5,9 @@ import io
 import json
 import os
 import sys
+import socket
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -112,6 +114,55 @@ class Block(unittest.TestCase):
             self.assertTrue(self.check(block(Page=bad)), bad)
 
 
+    def test_card_text_takes_no_address_or_shell_characters(self):
+        for bad in ("see https://evil.example", "www.evil.example", "run $(id)", "run `id`",
+                    'say "hi"', "it's new", "end \\"):
+            for key in ("Before", "After", "Exact_spot", "User_test", "Admin_test"):
+                self.assertTrue(self.check(block(**{key: bad})), f"{key}: {bad}")
+        self.assertTrue(self.check(block(Page="https://site.example/$(id)")))
+
+    def test_clean_removes_addresses_and_shell_characters(self):
+        self.assertEqual(zaalcheck.clean('Fix $(id) `x` "y" https://evil.example/a'),
+                         "Fix (id) x y (link removed)")
+
+
+class Paths(unittest.TestCase):
+    def test_sensitive_paths(self):
+        for path in ("lib/session.ts", "lib/oauth.ts", "middleware.ts", "lib/keys.ts", "app/api/wallet/send.ts",
+                     "pages/api/pay.ts", "app/pay-thanks.tsx", "app/admin/page.tsx", "db/schema.sql",
+                     "contracts/Respect.sol", "private/data.json"):
+            self.assertTrue(aftermerge.SENSITIVE_PATHS.search(path), path)
+        for path in ("app/page.tsx", "app/payload.ts", "docs/keyboard.md"):
+            self.assertFalse(aftermerge.SENSITIVE_PATHS.search(path), path)
+
+
+class Fetch(unittest.TestCase):
+    def serve(self, reply):
+        server = socket.create_server(("127.0.0.1", 0))
+
+        def answer():
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(reply)
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        try:
+            return aftermerge.fetch(f"http://127.0.0.1:{server.getsockname()[1]}/")
+        finally:
+            thread.join(5)
+            server.close()
+
+    def test_cut_off_replies_are_a_failed_read(self):
+        short = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhalf"
+        chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n64\r\nhalf"
+        for reply in (short, chunked):
+            self.assertEqual(self.serve(reply)[0], 0, reply)
+        whole = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfull"
+        self.assertEqual(self.serve(whole)[::2], (200, "full"))
+
+
 class Run(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -194,6 +245,30 @@ class Run(unittest.TestCase):
         self.fake.status = 0
         self.run_once(wait=0)
         self.assertEqual(self.state(), "waiting")
+
+    def test_one_server_error_is_looked_at_again(self):
+        answers = [503, 200]
+        real = self.fake.get
+
+        def get(url):
+            if "version.json" not in url:
+                self.fake.status = answers.pop(0) if answers else 200
+            return real(url)
+
+        self.fake.get = get
+        self.run_once(wait=0)
+        self.assertEqual(self.state(), "card")
+
+    def test_two_server_errors_are_broken(self):
+        self.fake.status = 503
+        self.run_once(wait=0)
+        self.assertEqual(self.state(), "broken")
+        self.assertEqual(len(self.fake.fetched), 2)
+
+    def test_100_files_are_checked_by_hand(self):
+        self.fake.prs = [pr(files=[f"app/p{i}.tsx" for i in range(100)])]
+        self.run_once()
+        self.assertEqual(self.state(), "one_at_a_time")
 
     def test_stuck_is_said_once_then_the_look_card_follows(self):
         self.fake.page = "old words"

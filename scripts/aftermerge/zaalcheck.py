@@ -23,6 +23,16 @@ VISIBLE_ONLY = ("page", "preview path", "before", "after", "exact spot",
                 "spot selector", "proof text", "user test", "admin test")
 SENSITIVE = ("no", "sign-in", "money", "private data", "live database")
 MAX_WORDS = 11  # "under 12 words"
+# These lines go into the card, and the card text goes on to other tools.
+CARD_TEXT = ("before", "after", "exact spot", "user test", "admin test")
+SHELL_CHARS = "\"'`$\\"
+ADDRESS = re.compile(r"[a-z][a-z0-9+.-]*://\S*|\bwww\.\S+", re.I)
+
+
+def clean(text):
+    """Text that did not come from the block: addresses and shell characters removed."""
+    text = ADDRESS.sub("(link removed)", text or "")
+    return "".join(c for c in text if c not in SHELL_CHARS)
 
 
 def load_sites(path=SITES_FILE):
@@ -77,7 +87,13 @@ def problems(fields, repo=None, sites=None):
         for k in ("before", "after"):
             if len(fields.get(k, "").split()) > MAX_WORDS:
                 out.append(f"{k} must be under 12 words")
+        for k in CARD_TEXT:
+            value = fields.get(k, "")
+            if ADDRESS.search(value) or any(c in SHELL_CHARS for c in value):
+                out.append(f"{k} must not have a web address, quotes, backticks, $ or \\")
         page = fields.get("page")
+        if page and any(c in SHELL_CHARS for c in page):
+            out.append("page must not have quotes, backticks, $ or \\")
         if page:
             sites = load_sites() if sites is None else sites
             if repo:
