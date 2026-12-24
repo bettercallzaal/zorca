@@ -14,11 +14,16 @@ full contract.
 | BOARD_QUIET | no Agent orders row with Machine = Desktop or Agent = Desktop coordinator edited for 60 min | Orca mail to the seat, plus the notifier at rung 3 if set | `scripts/watcher/nudge --send`: the tick line to an idle standing pane only, after a fresh live read |
 | PANES_OVER_CAP | more than 8 live agent panes (`connected` true and `orphaned` false; an agent pane missing either is CANNOT_READ) | same | `scripts/precheck/reap-stale-tabs` for each `--reap-prefix`: finished automation panes only |
 | CANNOT_READ | board, pane list or state file unreadable or the wrong shape | same | none; exit 2 |
+| CANNOT_READ: run | any other unexpected error during the run | same; its time is kept in `<state>.run-error` | the run stops there; exit 2 |
 
 An action is saved as done before its script starts, and nothing is nudged or
 reaped if that save fails. The mark is taken back when the script could not
 start, refused or reported a failure, so it is tried again on the next run. A
 saved time that is in the future counts as due.
+
+An alert for an unexpected error goes out at most once per 60 minutes. If
+sending it fails, the run still exits 2 and the next run tries again. If its time
+file cannot be written, it repeats every run rather than going silent.
 
 Dry run is the default; `--send` alerts and acts. A catch alerts again only
 after 60 minutes while it lasts. It never closes a busy pane, never restarts

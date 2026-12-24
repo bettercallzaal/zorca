@@ -26,6 +26,13 @@ and no reap. It still records the alert time, so a lasting fault (no token)
 alerts once an hour, not every run. A run with --test-label also alerts
 only, and writes no state at all.
 
+An unexpected error anywhere else in the run is CANNOT_READ too: the run stops,
+sends one alert and exits 2. That alert has its own time file, <state>.run-error,
+so it goes out at most once per --repeat-min even when the state file is the
+thing that broke. A send that fails is not recorded and is tried again next run.
+If the time file itself cannot be written, the alert repeats every run rather
+than going silent.
+
 DRY RUN IS THE DEFAULT. Without --send it prints what it would do and sends,
 runs and writes nothing of its own. With --send, each NEW catch:
 
@@ -390,8 +397,64 @@ def main(argv=None, post=http_post, run=run_cmd, now=None):
     try:
         return _main(opts, post, run, now)
     except Exception as err:  # anything unexpected is CANNOT_READ, exit 2, never a silent exit 1
-        print("stall-guard %s: CANNOT_READ: run: unexpected %s" % (opts.machine, type(err).__name__))
+        try:
+            alert_run_error(err, opts, run, now or datetime.datetime.now(datetime.timezone.utc))
+        except Exception as second:  # reporting the error must not hide it behind a crash
+            say("run error alert FAILED: unexpected %s" % type(second).__name__)
         return 2
+
+
+def say(text):
+    """print, but a broken stdout never stops the caller."""
+    try:
+        print(text)
+    except Exception:
+        pass
+
+
+def alert_run_error(err, opts, run, now):
+    """Send one alert for an error that ended the run, at most once per --repeat-min.
+
+    Its time is kept in its own file, not in the state file: the state file, or the
+    code that saves it, may be what broke. Only the error's type is sent, never its text.
+    """
+    line = "stall-guard %s: CANNOT_READ: run: unexpected %s" % (opts.machine, type(err).__name__)
+    if opts.test_label:
+        line = "%s %s" % (opts.test_label, line)
+    say(line)
+    path = opts.state + ".run-error"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            last = {"alerted": {"run": fh.read().strip()}}
+    except (OSError, ValueError):  # no file yet, or not readable: the alert is due
+        last = {}
+    if not due(last, "run", now, opts.repeat_min):
+        say("alert held (sent under %d min ago): %s" % (opts.repeat_min, line))
+        return
+    if not opts.send:
+        say("[dry-run] would alert: %s" % line)
+        return
+    # One channel at a time, so one that raises cannot stop the other or lose its "sent".
+    delivered = False
+    for off in ("sender", "alert_to"):
+        only = argparse.Namespace(**dict(vars(opts), **{off: None}))
+        if not (only.alert_to or only.sender):
+            continue
+        try:
+            notes, sent = alert(line, only, run=run)
+        except Exception as second:
+            notes, sent = ["FAILED: unexpected %s" % type(second).__name__], False
+        delivered = delivered or sent
+        say("alert: %s -> %s" % (line, "; ".join(notes)))
+    if not (opts.alert_to or opts.sender):
+        say("alert: %s -> no channel set (--alert-to or --sender)" % line)
+    if delivered and not opts.test_label:  # a failed alert is not recorded, so the next run retries
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        except OSError as second:
+            say("run error time not saved, so this alert repeats next run: %s" % second)
 
 
 def _main(opts, post, run, now):

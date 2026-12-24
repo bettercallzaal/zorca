@@ -581,5 +581,114 @@ class VerdictFive(Base):
         self.assertEqual(reaps, [0, 60])
 
 
+class VerdictSix(Base):
+    """Verdict of 23 Dec at 41d492f7: an error outside the reads must alert too."""
+
+    def setUp(self):
+        super().setUp()
+        self.real_save = sg.save_state
+        self.addCleanup(setattr, sg, "save_state", self.real_save)
+
+    def break_late(self):
+        def boom(path, state):  # the last step of a run; not an OSError, so nothing local catches it
+            raise RuntimeError("private detail")
+        sg.save_state = boom
+
+    def at(self, minute, run, extra=("--send",)):
+        return self.go(list(extra), run, now=NOW + datetime.timedelta(minutes=minute))
+
+    def test_late_error_sends_one_alert(self):
+        self.break_late()
+        run = FakeRun([pane(1)])
+        self.assertEqual(self.at(0, run), 2)
+        self.assertEqual(run.kinds(), ["list", "mail"])
+        mail = run.calls[-1]
+        subject = mail[mail.index("--subject") + 1]
+        self.assertIn("CANNOT_READ: run: unexpected RuntimeError", subject)
+        self.assertNotIn("private detail", " ".join(mail))
+
+    def test_lasting_error_alerts_once_an_hour(self):
+        self.break_late()
+        sent = []
+        for minute in range(0, 130, 10):
+            run = FakeRun([pane(1)])
+            self.assertEqual(self.at(minute, run), 2)
+            sent += [minute] * run.kinds().count("mail")
+        self.assertEqual(sent, [0, 60, 120])
+
+    def test_clean_runs_between_errors_do_not_reset_the_hour(self):
+        sent = []
+        for minute in range(0, 70, 10):
+            if minute % 20:
+                sg.save_state = self.real_save
+            else:
+                self.break_late()
+            run = FakeRun([pane(1)])
+            self.assertEqual(self.at(minute, run), 0 if minute % 20 else 2)
+            sent += [minute] * run.kinds().count("mail")
+        self.assertEqual(sent, [0, 60])
+
+    def test_failed_send_is_safe_and_tried_again(self):
+        self.break_late()
+        self.assertEqual(self.at(0, FakeRun([pane(1)], mail_code=1)), 2)
+        run = FakeRun([pane(1)])
+        self.assertEqual(self.at(10, run), 2)
+        self.assertEqual(run.kinds().count("mail"), 1)
+        run = FakeRun([pane(1)])
+        self.at(20, run)
+        self.assertEqual(run.kinds().count("mail"), 0)
+
+    def test_send_that_raises_is_safe_and_does_not_stop_the_other_channel(self):
+        self.break_late()
+        for broken in ("mail", "sender"):
+            stamp = self.state + ".run-error"
+            if os.path.exists(stamp):
+                os.remove(stamp)
+            tried = []
+            for minute in (0, 10):
+                fake = FakeRun([pane(1)])
+
+                def run(argv, timeout=60, env=None):
+                    out = fake(argv, timeout, env)
+                    if fake.kinds()[-1] == broken:
+                        raise RuntimeError("send broke")
+                    return out
+                self.assertEqual(self.at(minute, run, ("--send", "--sender", "fake-sender")), 2)
+                tried.append(fake.kinds())
+            self.assertEqual(tried, [["list", "mail", "sender"], ["list"]], broken)
+
+    def test_every_send_raising_still_exits_2(self):
+        self.break_late()
+        fake = FakeRun([pane(1)])
+
+        def run(argv, timeout=60, env=None):
+            out = fake(argv, timeout, env)
+            if fake.kinds()[-1] == "mail":
+                raise RuntimeError("send broke")
+            return out
+        self.assertEqual(self.at(0, run), 2)
+        self.assertFalse(os.path.exists(self.state + ".run-error"))
+
+    def test_time_that_cannot_be_saved_still_alerts_and_exits_2(self):
+        self.break_late()
+        os.mkdir(self.state + ".run-error")
+        run = FakeRun([pane(1)])
+        self.assertEqual(self.at(0, run), 2)
+        self.assertEqual(run.kinds().count("mail"), 1)
+
+    def test_dry_run_and_test_label_save_nothing(self):
+        real = sg.find_catches
+        self.addCleanup(setattr, sg, "find_catches", real)
+
+        def boom(*args):
+            raise RuntimeError("late")
+        sg.find_catches = boom
+        for extra, mails in (((), 0), (("--send", "--test-label", "TEST"), 1)):
+            run = FakeRun([pane(1)])
+            self.assertEqual(self.at(0, run, extra), 2)
+            self.assertEqual(run.kinds().count("mail"), mails)
+            self.assertEqual(os.listdir(self.tmp.name), [])
+
+
 if __name__ == "__main__":
     unittest.main()
