@@ -22,8 +22,8 @@ import sys
 
 # lane name -> regex matched (case-insensitive) against the pane title
 LANES = [
-    ("Mac orchestrator", r"mac orchestrator|mac hourly tick"),
-    ("Desktop coordinator", r"desktop coordinator|coordinator"),
+    ("Mac orchestrator", r"^\W*mac: lead(?:$|[,(])|mac orchestrator|mac hourly tick"),
+    ("Desktop coordinator", r"^\W*desktop: lead(?:$|[,(])|desktop coordinator|coordinator"),
     ("Fractal lane", r"fractal lane"),
     ("Paragraph", r"paragraph"),
     ("Graders", r"grader|grade"),

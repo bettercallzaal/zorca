@@ -54,6 +54,13 @@ class OfficeViewTest(unittest.TestCase):
         d = desks[0]
         self.assertEqual((d["status"], d["ctx"], d["week"]), ("working", 24, 65))
 
+    def test_the_leads_new_names(self):
+        for title, desk in (("Mac: LEAD", 0), ("\u2733 Desktop: LEAD", 1)):
+            desks, _ = run([pane(title, "ctx 24% | week 65%")])
+            self.assertEqual(desks[desk]["status"], "working", title)
+        desks, _ = run([pane("Mac: lead form", "ctx 24%")])
+        self.assertNotEqual(desks[0]["status"], "working")
+
     def test_idle_and_unknown(self):
         desks, _ = run([pane("Fractal lane x", last=NOW - 10 * 60_000)])
         self.assertEqual(desks[2]["status"], "idle")

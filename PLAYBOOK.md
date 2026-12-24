@@ -176,8 +176,8 @@ claim has to survive.
 
 ## Conventions to adopt
 
-1. **One pane per lane, titled by task.** `repo - what it is doing`, renamed
-   when the task changes (`orca terminal rename`). Never the auto-title.
+1. **One pane per lane, titled by task.** `Mac:` or `Desktop:`, then what it
+   is doing in plain words, renamed when the task changes (`orca terminal rename`). Never the auto-title.
 2. **Close panes when the lane ends.** A bare shell with no assignment is
    noise. Recreate takes one command
    (`orca terminal create --worktree path:<p> --command claude`).

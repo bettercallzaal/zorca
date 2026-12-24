@@ -43,7 +43,7 @@ One coordinator per machine (Zaal, 13 Dec 2026, LEVEL 9, ORD-2356), not yet on t
 - Each machine has one coordinator: the seat. No scheduled tick runs (Zaal, 17 Dec 2026). Every job runs in a session Zaal or the seat starts, never in one started by an automation.
 - Any other session that finds itself acting as coordinator or seat hands its open work to the seat and closes its own pane when its step is done. It never runs /clear.
 - Only the seat asks Zaal, in one batch on Waiting on Zaal. Workers send their questions to the seat.
-- Sessions that stay are named `Worker N, <order>`.
+- Tabs, threads and workspaces start with `Mac:` or `Desktop:`, then the job in plain words. Numbered workspace names, like `(9) site - building`, stay as they are for now. The leads are `Mac: LEAD` and `Desktop: LEAD`, and Zaal pastes only into those. A lead that gets a paste for the other machine does not start it (Zaal, 23 Dec 2026, ORD-2550). Details: `roles/`.
 - A duplicate check: if more than one live session is named coordinator, seat or tick (the extra sessions on Dec 13 were named 'Zorca coordinator hourly tick'), alert the seat. Each duplicate hands its work to the seat, then closes only its own pane once its current step is done. A duplicate never closes or deletes another session, row or branch; the seat still closes idle panes only under the standing go list (after a live check, never live work).
 
 Notion reorg (Zaal, 24 Nov 2026, ORD-461, https://app.notion.com/p/422074f5adac8110a76cc6b378ccd9ad), not yet on the laws page:
