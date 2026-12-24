@@ -100,6 +100,12 @@ Zaal's words: "move all to be children of the main orchestrator when we make new
 - Loops and multi-line shell never go inline: put them in a script under `scripts/` and run it by path, also under Monitor (`scripts/watch-prs`, `scripts/rename-lanes`).
 - Code and tests: `scripts/pane-guard/`. Load or reload with `scripts/pane-guard/install-launchd`.
 
+## Test copies (Zaal, 23 Dec 2026, ORD-2563)
+
+- When your review of a PR is posted, delete the test copy you made for it. First check that every commit in it is on GitHub and that it holds no unsaved files worth keeping. Delete only copies you made.
+- Under 15 GB free (`df -h`), make no new test copy. Read the PR on GitHub and say in the review that no local run was done.
+- Tell every reviewer you start both rules in its brief.
+
 ## Naming tabs, threads and workspaces (Zaal, 23 Dec 2026, ORD-2550)
 
 Zaal tells panes apart by name. On 23 Dec a Mac tab was called "ORD-2525 Desktop build", so he pasted a Desktop job into it. This replaces the 13 Dec naming rules.
