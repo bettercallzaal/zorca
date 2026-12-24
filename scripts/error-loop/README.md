@@ -47,18 +47,25 @@ list is cut short. Test 3 is NOT READ when a listed page is not in the answer.
   of the hours between. The runner then says the row can be marked Enforced. It
   marks nothing itself.
 - A FAIL after a pass reopens it and the note is due again.
-- NOT READ never counts as a pass or a fail. A test NOT READ for 2 hours is told in the `ZAAL` line.
+- NOT READ never counts as a pass or a fail.
 - A test marked `number_only` in `tests.json` (test 5 today) reports its number
   and gets no order note and no place in the 24 hour list.
 - An error at level 5 or higher that is not closed and has no test prints
   `FAILING: no test` every run. On the first day none is written back: the rows
   are listed for the lead. After that the note for a row is written once, five
   rows a run at most.
-- `CANARY` is the recurring made-up test. It must FAIL every hour. If it passes or
-  is NOT READ, the runner prints "the loop is down".
-- If the run before this one is more than 2 hours old, the runner prints "the loop is down".
-- A history line that cannot be read: nothing is called SOLVED on that run, every
-  pass clock starts again, and Zaal is told once.
+- `CANARY` is the recurring made-up test. It must FAIL every hour.
+- A failed read of the loop is a run where the made-up test passes or is NOT READ,
+  a test is NOT READ, or the run before is more than 2 hours old. Every failed
+  read is written to `history.jsonl` as a `down` line and printed as an `INFO`
+  line. Zaal is told "the loop is down" in the `ZAAL` line only when the same
+  cause is seen on two runs in a row, once for that outage, and at most twice in
+  24 hours. A run with no failed read ends the outage. The watchdog below does
+  not wait: it exits 2 on the first bad run.
+- A history line that cannot be read, or that is good JSON but names a kind, a
+  test or a verdict the script does not know: nothing is called SOLVED on that
+  run, every pass clock starts again, and Zaal is told once. So taking a test out
+  of `tests.json`, or renaming one, makes its old lines count this way once.
 - Two runs cannot overlap: a run holds `run.lock` in the state folder. A lock
   older than 30 minutes was left by a run that died and is taken over.
 
@@ -73,9 +80,13 @@ Windows PowerShell does not expand `~`.
 
 - Test 1: Urgent orders that are Open for over an hour with no dated line from
   the last hour, or Claimed or Doing with no edit for 24 hours. A dated line is
-  a time like `2026-12-24T16:14` or like `11:14 AM ET Thu Dec 24`. A line the
-  loop wrote itself is not counted as somebody being on the order. Rows marked
-  standing are left out.
+  a time like `2026-12-24T16:14` or like `11:14 AM ET Thu Dec 24`, also when it
+  is the very first thing in the Result. A line the loop wrote itself is not
+  counted as somebody being on the order, and a person's line under it in the
+  same hour is. Rows marked standing are left out. Marked means one of two
+  marks: the Order starts with the word Standing, or the words "standing lane"
+  are in the Order or the Result. The letters alone are not a mark, so "standing
+  rule", "outstanding" and "understanding" leave the row in the count.
 - Test 2: a link needs `://`. The bare word http, as in "HTTP 200", is not one.
 - Test 5: only the newest dated line of the Result, taken from its first and
   last line. A number only.

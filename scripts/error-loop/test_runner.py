@@ -20,6 +20,7 @@ import runner  # noqa: E402
 NOW = dt.datetime(2026, 12, 24, 12, 8, 0, tzinfo=dt.timezone.utc)
 SPEC = runner.load_tests(os.path.join(HERE, "tests.json"))
 BY_ID = {t["id"]: t for t in SPEC["tests"]}
+IDS = runner.test_ids(SPEC)
 ROW_A = "a" * 32
 ROW_B = "b" * 32
 H = dt.timedelta(hours=1)
@@ -371,9 +372,10 @@ class Rules(unittest.TestCase):
         st, out = self.feed([(0, "FAIL"), (1, "NOT READ"), (2, "FAIL")])
         self.assertEqual(out[2], [])
 
-    def test_not_read_for_2_hours_is_told_once(self):
+    def test_not_read_causes_no_event_of_its_own(self):
+        # A failed read is counted by the run, two in a row, not by the test's own clock.
         _, out = self.feed([(0, "NOT READ"), (1, "NOT READ"), (2, "NOT READ"), (3, "NOT READ"), (4, "PASS"), (5, "NOT READ")])
-        self.assertEqual(out, [[], [], ["not_read_2h"], [], ["first_pass"], []])
+        self.assertEqual(out, [[], [], [], [], ["first_pass"], []])
 
 
 class WholeRuns(Base):
@@ -429,37 +431,101 @@ class WholeRuns(Base):
         self.assertTrue(any("[error loop T5] NOT READ at" in l and "Not a pass" in l for l in self.back(lines, "CHECK-FIELD")))
         self.assertIn("SUMMARY | pass 4 | fail 0 | not read 1 | no test 0", lines)
 
-    def test_made_up_test_passing_means_the_loop_is_down_told_once(self):
-        self.go()
-        lines = self.go(NOW + H, canary=0)
-        told = self.back(lines, "ZAAL")
-        self.assertEqual(len(told), 1)
-        self.assertIn("the loop is down", told[0])
-        self.assertIn("PASS", told[0])
-        self.assertEqual(self.back(self.go(NOW + 2 * H, canary=0), "ZAAL"), [])
-        self.go(NOW + 3 * H)
-        self.assertEqual(len(self.back(self.go(NOW + 4 * H, canary=0), "ZAAL")), 1)
+    def downs(self):
+        return [i for i in runner.read_history(self.state, IDS)[0] if i.get("kind") == "down"]
 
-    def test_made_up_test_missing_means_the_loop_is_down_even_on_the_first_run(self):
-        told = self.back(self.go(skip=("CANARY.json",)), "ZAAL")
+    def test_made_up_test_passing_is_told_on_the_second_run_in_a_row_once_for_the_outage(self):
+        self.go()
+        first = self.go(NOW + H, canary=0)
+        self.assertEqual(self.back(first, "ZAAL"), [])
+        self.assertIn("INFO | the made-up test did not fail: the loop is down", first)
+        self.assertTrue(any(l.startswith("INFO | failed read, written to the history and not told") and
+                            "run 1 in a row" in l for l in first))
+        told = self.back(self.go(NOW + 2 * H, canary=0), "ZAAL")
+        self.assertEqual(len(told), 1)
+        self.assertIn("the loop is down: the made-up test that must fail every hour read as PASS", told[0])
+        self.assertIn("seen on 2 runs in a row since " + runner.stamp(NOW + H), told[0])
+        for h in range(3, 9):  # the same outage: not told again, still written down
+            lines = self.go(NOW + h * H, canary=0)
+            self.assertEqual(self.back(lines, "ZAAL"), [])
+            self.assertTrue(any("already told about this outage" in l for l in lines))
+        self.go(NOW + 9 * H)  # a good run ends the outage
+        self.assertEqual(self.back(self.go(NOW + 10 * H, canary=0), "ZAAL"), [])
+        self.assertEqual(len(self.back(self.go(NOW + 11 * H, canary=0), "ZAAL")), 1)
+        self.assertEqual([(d["causes"], d["told"]) for d in self.downs()],
+                         [(["CANARY"], [])] + [(["CANARY"], ["CANARY"])] + [(["CANARY"], [])] * 7 + [(["CANARY"], ["CANARY"])])
+
+    def test_made_up_test_missing_on_the_first_run_is_written_down_and_told_on_the_second(self):
+        first = self.go(skip=("CANARY.json",))
+        self.assertEqual(self.back(first, "ZAAL"), [])
+        self.assertIn("INFO | the made-up test did not fail: the loop is down", first)
+        self.assertEqual(len(self.downs()), 1)
+        told = self.back(self.go(NOW + H, skip=("CANARY.json",)), "ZAAL")
         self.assertEqual(len(told), 1)
         self.assertIn("the loop is down", told[0])
         self.assertIn("NOT READ", told[0])
 
-    def test_a_gap_of_more_than_2_hours_prints_the_loop_is_down(self):
+    def test_one_gap_of_more_than_2_hours_is_written_down_and_not_told(self):
         self.go()
         self.assertEqual(self.back(self.go(NOW + 2 * H), "ZAAL"), [])
-        told = self.back(self.go(NOW + 5 * H), "ZAAL")
-        self.assertEqual(len(told), 1)
-        self.assertIn("the loop is down: no result was written for 3.0 hours", told[0])
+        self.assertEqual(self.downs(), [])
+        lines = self.go(NOW + 5 * H)
+        self.assertEqual(self.back(lines, "ZAAL"), [])
+        self.assertTrue(any("no result was written for 3.0 hours before this run" in l and "not told" in l for l in lines))
+        self.assertEqual([d["causes"] for d in self.downs()], [["gap"]])
+        self.assertEqual(self.back(self.go(NOW + 6 * H), "ZAAL"), [])
 
-    def test_one_test_not_read_for_2_hours_prints_one_message(self):
-        self.go(skip=("T5.json",))
-        self.assertEqual(self.back(self.go(NOW + H, skip=("T5.json",)), "ZAAL"), [])
-        told = self.back(self.go(NOW + 2 * H, skip=("T5.json",)), "ZAAL")
+    def test_a_second_gap_in_a_row_is_told(self):
+        self.go()
+        self.go(NOW + 3 * H)
+        told = self.back(self.go(NOW + 6 * H), "ZAAL")
         self.assertEqual(len(told), 1)
-        self.assertIn("the loop is down for these tests, not read: T5 for 2.0 hours", told[0])
-        self.assertEqual(self.back(self.go(NOW + 3 * H, skip=("T5.json",)), "ZAAL"), [])
+        self.assertIn("the loop is down: no result was written for 3.0 hours before this run", told[0])
+        self.assertIn("seen on 2 runs in a row", told[0])
+
+    def test_one_test_not_read_twice_in_a_row_prints_one_message(self):
+        self.assertEqual(self.back(self.go(skip=("T5.json",)), "ZAAL"), [])
+        told = self.back(self.go(NOW + H, skip=("T5.json",)), "ZAAL")
+        self.assertEqual(len(told), 1)
+        self.assertIn("the loop is down: T5 was not read (answer file missing), seen on 2 runs in a row", told[0])
+        for h in range(2, 30):
+            self.assertEqual(self.back(self.go(NOW + h * H, skip=("T5.json",)), "ZAAL"), [])
+
+    def loop_down_lines(self, hours, kw_of):
+        """Run once an hour (or as hours says) and return the hours at which Zaal got a loop-is-down line."""
+        told, self.printed = [], []
+        for h in hours:
+            lines = self.go(NOW + h * H, **kw_of(h))
+            self.printed += lines
+            zaal = self.back(lines, "ZAAL")
+            self.assertLessEqual(len(zaal), 1)
+            told += [h for l in zaal if "the loop is down" in l]
+        return told
+
+    def test_72_hours_made_up_test_not_read_every_other_hour_is_never_told(self):
+        # The review counted 36 lines here. Never two in a row, so none: all 36 are in the history.
+        told = self.loop_down_lines(range(0, 72), kw_of=lambda h: {"skip": ("CANARY.json",)} if h % 2 else {})
+        self.assertEqual(told, [])
+        self.assertEqual(len(self.downs()), 36)
+
+    def test_72_hours_one_test_not_read_3_hours_of_4_is_told_twice_a_day_at_most(self):
+        # The review counted 18 lines here (6 a day). Each 3 hour stretch is a new outage: two a day at most.
+        told = self.loop_down_lines(range(0, 72), kw_of=lambda h: {"skip": ("T5.json",)} if h % 4 != 3 else {})
+        self.assertEqual(told, [1, 5, 25, 29, 49, 53])
+        for h in told:
+            self.assertLessEqual(len([x for x in told if h <= x < h + 24]), 2)
+        self.assertEqual(len(self.downs()), 54)
+        self.assertTrue(any("Zaal was told 2 times in the last 24 hours, the most allowed" in l for l in self.printed))
+
+    def test_72_hours_a_loop_that_runs_every_3_hours_is_told_once(self):
+        # The review counted a line on every run here (8 a day). One outage: one line.
+        told = self.loop_down_lines(range(0, 73, 3), kw_of=lambda h: {})
+        self.assertEqual(told, [6])
+        self.assertEqual(len(self.downs()), 24)
+
+    def test_a_test_that_is_never_read_does_not_hide_a_later_outage(self):
+        told = self.loop_down_lines(range(0, 12), kw_of=lambda h: {"skip": ("T5.json",), "canary": 0 if h >= 8 else 1})
+        self.assertEqual(told, [1, 9])
 
     def test_level_5_error_with_no_test_shows_as_failing_no_test(self):
         covered = BY_ID["T4"]["error_rows"][0]
@@ -504,7 +570,7 @@ class WholeRuns(Base):
             fh.write("not json\n")
         lines = self.go(NOW + H)
         self.assertTrue(any("1 history lines could not be read" in l for l in lines))
-        items, bad = runner.read_history(self.state)
+        items, bad = runner.read_history(self.state, IDS)
         self.assertEqual(bad, 1)
         self.assertEqual(len([i for i in items if i.get("test")]), 12)
         self.assertEqual([i["run"] for i in items if i.get("kind") == "run"], [1, 2])
@@ -577,8 +643,51 @@ class Sql(unittest.TestCase):
         self.assertEqual(self.t1("[made-up lane] %s on it\n%s" % (self.new, note)), 0)
 
     def test_t1_leaves_out_rows_marked_standing(self):
+        # The marks: the Order starts with the word Standing, or the words "standing lane" are in the Order or the Result.
         self.assertEqual(self.t1("made-up text", title="Standing lane: made-up"), 0)
-        self.assertEqual(self.t1("row stays Open (standing)"), 0)
+        self.assertEqual(self.t1("made-up text", title="Standing: made-up"), 0)
+        self.assertEqual(self.t1("made-up text", title="Standing grader ORD-1: made-up"), 0)
+        self.assertEqual(self.t1("made-up text", title="[made-up] the Sparkz standing lane"), 0)
+        self.assertEqual(self.t1("work remains, left Open. Standing lane, not done by being started"), 0)
+        self.assertEqual(self.t1("Sent back: this is a standing lane and stays Open"), 0)
+
+    def test_t1_counts_a_row_that_only_holds_the_letters_standing(self):
+        # Round 2 blocker: the word anywhere took 7 live urgent orders out of the count. These are the words near it.
+        for result in ("NOT DONE: Zaal's standing rule says the author never grades",
+                       "may be gone under the standing go list ORD-1",
+                       "the tick line to an idle standing pane only",
+                       "2 of 2 SUCCESS. The Mac standing grader posted a verdict",
+                       "the same head leaves the CLEAN standing. Reported to the seat",
+                       "only there: made-up-standing-loop",
+                       "we have an understanding of the bug, outstanding work left",
+                       "row stays Open (standing)"):
+            self.assertEqual(self.t1(result), 1, result)
+        for title in ("Fix the outstanding made-up bug", "[made-up] Understanding the standing rule",
+                      "Made-up: a long standing problem", "Outstanding: made-up", "Standingroom made-up"):
+            self.assertEqual(self.t1("made-up text", title=title), 1, title)
+        n, ids = self.ask("T1", [self.open_row(1, "the standing go list"), self.open_row(2, "x", title="Standing lane: made-up"),
+                                 self.open_row(3, "this is a standing lane"), self.open_row(4, "Zaal's standing rule")])
+        self.assertEqual((n, ids), (2, [1, 4]))
+
+    def test_t1_reads_a_time_at_the_very_start_of_the_result(self):
+        # Round 2 item 2: with nothing in front of it the time was not read, so the order was counted.
+        ten_ago = self.now - dt.timedelta(minutes=10)
+        self.assertEqual(self.t1("%s made-up lead, on it" % et_text(ten_ago, self.now)), 0)
+        self.assertEqual(self.t1("%s made-up lead, on it" % et_text(self.now - 3 * H, self.now)), 1)
+        local = ten_ago - dt.timedelta(hours=runner.et_to_utc_hours(self.now))
+        self.assertEqual(self.t1("%s %d made-up lead, on it" % (local.strftime("%H:%M ET %a %b"), local.day)), 0)
+        self.assertEqual(self.t1(" %s made-up lead, on it" % et_text(ten_ago, self.now)), 0)
+        self.assertEqual(self.t1("ET Thu Dec 24 with no clock time"), 1)
+        self.assertEqual(self.t1("9 ET Thu Dec 24"), 1)
+
+    def test_t1_reads_a_persons_line_under_the_loops_own_line_in_the_same_hour(self):
+        # Round 2 item 3: only the first time of the hour was tested, and that one was the loop's own.
+        note = "[error loop T1] %s FAIL: made-up question" % self.new
+        self.assertEqual(self.t1("%s\n[made-up lane] %s on it" % (note, self.new)), 0)
+        self.assertEqual(self.t1("%s\n[made-up lane] %s on it\nolder made-up line" % (note, self.new)), 0)
+        # Two lines of the loop's own are still nobody, and so is an old line of a person's.
+        self.assertEqual(self.t1("%s\n[error loop T5] %s FAIL: made-up" % (note, self.new)), 1)
+        self.assertEqual(self.t1("%s\n[made-up lane] %s on it" % (note, runner.stamp(self.now - 3 * H))), 1)
 
     def test_t1_counts_claimed_or_doing_rows_with_no_edit_for_24_hours(self):
         long_ago = runner.stamp(self.now - 30 * H)
@@ -624,6 +733,8 @@ class Sql(unittest.TestCase):
         self.assertEqual(self.t5("[w] %s ok\n[c] old line UNVERIFIED" % at(1)), 0)
         self.assertEqual(self.t5("all good"), 0)
         self.assertEqual(self.t5(None), 0)
+        # A line that starts with the time (round 2 item 2).
+        self.assertEqual(self.t5("[w] %s wrote\n%s MISSING STEP" % (at(2), et_text(self.now - H, self.now))), 1)
 
 
 class MustFix(Base):
@@ -681,6 +792,54 @@ class MustFix(Base):
         told = self.back(self.go(NOW + 4 * H), "ZAAL")
         self.assertEqual(len(told), 1)
         self.assertIn("2 history lines could not be read", told[0])
+
+    def change_the_fail_line(self, old, new):
+        path = runner.history_path(self.state)
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        hit = [i for i, l in enumerate(lines) if '"test": "T1"' in l and '"verdict": "FAIL"' in l]
+        self.assertEqual(len(hit), 1)
+        self.assertIn(old, lines[hit[0]])
+        lines[hit[0]] = lines[hit[0]].replace(old, new)
+        json.loads(lines[hit[0]])  # still good JSON
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+
+    def test_2_a_fail_line_changed_to_an_unknown_verdict_or_test_is_a_damaged_line(self):
+        # Round 2 item 4: the line was still good JSON, so it was skipped without a word and T1 was called SOLVED early.
+        for old, new in (('"verdict": "FAIL"', '"verdict": "FAILED"'), ('"test": "T1"', '"test": "T9"'),
+                         ('"test": "T1"', '"kind": "note", "test": "T1"')):
+            shutil.rmtree(self.state, ignore_errors=True)
+            for h in range(0, 13):
+                self.go(NOW + h * H)
+            self.go(NOW + 13 * H, t1=1)
+            for h in range(14, 25):
+                self.go(NOW + h * H)
+            self.change_the_fail_line(old, new)
+            self.assertEqual(runner.read_history(self.state, IDS)[1], 1, new)
+            lines = self.go(NOW + 25 * H)
+            self.assertFalse([l for l in lines if "SOLVED:" in l], new)
+            told = self.back(lines, "ZAAL")
+            self.assertEqual(len(told), 1, new)
+            self.assertIn("1 history lines could not be read or are not lines this script writes", told[0])
+            self.assertEqual(self.back(self.go(NOW + 26 * H), "ZAAL"), [])
+
+    def test_2_every_line_the_runner_writes_is_a_known_line_and_odd_ones_are_not(self):
+        self.go(t1=1, skip=("T5.json",), errors=[(ROW_A, "7")])
+        self.go(NOW + H, t1=1, skip=("T5.json",))
+        self.go(NOW + 25 * H, t1=1, errors=[(ROW_A, "7")])
+        items, bad = runner.read_history(self.state, IDS)
+        self.assertEqual(bad, 0)
+        self.assertEqual({i.get("kind") for i in items}, {None, "run", "order_note", "down", "no_test_told"})
+        at = runner.stamp(NOW)
+        for odd in ({"at": at, "kind": "run", "run": "7"}, {"at": at, "kind": "run"}, {"at": at, "kind": "down", "causes": "gap", "told": []},
+                    {"at": at, "kind": "damage_told", "count": True}, {"at": at, "kind": "order_note", "order": "ORD-1", "test": "T9"},
+                    {"at": at, "test": ["T1"], "verdict": "PASS"}, {"at": at, "test": "T1", "verdict": "pass"}, {"at": at}):
+            self.assertFalse(runner.known_line(odd, IDS), odd)
+        with open(runner.history_path(self.state), "a") as fh:
+            fh.write(json.dumps({"at": at, "kind": "run", "run": "7"}) + "\n")
+        self.assertEqual(runner.read_history(self.state, IDS)[1], 1)
+        self.assertEqual(runner.main(["status", "--state", self.state]), 0)
 
     def test_3_lost_history_cannot_run_without_the_first_run_flag(self):
         files = self.world()
@@ -765,7 +924,7 @@ class LeadDecisions(Base):
         with open(path, "wb") as fh:
             fh.write(raw[:-20])
         self.go(NOW + H)
-        items, bad = runner.read_history(self.state)
+        items, bad = runner.read_history(self.state, IDS)
         self.assertEqual(bad, 1)
         self.assertEqual([i["run"] for i in items if i.get("kind") == "run"], [1, 2])
         self.assertEqual(len([i for i in items if i.get("test") and i["run"] == 2]), 6)
@@ -802,10 +961,11 @@ class LeadDecisions(Base):
 
     def test_everything_for_zaal_in_one_run_is_one_line(self):
         self.go(t1=3)
+        self.assertEqual(self.back(self.go(NOW + 3 * H, t1=3, canary=0), "ZAAL"), [])
         lines = self.go(NOW + 30 * H, t1=3, canary=0)
         told = self.back(lines, "ZAAL")
         self.assertEqual(len(told), 1)
-        for part in ("no result was written for 30.0 hours", "the made-up test", "still failing after 24 hours: T1"):
+        for part in ("no result was written for 27.0 hours", "the made-up test", "still failing after 24 hours: T1"):
             self.assertIn(part, told[0])
 
     def test_t5_is_a_number_only_with_no_order_note_and_no_message(self):

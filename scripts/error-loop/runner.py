@@ -26,9 +26,13 @@ The rules, in step() and run() below:
     most of the hours between
   - a fail after a pass reopens it and the note is due again
   - the made-up test (CANARY) must fail every hour. If it passes or cannot be read,
-    or the last result is more than 2 hours old, "the loop is down" is printed
-  - a history line that cannot be read prints no SOLVED on that run, starts every
-    pass clock again and is told to Zaal once
+    a test cannot be read, or the last result is more than 2 hours old, that run is
+    a failed read and is written to the history. Zaal is told "the loop is down"
+    only when the same cause is seen on two runs in a row, once for that outage,
+    and at most twice in 24 hours. The rest stays in the history
+  - a history line that cannot be read, or that names a kind, test or verdict this
+    script does not know, prints no SOLVED on that run, starts every pass clock
+    again and is told to Zaal once
   - with no history the run needs --first-run; without it the run cannot run
   - on the first day no "no test" line is written back; the rows are only listed
 
@@ -64,6 +68,9 @@ STILL_FAILING_S = 24 * 3600
 SOLVED_GAP_S = 24 * 3600
 DAY_S = 24 * 3600      # one order note per order in this long; no "no test" writes this long after the first run
 DOWN_S = 2 * 3600
+DOWN_IN_A_ROW = 2      # Zaal is told "the loop is down" when a cause is seen on this many runs in a row
+DOWN_TOLD_A_DAY = 2    # and at most this many times in 24 hours; the rest is only written to the history
+KINDS = ("run", "no_test_told", "order_note", "damage_told", "down")  # the history lines that are not a test result
 LOCK_STALE_S = 1800    # a lock file older than this was left by a run that died
 NO_TEST_WRITES = 5     # at most this many "no test" notes are written back in one run
 HEX32 = re.compile(r"[0-9a-f]{32}", re.ASCII)
@@ -176,6 +183,8 @@ def stamp_levels(inner, stamps, now):
 
     et:  the first time written like "11:14 AM ET Thu Dec 24" or "11:05 ET Sun Dec 13".
          It has no year: this year, or last year when that would be in the future.
+         The 8 characters before " ET " are read from the text with 8 spaces put in
+         front, so a time that is the very first thing in the text is read too.
     iso: the first time written like 2026-12-24T12:08:00Z, 2026-12-24 12:08 or 2026-12-24.
     """
     et = [(c["of"], c["as"]) for c in stamps if c["stamp"] == "et"]
@@ -184,7 +193,7 @@ def stamp_levels(inner, stamps, now):
     digit = "BETWEEN '0' AND '9'"
     levels = [
         ["instr({of}, ' ET ') AS {n}_q"],
-        ["CASE WHEN {n}_q > 8 THEN substr({of}, {n}_q - 8, 8) ELSE '' END AS {n}_head",
+        ["CASE WHEN {n}_q > 0 THEN substr('        ' || {of}, {n}_q, 8) ELSE '' END AS {n}_head",
          "substr({of}, {n}_q + 4, 10) AS {n}_tail"],
         ["CASE WHEN substr({n}_head, 7, 2) IN ('AM', 'PM') THEN substr({n}_head, 1, 5) ELSE substr({n}_head, 4, 5) END AS {n}_clock",
          "instr('" + MONTHS + "', substr({n}_tail, 5, 3)) AS {n}_mon",
@@ -482,9 +491,36 @@ def check_state_dir(state):
     return path
 
 
-def read_history(state):
+def known_line(item, tests):
+    """Is this history line one this script writes? `tests` is the set of test ids in the tests file."""
+    if not isinstance(item, dict):
+        return False
+    whole = lambda v: isinstance(v, int) and not isinstance(v, bool)
+    kind = item.get("kind")
+    if kind is None:
+        return isinstance(item.get("test"), str) and item["test"] in tests and item.get("verdict") in (PASS, FAIL, NOT_READ)
+    if kind == "run":
+        return whole(item.get("run"))
+    if kind == "damage_told":
+        return whole(item.get("count"))
+    if kind == "order_note":
+        return isinstance(item.get("test"), str) and item["test"] in tests and isinstance(item.get("order"), str)
+    if kind == "no_test_told":
+        return isinstance(item.get("row"), str)
+    if kind == "down":
+        return all(isinstance(item.get(k), list) and all(isinstance(c, str) for c in item[k]) for k in ("causes", "told"))
+    return False
+
+
+def test_ids(spec):
+    return {t["id"] for t in spec["tests"]}
+
+
+def read_history(state, tests):
     """(lines, how many could not be read). A line that cannot be read is counted, and its place
-    is kept as {"kind": "damaged"}: what it said is not known, so no pass clock may run across it."""
+    is kept as {"kind": "damaged"}: what it said is not known, so no pass clock may run across it.
+    A line that is good JSON but names a kind, test or verdict this script does not know is
+    damaged too: a changed FAIL line must not pass without a word."""
     lines, bad = [], 0
     try:
         with open(history_path(state), encoding="utf-8-sig") as fh:
@@ -494,6 +530,8 @@ def read_history(state):
                 try:
                     item = json.loads(raw)
                     parse(item["at"])
+                    if not known_line(item, tests):
+                        raise ValueError("unknown line")
                     lines.append(item)
                 except (ValueError, KeyError, TypeError):
                     bad += 1
@@ -544,7 +582,6 @@ def step(st, verdict, at):
         elif not st.get("told_24h") and (at - st["fail_since"]).total_seconds() >= STILL_FAILING_S:
             st["told_24h"] = True
             events.append("still_failing_24h")
-        st["not_read_since"] = None
     elif verdict == PASS:
         if st.get("phase") in (None, "failing") or st.get("pass_since") is None:
             if st.get("phase") in (None, "failing"):
@@ -557,13 +594,8 @@ def step(st, verdict, at):
             if st["phase"] == "passing" and gap >= SOLVED_GAP_S and len(st["pass_hours"]) * 2 > gap // 3600:
                 st["phase"] = "solved"
                 events.append("solved")
-        st["not_read_since"] = None
-    else:  # NOT READ is never a pass and never a fail: it does not start, break or finish anything
-        if not st.get("not_read_since"):
-            st.update(not_read_since=at, told_not_read=False)
-        elif not st.get("told_not_read") and (at - st["not_read_since"]).total_seconds() >= DOWN_S:
-            st["told_not_read"] = True
-            events.append("not_read_2h")
+    # NOT READ is never a pass and never a fail: it does not start, break or finish anything.
+    # run_locked() counts it as a failed read of the loop.
     st["last"], st["last_at"] = verdict, at
     return events
 
@@ -578,7 +610,8 @@ def restart_pass_clocks(states):
 def replay(lines):
     """Everything the rules need, worked out from the history lines in order."""
     h = {"states": {}, "last_run": None, "first_run": None, "runs": 0, "told": set(),
-         "noted": {}, "order_noted": {}, "damage_told": 0}
+         "noted": {}, "order_noted": {}, "damage_told": 0,
+         "down": {}, "down_told_at": [], "run_was_down": False}
     for item in lines:
         kind = item.get("kind")
         if kind == "damaged":
@@ -586,8 +619,19 @@ def replay(lines):
             continue
         at = parse(item["at"])
         if kind == "run":
+            end_outages(h)
             h["last_run"], h["runs"] = at, max(h["runs"], int(item.get("run", 0)))
             h["first_run"] = h["first_run"] or at
+        elif kind == "down":
+            # One failed read of the loop: how many runs in a row each cause has been seen, and whether it was told.
+            seen = {}
+            for cause in item["causes"]:
+                old = h["down"].get(cause, {"runs": 0, "since": at, "told": False})
+                seen[cause] = {"runs": old["runs"] + 1, "since": old["since"],
+                               "told": old["told"] or cause in item["told"]}
+            h["down"], h["run_was_down"] = seen, True
+            if item["told"]:
+                h["down_told_at"].append(at)
         elif kind == "no_test_told":
             h["told"].add(item.get("row"))
         elif kind == "order_note":
@@ -598,7 +642,15 @@ def replay(lines):
             restart_pass_clocks(h["states"])
         elif item.get("test") and item.get("verdict") in (PASS, FAIL, NOT_READ):
             step(h["states"].setdefault(item["test"], {}), item["verdict"], at)
+    end_outages(h)
     return h
+
+
+def end_outages(h):
+    """A run that wrote no failed read ends every outage: the next failed read is the first of a new one."""
+    if not h["run_was_down"]:
+        h["down"] = {}
+    h["run_was_down"] = False
 
 
 def hours(seconds):
@@ -618,7 +670,7 @@ def run(spec, answers, state, now, files=None, out=print, first_run=False):
 
 
 def run_locked(spec, answers, state, now, files, out, first_run):
-    lines, bad = read_history(state)
+    lines, bad = read_history(state, test_ids(spec))
     if not lines and not first_run:
         raise CannotRun("no history was found in the state folder. If this is the first run ever, run it once "
                         "with --first-run. If it is not, the history was lost: tell the lead")
@@ -628,6 +680,7 @@ def run_locked(spec, answers, state, now, files, out, first_run):
     states, last_run = h["states"], h["last_run"]
     run_no, at = h["runs"] + 1, stamp(now)
     new, write_back, zaal = [{"at": at, "kind": "run", "run": run_no}], [], []
+    down = {}  # what makes this run a failed read of the loop: a short name, then the words for Zaal
     out("ERROR-LOOP | run %d | %s" % (run_no, at))
     if first_run:
         out("INFO | first run: a new history starts here")
@@ -637,11 +690,11 @@ def run_locked(spec, answers, state, now, files, out, first_run):
         # What the line said is not known, so nothing is called solved on this run and every pass clock starts again.
         restart_pass_clocks(states)
         new.append({"at": at, "kind": "damage_told", "count": bad})
-        zaal.append("%d history lines could not be read. A fail may be lost, so nothing is called SOLVED on this run "
+        zaal.append("%d history lines could not be read or are not lines this script writes. A fail may be lost, so nothing is called SOLVED on this run "
                     "and every pass clock starts again at %s." % (bad, at))
     if last_run and (now - last_run).total_seconds() > DOWN_S:
-        zaal.append("the loop is down: no result was written for %s hours (last one %s). "
-                    "This run at %s is the first one since." % (hours((now - last_run).total_seconds()), stamp(last_run), at))
+        down["gap"] = "no result was written for %s hours before this run (last one %s)" % (
+            hours((now - last_run).total_seconds()), stamp(last_run))
     try:
         _, owner_rows = read_counted(os.path.join(answers, "owners.json"), "owners", 50, now)
         owners = {"ORD-%d" % rid: text for rid, text in owner_rows}
@@ -659,16 +712,13 @@ def run_locked(spec, answers, state, now, files, out, first_run):
     for test, verdict, n, why in results:
         tid, number = test["id"], ("-" if n is None else str(n))
         st = states.setdefault(tid, {})
-        before = st.get("last")
         events = step(st, verdict, now)
         new.append({"at": at, "run": run_no, "test": tid, "verdict": verdict, "n": n, "why": why})
         out("RESULT | %s | %s | %s | %s | %s" % (tid, verdict, number, why, at))
         if test.get("recurring_test"):
             if not canary_ok:
                 out("INFO | the made-up test did not fail: the loop is down")
-                if before in (None, FAIL):
-                    zaal.append("the loop is down: the made-up test that must fail every hour "
-                                "read as %s at %s (%s)." % (verdict, at, why))
+                down[tid] = "the made-up test that must fail every hour read as %s (%s)" % (verdict, why)
             continue
         tally[verdict] += 1
         rule = "pass is %d or fewer" % test["pass_when"]["max"]
@@ -700,8 +750,8 @@ def run_locked(spec, answers, state, now, files, out, first_run):
                 h["noted"][tid] = h["order_noted"][owner] = now
                 new.append({"at": at, "kind": "order_note", "order": owner, "test": tid})
         newly_24h = newly_24h or ("still_failing_24h" in events and not test.get("number_only"))
-        if "not_read_2h" in events and canary_ok:
-            not_read.append("%s for %s hours (%s)" % (tid, hours((now - st["not_read_since"]).total_seconds()), why))
+        if verdict == NOT_READ:
+            not_read.append((tid, "%s was not read (%s)" % (tid, why)))
     if newly_24h:
         # One list of every test still failing after 24 hours, not one line each.
         still = []
@@ -718,8 +768,29 @@ def run_locked(spec, answers, state, now, files, out, first_run):
             still.append("%s for %s hours, number now %s (pass is %d or fewer), %s" % (
                 test["id"], hours(failing_for), "not read" if n is None else n, test["pass_when"]["max"], block))
         zaal.append("still failing after 24 hours: %s." % "; ".join(still))
-    if not_read:
-        zaal.append("the loop is down for these tests, not read: %s." % "; ".join(not_read))
+    if canary_ok:  # with the made-up test itself not failing, that one cause says it all
+        down.update(not_read)
+    if down:
+        # A failed read. Every one is written to the history. Zaal is told when a cause is seen on two runs
+        # in a row, once for that outage, and at most twice in 24 hours.
+        runs = {c: h["down"].get(c, {}).get("runs", 0) + 1 for c in down}
+        due = [c for c in down if runs[c] >= DOWN_IN_A_ROW and not h["down"][c]["told"]]
+        told_today = len([t for t in h["down_told_at"] if (now - t).total_seconds() < DAY_S])
+        tell = due if told_today < DOWN_TOLD_A_DAY else []
+        if tell:
+            zaal.append("the loop is down: %s." % "; ".join(
+                "%s, seen on %d runs in a row since %s" % (down[c], runs[c], stamp(h["down"][c]["since"])) for c in tell))
+        for c in down:
+            if c in tell:
+                continue
+            if c in due:
+                held = "Zaal was told %d times in the last 24 hours, the most allowed" % told_today
+            elif runs[c] < DOWN_IN_A_ROW:
+                held = "run %d in a row, Zaal is told at %d" % (runs[c], DOWN_IN_A_ROW)
+            else:
+                held = "Zaal was already told about this outage"
+            out("INFO | failed read, written to the history and not told: %s (%s)" % (down[c], held))
+        new.append({"at": at, "kind": "down", "run": run_no, "causes": sorted(down), "told": sorted(tell)})
     if zaal:
         write_back.append("ZAAL | [error loop] " + " ".join(zaal))
     # Errors at level 5 or higher with no test.
@@ -766,7 +837,7 @@ def run_locked(spec, answers, state, now, files, out, first_run):
 
 def watchdog(spec, state, now, out=print):
     """For something outside the loop: is there a result from the last 2 hours, with the made-up test failing?"""
-    lines, _ = read_history(os.path.abspath(state))
+    lines, _ = read_history(os.path.abspath(state), test_ids(spec))
     h = replay(lines)
     states, last_run = h["states"], h["last_run"]
     canary = next(t["id"] for t in spec["tests"] if t.get("recurring_test"))
@@ -788,7 +859,7 @@ def watchdog(spec, state, now, out=print):
 
 
 def status(spec, state, out=print):
-    h = replay(read_history(os.path.abspath(state))[0])
+    h = replay(read_history(os.path.abspath(state), test_ids(spec))[0])
     states, last_run, runs = h["states"], h["last_run"], h["runs"]
     out("runs %d | last %s" % (runs, stamp(last_run) if last_run else "never"))
     for t in spec["tests"]:
