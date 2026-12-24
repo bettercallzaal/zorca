@@ -25,6 +25,11 @@ Standing order (Zaal, 7 Dec 2026, ORD-1837), not yet on the laws page:
 - A grading job drains the grade queue first when it is not empty. An open PR may only be CLEAN, being worked on, or on hold.
 - Two grades (Zaal, 13 Dec 2026, ORD-2389 item 2b, permanent): a code PR needs two CLEAN verdicts at the same full 40-character head, one Codex grade and one Claude grade. The Codex grade is a verdict on the seat form (`Seat evaluator verdict (...), head <40-hex>: **CLEAN**`, posted by bettercallzaal) whose parenthesis opens with `Codex`; the Claude grade is a verdict on that form whose parenthesis opens with Claude, Sonnet, Opus or Haiku. The model is always the first word: a form verdict whose first word is neither model is neither grade. This is exactly what `zao-merge` checks (zaal-dotfiles#1125), before it goes on any merge list; a docs-only or tests-only PR (only `.md`, `docs/` or `*-test` files) keeps one CLEAN (Zaal, ORD-2389 2b). No PR merges itself, docs-only and tests-only included: Zaal merges (Zaal, 17 Dec 2026).
 
+Test copies (Zaal, 23 Dec 2026, ORD-2563), not yet on the laws page:
+
+- Every lane deletes its own test copy of a PR when its review is posted. Before deleting, it checks that every commit is on GitHub and that there are no unsaved files worth keeping. It deletes only copies it made.
+- No new test copy when the machine has under 15 GB free. Read the PR on GitHub instead and say in the review that no local run was done.
+
 No orphan states (Zaal, 8 Dec 2026, ORD-1951), not yet on the laws page. Full table in `owners.md`:
 
 - Every status has exactly one agent queue that picks it up. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings.
