@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""iman-filer-check: is every contributor on an IMan lane row the allowed filer? (ORD-2180)
+
+  python3 scripts/iman-filer-check user://<id> [user://<id> ...]
+
+The allowed Notion user id is personal data, so it is not in this public repo. It is read
+from ~/.zao/iman-lane-filer, which holds that id and nothing else.
+
+Exit 0 only when that file holds one valid id and every contributor given is that id.
+Anything else exits 1 (fail closed). No id is ever printed. This checks ids only: the
+other conditions are in roles/iman-lanes.md, "Who filed it".
+"""
+import os
+import re
+import sys
+
+SETTING = os.path.join("~", ".zao", "iman-lane-filer")
+ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+
+
+def allowed_id():
+    """The id in the setting, or None when it is missing, unreadable or not exactly one id."""
+    try:
+        with open(os.path.expanduser(SETTING), encoding="utf-8-sig") as f:
+            value = f.read().strip()
+    except (OSError, UnicodeError):
+        return None
+    return value.lower() if ID.fullmatch(value) else None
+
+
+def main(contributors):
+    allowed = allowed_id()
+    if allowed is None:
+        print("FAIL: ~/.zao/iman-lane-filer is missing, unreadable or does not hold one Notion user id")
+        return 1
+    if not contributors:
+        print("FAIL: no contributors given")
+        return 1
+    if any(c.lower() != "user://" + allowed for c in contributors):
+        print("FAIL: a contributor is not the allowed filer")
+        return 1
+    print("PASS: every contributor is the allowed filer")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
