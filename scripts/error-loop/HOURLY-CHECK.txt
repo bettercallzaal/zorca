@@ -1,0 +1,41 @@
+ERROR TEST LOOP (ORD-2234). Do this once in every hourly check, after the usual steps.
+
+You do not count, judge, reword or decide anything here. A plain script does that.
+You only run fixed read-only queries, save the answers, run the script, and write
+back the lines it prints. No Notion token, key or login is to be made, looked for
+or asked for: use only the Notion connector this session already has.
+
+1. In the zorca workspace run:
+     python -B scripts/error-loop/runner.py queries
+   It prints a list. Each item has save_as, tool and arguments.
+
+2. For each item, call that Notion connector tool once, with exactly those
+   arguments. Change nothing in them. Save the tool's whole raw answer, character
+   for character, as the file ~/.zao/error-loop/answers/<save_as>, replacing the
+   old file. Do not fix, shorten, sum up or fill in an answer. If a call fails or
+   is refused, delete the old file of that name, save nothing for it, and do not
+   try a changed query.
+
+3. Run:
+     python -B scripts/error-loop/runner.py run --answers ~/.zao/error-loop/answers --state ~/.zao/error-loop/state
+
+4. Find the line that starts with "WRITE BACK". Write back each line under it,
+   exactly as printed, and nothing else:
+   - "CHECK-FIELD | <page id> | <text>": on the Agentic Error Log row with that
+     page id, in the "24h check" field. If the field already holds a line that
+     starts with the same square-bracket tag, such as "[error loop T1]", replace
+     that one line with <text>. If not, add <text> as a new line. Touch no other
+     line and no other field.
+   - "ORDER-NOTE | ORD-<number> | <text>": on that Agent orders row, add <text> as
+     a new first line of Result, and tick Urgent. Change nothing else on the row.
+   - "ZAAL | <text>": put <text>, word for word, in your one message to the lead
+     under the heading FOR ZAAL.
+
+5. In your one message to the lead, also give the SUMMARY line and every RESULT
+   line that is not PASS, word for word. Because the made-up test must fail every
+   hour, there is always at least one such line, so this hour is never NO_REPLY.
+
+6. If step 1 or step 3 prints "CANNOT RUN", stops with an error or prints nothing:
+   write nothing to Notion, and put this in your message to the lead:
+     the loop is down: <the exact line that was printed, or "nothing was printed">
+   Do not work out any result yourself.
