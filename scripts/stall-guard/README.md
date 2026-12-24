@@ -15,6 +15,7 @@ full contract.
 | PANES_OVER_CAP | more than 8 live agent panes (`connected` true and `orphaned` false; an agent pane missing either is CANNOT_READ) | same | `scripts/precheck/reap-stale-tabs` for each `--reap-prefix`: finished automation panes only |
 | CANNOT_READ | board, pane list or state file unreadable or the wrong shape | same | none; exit 2 |
 | CANNOT_READ: run | any other unexpected error during the run | same; its time is kept in `<state>.run-error` | the run stops there; exit 2 |
+| CANNOT_READ: state: not saved | the state file cannot be saved | one alert that also lists the other catches of that run; its time is kept in `<state>.run-error` | none; exit 2 |
 
 An action is saved as done before its script starts, and nothing is nudged or
 reaped if that save fails. The mark is taken back when the script could not
@@ -24,6 +25,13 @@ saved time that is in the future counts as due.
 An alert for an unexpected error goes out at most once per 60 minutes. If
 sending it fails, the run still exits 2 and the next run tries again. If its time
 file cannot be written, it repeats every run rather than going silent.
+
+A run with `--send` checks first that it can save its state. If it cannot, no
+catch is alerted by itself, because its time could not be kept and it would go
+out again every run. One alert says the state is not saved and lists the catches,
+at most once per 60 minutes, and nothing is nudged or reaped.
+
+An alert names the state file by its file name only, never its folder.
 
 Dry run is the default; `--send` alerts and acts. A catch alerts again only
 after 60 minutes while it lasts. It never closes a busy pane, never restarts
@@ -44,8 +52,10 @@ a live check).
 2. The restart allowlist: the seat's Orca handle mapped to `coordinator`, in a
    local file named by `ZORCA_WATCHER_PANES` (see `scripts/watcher/nudge`).
    Empty, the nudge sends nothing and exits 2.
-3. Optional phone alert: `--sender zao-notify.sh` once `tg.env` is on the
-   Desktop. Until then the alert is Orca mail only.
+3. Optional phone alert: `--sender <full path>/zao-notify.sh` once `tg.env` is
+   on the Desktop. Until then the alert is Orca mail only. On Windows a `.sh`
+   sender is started through bash (Git Bash where installed, or the bash on the
+   path). With no bash it cannot start and the run prints "sender FAILED".
 4. A Windows scheduled task every 10 minutes (a setting, so Zaal's go):
 
        schtasks /Create /SC MINUTE /MO 10 /TN "zorca stall-guard" /TR "python <repo>\scripts\stall-guard\stall-guard --send --alert-to <seat handle> --from <seat handle>"

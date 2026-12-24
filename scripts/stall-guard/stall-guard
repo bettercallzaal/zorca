@@ -72,6 +72,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -265,25 +266,26 @@ def load_state(path):
     "alerted" or "acted" may be absent (a file written before "acted" existed).
     When present, each must map a catch key to an ISO time.
     """
+    name = os.path.basename(path)  # the alert carries this text: the folder may hold a user name
     try:
         with open(path) as fh:
             data = json.load(fh)
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
-        raise CannotRead("state file unreadable: %s" % path)
+        raise CannotRead("state file unreadable: %s" % name)
     if not isinstance(data, dict):
-        raise CannotRead("state file is not a JSON object: %s" % path)
+        raise CannotRead("state file is not a JSON object: %s" % name)
     for kind in ("alerted", "acted"):
         if kind not in data:
             continue
         if not isinstance(data[kind], dict):
-            raise CannotRead('state file: "%s" is not an object: %s' % (kind, path))
+            raise CannotRead('state file: "%s" is not an object: %s' % (kind, name))
         for when in data[kind].values():
             try:
                 parse_iso(when)
             except CannotRead:
-                raise CannotRead('state file: "%s" holds a value that is not a time: %s' % (kind, path))
+                raise CannotRead('state file: "%s" holds a value that is not a time: %s' % (kind, name))
     return data
 
 
@@ -293,6 +295,31 @@ def save_state(path, state):
     with open(tmp, "w") as fh:
         json.dump(state, fh, indent=1, sort_keys=True)
     os.replace(tmp, path)
+
+
+def can_write_beside(path):
+    """Raise OSError when the temporary file a save needs cannot be written. Leaves the state file alone."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w"):
+        pass
+    os.remove(tmp)
+
+
+GIT_BASH = (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files (x86)\Git\bin\bash.exe")
+
+
+def sender_argv(sender, os_name=None, which=shutil.which, exists=os.path.exists):
+    """The command that starts the sender.
+
+    Windows cannot start a .sh file by itself (WinError 193), so there it is
+    started through bash: Git Bash where it is installed, or the bash on the path.
+    With no bash the file is started as given, which fails and is reported.
+    """
+    if (os_name or os.name) != "nt" or not sender.lower().endswith(".sh"):
+        return [sender]
+    bash = next((p for p in GIT_BASH if exists(p)), None) or which("bash") or which("sh")
+    return [bash, sender] if bash else [sender]
 
 
 # ---------------------------------------------------------------- actions
@@ -315,7 +342,7 @@ def alert(line, opts, run=run_cmd):
         out.append("orca mail %s" % ("sent" if code == 0 else "FAILED exit %s" % code))
     if opts.sender:
         env = dict(os.environ, NOTIFY_REPORT="1")
-        code, text = run([opts.sender, line, "rung:3"], env=env)
+        code, text = run(sender_argv(opts.sender) + [line, "rung:3"], env=env)
         word = "result=sent" if "result=sent" in (text or "") else None
         delivered = delivered or (code == 0 and word == "result=sent")
         word = word or ("result=held" if "result=held" in (text or "") else None)
@@ -418,7 +445,29 @@ def alert_run_error(err, opts, run, now):
     Its time is kept in its own file, not in the state file: the state file, or the
     code that saves it, may be what broke. Only the error's type is sent, never its text.
     """
-    line = "stall-guard %s: CANNOT_READ: run: unexpected %s" % (opts.machine, type(err).__name__)
+    alert_apart("stall-guard %s: CANNOT_READ: run: unexpected %s" % (opts.machine, type(err).__name__),
+                opts, run, now)
+
+
+def alert_state_not_saved(err, catches, opts, run, now):
+    """Send one alert when the state file cannot be saved, at most once per --repeat-min.
+
+    With no saved state every catch would alert again on every run and nothing
+    could be nudged or reaped. So the catches of this run ride in this one line,
+    and its hourly hold uses the same separate time file as a run error.
+    Only the error's type is sent, never its text: the text holds the full path.
+    """
+    line = "stall-guard %s: CANNOT_READ: state: not saved (%s), so nothing is nudged or reaped" % (
+        opts.machine, type(err).__name__)
+    head = "stall-guard %s: " % opts.machine
+    also = [text[len(head):] if text.startswith(head) else text for _, text in catches]
+    if also:
+        line += "; also: " + "; ".join(also)
+    alert_apart(line, opts, run, now)
+
+
+def alert_apart(line, opts, run, now):
+    """Send `line` with its hourly hold kept in <state>.run-error, away from the state file."""
     if opts.test_label:
         line = "%s %s" % (opts.test_label, line)
     say(line)
@@ -491,6 +540,18 @@ def _main(opts, post, run, now):
         errors.append(("state", str(err)))
         state = {}
 
+    # Before anything is sent: can this run save its state? If not, the stamps of
+    # an alert would be lost and it would go out again on every run.
+    save_fault = None
+    if opts.send and not opts.test_label:
+        try:
+            if any(source == "state" for source, _ in errors):
+                can_write_beside(opts.state)  # a bad state file is kept until its alert is delivered
+            else:
+                save_state(opts.state, state)
+        except OSError as err:
+            save_fault = err
+
     catches = find_catches(now, last_edit, panes, opts, errors)
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     if last_edit is not None:
@@ -498,6 +559,11 @@ def _main(opts, post, run, now):
             opts.machine, last_edit.strftime("%Y-%m-%dT%H:%M:%SZ"), int((now - last_edit).total_seconds() / 60)))
     if panes is not None:
         print("panes: %d live agent panes, cap %d" % (len(panes), opts.pane_cap))
+
+    if save_fault is not None:
+        print("state not saved: %s" % save_fault)
+        alert_state_not_saved(save_fault, catches, opts, run, now)
+        return 2
 
     # Fail closed: a failed read, or a TEST-labelled run, alerts only: it never
     # nudges and never reaps. A TEST run also saves no state (below).
@@ -576,8 +642,9 @@ def _main(opts, post, run, now):
         state["last_run"] = stamp
         try:
             save_state(opts.state, state)
-        except OSError as err:
+        except OSError as err:  # it could be saved at the start of this run and cannot now
             print("state not saved: %s" % err)
+            alert_state_not_saved(err, [], opts, run, now)
             return 2
     if not catches:
         print("all clear")

@@ -512,7 +512,11 @@ class VerdictFour(Base):
             self.assertEqual(self.run_at(10 * i, run, ["--reap-prefix", "tick"]), 2)
             self.assertNotIn("nudge", run.kinds())
             self.assertNotIn("reap", run.kinds())
-            self.assertEqual(run.kinds().count("mail"), 2)  # both catches still alert
+            # one alert for the failed save, with both catches in it, and held for the hour after
+            self.assertEqual(run.kinds().count("mail"), 1 if i == 0 else 0)
+            if i == 0:
+                for part in ("CANNOT_READ: state: not saved", "BOARD_QUIET", "PANES_OVER_CAP"):
+                    self.assertIn(part, self.mails(run)[0])
 
     def test_action_is_on_disk_before_its_script_starts(self):
         seen = []
@@ -688,6 +692,84 @@ class VerdictSix(Base):
             self.assertEqual(self.at(0, run, extra), 2)
             self.assertEqual(run.kinds().count("mail"), mails)
             self.assertEqual(os.listdir(self.tmp.name), [])
+
+
+class ReviewOfDec24(Base):
+    """Review of 24 Dec at aa6d7974: a failed state save went untold, a quiet board
+    mailed every run, a .sh sender could not start on Windows, and the alert held a full path."""
+
+    run_at, mails, put = VerdictFour.run_at, VerdictFour.mails, VerdictFour.put
+
+    def break_saves(self):
+        os.mkdir(self.state + ".tmp")  # every save fails; the state file itself reads as absent
+
+    def test_failed_save_on_a_healthy_board_alerts_once_an_hour(self):
+        self.break_saves()
+        sent = {}
+        for minute in range(0, 130, 10):
+            run = FakeRun([pane(1)])
+            self.assertEqual(self.run_at(minute, run, ago=5 - minute), 2, minute)  # the board stays fresh
+            sent[minute] = self.mails(run)
+            self.assertEqual(run.kinds(), ["list"] + ["mail"] * len(sent[minute]), minute)
+        self.assertEqual([m for m in sent if sent[m]], [0, 60, 120])
+        line = sent[0][0]
+        self.assertTrue(line.startswith("stall-guard Desktop: CANNOT_READ: state: not saved (PermissionError)")
+                        or line.startswith("stall-guard Desktop: CANNOT_READ: state: not saved (IsADirectoryError)"), line)
+        self.assertNotIn("also:", line)
+        self.assertNotIn(self.tmp.name, line)
+
+    def test_failed_save_on_a_quiet_board_alerts_once_an_hour_and_never_nudges(self):
+        self.break_saves()
+        sent = {}
+        for minute in range(0, 70, 10):
+            run = FakeRun([pane(1)])
+            self.assertEqual(self.run_at(minute, run, ago=90), 2, minute)
+            sent[minute] = self.mails(run)
+            self.assertNotIn("nudge", run.kinds(), minute)
+        self.assertEqual([m for m in sent if sent[m]], [0, 60])
+        self.assertEqual(len(sent[0]), 1)
+        self.assertIn("CANNOT_READ: state: not saved", sent[0][0])
+        self.assertIn("also: BOARD_QUIET: no Desktop Agent orders row edited for 90 min", sent[0][0])
+
+    def test_a_save_that_works_again_goes_back_to_the_usual_alerts(self):
+        self.break_saves()
+        self.assertEqual(self.run_at(0, FakeRun([pane(1)])), 2)
+        os.rmdir(self.state + ".tmp")
+        run = FakeRun([pane(1)])
+        self.assertEqual(self.run_at(10, run), 1)
+        self.assertEqual(run.kinds(), ["list", "mail", "nudge"])
+        self.assertTrue(self.mails(run)[0].startswith("stall-guard Desktop: BOARD_QUIET"))
+
+    def test_a_sh_sender_is_started_through_bash_on_windows(self):
+        git = sg.GIT_BASH[0]
+        self.assertEqual(sg.sender_argv("C:/x/zao-notify.sh", "nt", lambda n: None, lambda p: p == git),
+                         [git, "C:/x/zao-notify.sh"])
+        self.assertEqual(sg.sender_argv("zao-notify.SH", "nt", lambda n: "B:/bash.exe" if n == "bash" else None,
+                                        lambda p: False), ["B:/bash.exe", "zao-notify.SH"])
+        self.assertEqual(sg.sender_argv("zao-notify.sh", "nt", lambda n: None, lambda p: False), ["zao-notify.sh"])
+        self.assertEqual(sg.sender_argv("notify.exe", "nt", lambda n: "B:/bash.exe", lambda p: True), ["notify.exe"])
+        self.assertEqual(sg.sender_argv("/x/zao-notify.sh", "posix", lambda n: "/bin/bash", lambda p: True),
+                         ["/x/zao-notify.sh"])
+
+    @unittest.skipUnless(os.name == "nt" and len(sg.sender_argv("x.sh")) == 2, "needs Windows with bash")
+    def test_a_real_sh_sender_starts_on_windows(self):
+        sender = os.path.join(self.tmp.name, "made-up-notify.sh")
+        with open(sender, "w", newline="\n") as fh:
+            fh.write('#!/bin/sh\n[ "$NOTIFY_REPORT" = 1 ] && echo "result=sent $2"\n')
+        o = sg.build_parser().parse_args(["--sender", sender])
+        notes, delivered = sg.alert("made-up line", o)  # the real run_cmd
+        self.assertEqual((notes, delivered), (["sender result=sent"], True))
+
+    def test_a_bad_state_file_is_named_without_its_folder(self):
+        for text in ("[]", "{", '{"alerted": [1]}', '{"acted": {"k": "soon"}}'):
+            self.put(text)
+            run = FakeRun([pane(1)])
+            self.assertEqual(self.run_at(0, run, ago=5), 2, text)
+            line = self.mails(run)[0]
+            self.assertIn("CANNOT_READ: state", line, text)
+            self.assertIn("state.json", line, text)
+            self.assertNotIn(self.tmp.name, line, text)
+            self.assertNotIn(os.sep, line, text)
 
 
 if __name__ == "__main__":
