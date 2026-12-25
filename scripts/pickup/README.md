@@ -167,7 +167,9 @@ start, so the same order can be started again from it.
   `ok: true` and a `dispatchId`. Anything else is kept as "unknown" and turns
   the loop off. Whether `worker-start` returns at once is not known either; a
   wait over 300 seconds is kept as "unknown".
-- No CI job runs these tests. They run by hand.
+- CI runs these tests on every push (the `pickup gate tests` step of the
+  `python compiles` job, Linux, Python 3.12). They were also run by hand on
+  Windows, the only machine this is meant for.
 - A start from a scheduled job outside Orca is untested.
 - The hourly session that runs the two queries and saves the results is not
   written. Nothing schedules any of this.
