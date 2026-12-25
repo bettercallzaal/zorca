@@ -7,6 +7,8 @@
 -- BACKLOG = every other Open row. TODAY sorts Urgent first, then newest; BACKLOG sorts oldest first.
 -- The Agent orders views TODAY and BACKLOG show the same split, in whole days.
 -- Nothing is closed for age: the bucket only sets the pull order.
+-- total = how many Open rows are mine in all (ORD-2234). Up to 20 come back. If total is more than the rows you got,
+-- the list is cut: say so, and never read 20 as the whole list.
 -- Columns checked against the live Agent orders schema on 2026-12-13: url, "Order ID", "Order", "Status", "Urgent", "Agent", "Created", "Last edited time".
 -- The Desktop's [IMan] lane rows are left out: scripts/iman-lanes.sql lists every one of them (ORD-2180).
 WITH mine AS (
@@ -22,7 +24,7 @@ WITH mine AS (
     AND NOT ("Agent" = 'Desktop coordinator'
              AND (COALESCE("Order", '') LIKE '[IMan] OPEN LANE:%' OR COALESCE("Order", '') LIKE '[IMan] CLOSE LANE:%'))
 )
-SELECT "Order ID", "Order", "Status", "Urgent", url, bucket
+SELECT "Order ID", "Order", "Status", "Urgent", url, bucket, COUNT(*) OVER () AS total
 FROM mine
 ORDER BY bucket = 'BACKLOG',
          CASE WHEN bucket = 'TODAY' THEN "Urgent" END DESC,
