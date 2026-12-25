@@ -22,11 +22,16 @@ skips it, and every reason is printed.
   hold list    not in ~/.zao/ready-hold.txt. A missing file or a line that is not OWNER/REPO#N
                stops the whole merge, so a hold is never silently dropped
   verdict      newest verdict is the exact form, CLEAN, at the full current head, and no grader has given
-               any other word at that head. The capital token NEEDS_WORK or NOT CLEAN on any line of any
-               comment that is not a quote (>) is a no, and so is FAIL, BLOCK or REJECTED written as a verdict.
+               any other word at that head. The capital token NEEDS_WORK (also typed NEEDS\\_WORK) or NOT CLEAN
+               on any line of any comment or review text that is not a quote (>) is a no, and so is FAIL, BLOCK
+               or REJECTED written as a verdict. An alert box (> [!CAUTION]) is read, it is not a quote.
                No wording and no number on its line makes a no history: it blocks until a later exact CLEAN
-               at the live head from the same grader, or from Codex and Claude when it names none. A no in
-               small-letter prose ("this is not clean yet") is not read
+               at the live head from its grader. Its grader is the model on its "Grading lane:" line or on its
+               verdict line. Without one it belongs to Codex and Claude and both must post that CLEAN; a model
+               named in the words is never used. The skip line says who still has to. A comment counts at
+               the time it was last edited. The Mac second opinion's own CLEAN at the live head
+               ("VERDICT: CLEAN at <8 hex>" or "Mac second-opinion verdict ..., head <hex>: **CLEAN**",
+               naming its model) clears a no it gave in those forms, and is never a grade
   independent  the PR names "Author lane:", the verdict names "Grading lane:", and they differ
   two grades   a code change needs CLEAN from Codex and from Claude; docs-only and tests-only (.md, docs/,
                *-test) need one, from Codex or from Claude, unless they touch auth, money, onchain or Respect
@@ -44,6 +49,14 @@ TOTAL line, never as not merged, and the batch stops there.
 
 It cannot prove who wrote a comment: all lanes post from one GitHub account, so lane and checker
 names are what the comment says. A verdict that was never posted on the PR cannot be seen.
+
+Limits. A no in small-letter prose ("this is not clean yet") is not read, nor is the token spelled another
+way (NEEDSWORK, two spaces, NOT YET CLEAN). A CLEAN or a thank-you that names an old no in plain words
+("both NEEDS_WORK points are closed") is read as a no: the skip line shows the line, and the graders post
+again. After the Mac second opinion's own CLEAN a seat-form verdict must be the newest grade, or
+zao-merge-ready calls it OFF-FORM. A review's text counts at the time it was sent, not edited. A review that asks for changes is seen
+only while it is that person's latest review. A timeout outside the merge command ends in a traceback
+with no TOTAL line; the MERGED lines above it are true.
 
 Exit 0 done, 1 something was refused or failed while merging, 2 refused to run or could not read."""
 import argparse
@@ -100,11 +113,12 @@ _CLEAN = re.compile(r"^Seat evaluator (?:re-)?verdict(?: \([^\n]*\))?, head ([0-
 _NOBODY = ("", "none", "unknown", "tbd", "n/a", "na", "?")
 _JOINED = r"(?!_?[^\W_]|'|[-./]\w)"  # "Fail-closed", "block.ts" and "Blocker" are other words
 _NOT_CLEAN = r"NOT[\W_]{1,4}CLEAN"
+_NEEDS_WORK = r"NEEDS\\?[_ -]WORK"  # markdown tools write the underscore as \_, and GitHub shows it the same
 # In the first line, anywhere. "not clean" in small letters is prose there ("the tree was not clean").
-_NEG = re.compile(r"\b(?:NEEDS[_ -]WORK|CHANGES[_ -](?:NEEDED|REQUESTED)|(?-i:" + _NOT_CLEAN + r"))" + _JOINED, re.I)
+_NEG = re.compile(r"\b(?:" + _NEEDS_WORK + r"|CHANGES[_ -](?:NEEDED|REQUESTED)|(?-i:" + _NOT_CLEAN + r"))" + _JOINED, re.I)
 _BAD = r"(?:fail(?:ed|s)?|block(?:ed)?|reject(?:ed|s)?)"
 _BAD_CAPS = r"(?-i:FAIL(?:ED|S)?|BLOCK(?:ED)?|REJECT(?:ED|S)?)"
-_NO = r"(?:NEEDS[_ -]WORK|CHANGES[_ -](?:NEEDED|REQUESTED)|" + _NOT_CLEAN + r")"
+_NO = r"(?:" + _NEEDS_WORK + r"|CHANGES[_ -](?:NEEDED|REQUESTED)|" + _NOT_CLEAN + r")"
 # A no counts after a verdict word ("Re-grade: BLOCKED"), in bold, or as the first word of a line, alone or after a
 # grader's name ("Codex: FAIL. Do not ship."). In capitals any text may follow it. In small letters a plain
 # space must lead to a reason, so "Blocked users page looks right" and "fail closed is kept" are not verdicts.
@@ -118,9 +132,16 @@ _NEG_LINE = re.compile(
     r"(?:" + _NO + _JOINED + r"|" + _BAD_CAPS + _JOINED + r"(?!:\s*(?:0|none)\W*$)"
     r"|" + _BAD + _JOINED + r"(?!:\s*(?:0|none)\W*$)(?!\s+(?!" + _REASON + r")\w))", re.I)
 # The one rule that needs no reading of the words around it: the capital token, anywhere on a line.
-_TOKEN = re.compile(r"(?<![A-Za-z])(?:NEEDS[_ -]WORK|" + _NOT_CLEAN + r")(?![A-Za-z])")
+_TOKEN = re.compile(r"(?<![A-Za-z])(?:" + _NEEDS_WORK + r"|" + _NOT_CLEAN + r")(?![A-Za-z])")
 _NOWORD = r"(?:" + _NO + r"|" + _BAD + r")"
-_NO_AT = re.compile(r"\b" + _NOWORD + _JOINED, re.I)
+# A GitHub alert box. It is written like a quote and shown as a warning, so its lines are read.
+_ALERT = re.compile(r"^>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$", re.I)
+# The Mac Codex second opinion writes in its own two forms. Its no blocks, and its own CLEAN at the live head
+# (8 or more characters of it) clears a no given in those forms. It is never a grade.
+_MAC_FORM = re.compile(r"^(?:Mac second-opinion verdict\b|VERDICT:)")
+_MAC_CLEAN = re.compile(r"^(?:VERDICT: CLEAN at ([0-9a-f]{8,40})(?: \([^\n]*\))?"
+                        r"|Mac second-opinion verdict(?: \([^\n]*\))?, head ([0-9a-f]{8,40}): \*\*CLEAN\*\*)[ .]*$")
+_TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 # Only inside an exact-form CLEAN: an earlier no it names as past ("Previous verdict: NEEDS_WORK at <sha>, now
 # fixed", "The earlier NEEDS_WORK is fixed", "re-check after NEEDS_WORK"). The past word must sit right at the no.
 _PAST_NO = re.compile(r"\b(?:(?:earlier|previous|prior|old|older|former|last)\s+(?:(?:verdict|grade|re-?grade|review|"
@@ -131,7 +152,7 @@ _GRADERS = {"codex": "codex", "claude": "claude", "sonnet": "claude", "opus": "c
 _DOCS_OR_TESTS = re.compile(r"^docs/|\.md$|-test$")
 _MODELS = (("codex", re.compile(r"\b(?:codex|gpt)", re.I)),
            ("claude", re.compile(r"\b(?:claude|opus|sonnet|haiku|fable)\b", re.I)),
-           ("gemini", re.compile(r"\b(?:gemini|antigravity|neon)\b", re.I)))
+           ("gemini", re.compile(r"\b(?:gemini|antigravity)\b", re.I)))  # not "neon": it is also a database
 # Broad on purpose: a false hit asks for one more grade, a miss lets a money change in on one.
 _SENSITIVE = re.compile(r"auth(?!or(?!i[sz]))|login|session|middleware|permission|siwe|signer|wallet|treasur|payment|payout|money|financ|"
                         r"escrow|contract|on-?chain|token|respect|\.sol$", re.I)
@@ -166,6 +187,26 @@ def run_cmd(cmd, timeout=360):
 
 class ReadError(Exception):
     pass
+
+
+class Note(tuple):
+    """(login, body), the pair zao-merge reads, plus when it was last edited and whether it is a review."""
+
+    def __new__(cls, login, body, at="", review=False):
+        self = super().__new__(cls, (login, body))
+        self.at, self.review = at, review
+        return self
+
+
+def by_edit_time(notes):
+    """Comments and review texts in the order they were last written, so a comment edited into a no after the
+    grades stands after them. A review with no time goes last, where its no blocks. Comments with no time
+    (the tests' plain pairs; a real read refuses them) keep the given order."""
+    notes = list(notes)
+    timed = lambda n: bool(_TIME.match(getattr(n, "at", "") or ""))  # noqa: E731
+    if not all(timed(n) for n in notes if not getattr(n, "review", False)):
+        return notes
+    return sorted(notes, key=lambda n: n.at if timed(n) else "9")  # stable, and these times sort as text
 
 
 class GitHub:
@@ -211,9 +252,17 @@ class GitHub:
         return pr
 
     def comments(self, repo, number):
-        ok, rows = self.gate.pr_comments_read(repo, number)
-        if not ok:
-            raise ReadError("the PR comments could not be read")
+        """Every comment, all pages, in the order made: the read zao-merge makes (pr_comments_read), with the
+        edit time kept. A page or a row of the wrong shape, or a comment with no time, is a failed read."""
+        pages = self._json(["api", "repos/%s/issues/%d/comments?per_page=100" % (repo, number), "--paginate", "--slurp"])
+        rows = []
+        for page in pages if isinstance(pages, list) else [None]:
+            for c in page if isinstance(page, list) else [None]:
+                at = c.get("updated_at") or c.get("created_at") if isinstance(c, dict) else None
+                if not isinstance(at, str) or not _TIME.match(at):
+                    raise ReadError("the PR comments could not be read")
+                user = c.get("user") if isinstance(c.get("user"), dict) else {}
+                rows.append(Note(user.get("login") or "?", c.get("body") or "", at))
         return rows
 
     def has_workflows(self, repo):
@@ -251,29 +300,34 @@ def models_in(text):
     return {name for name, rx in _MODELS if rx.search(text)}
 
 
-def who_said_no(lines, body):
-    """The models whose later CLEAN clears a no: those named in front of its no word, on the comment's first
-    line or on its "Grading lane:" line. A model named only after the no word is part of the reason ("the neon
-    migration is missing"), so there only Codex and Claude count. When nobody is named it may be either
-    standing grader, so both must clear it."""
-    front, back = [ln for ln in body.splitlines() if "grading lane" in ln.lower()], []
-    for ln in lines:
-        m = _NO_AT.search(ln)
-        front.append(ln[:m.start()] if m else ln)
-        back.append(ln[m.end():] if m else "")
-    if first_line(body) not in lines:
-        front.append(first_line(body))
-    return models_in("\n".join(front)) or models_in("\n".join(back)) & {"codex", "claude"} or {"codex", "claude"}
+def who_said_no(body):
+    """The models whose later CLEAN clears a no. Only a "Grading lane:" line that names a model, or the line of
+    a verdict form, says who gave it. A model named anywhere else in the words is never used: "Codex was too
+    kind: NEEDS_WORK" is not Codex's no. With neither, the no belongs to Codex and Claude, and both must clear it."""
+    signed = models_in("\n".join(ln for ln in body.splitlines() if "grading lane" in ln.lower()))
+    word, _sha, bare = verdict_line(body)
+    if word or _MAC_FORM.match(bare):
+        signed |= models_in(bare)
+    return signed or {"codex", "claude"}
 
 
 def no_lines(body, clean_form=False):
     """Every line of a comment that says no: the capital token on a line that is not a quote, a no in the first
-    line, or a line that is a no by its form. In an exact-form CLEAN an earlier no named as past is not one."""
-    first, found = first_line(body), []
+    line, or a line that is a no by its form. The lines of an alert box (> [!CAUTION]) are read without their
+    mark. In an exact-form CLEAN an earlier no named as past is not one."""
+    first, found, boxed, quoted = first_line(body), [], False, False
     for raw in body.splitlines():
+        text = raw.strip()
+        if text.startswith(">"):
+            boxed = boxed if quoted else bool(_ALERT.match(text))
+        else:
+            boxed = False
+        quoted = text.startswith(">")
+        if boxed:
+            raw = text = text.lstrip("> \t")
         ln = _PAST_NO.sub("", raw) if clean_form else raw
         text = ln.strip()
-        if (_NEG_LINE.match(ln) or (not clean_form and text == first and _NEG.search(text))
+        if (_NEG_LINE.match(ln) or (not clean_form and raw.strip() == first and _NEG.search(text))
                 or (not text.startswith(">") and _TOKEN.search(text))):
             found.append(raw.strip())
     return found
@@ -291,26 +345,46 @@ def clean_from(gate, head, login, body, author):
     return named.pop() if len(named) == 1 and models_in(first.group(1)) == named else None
 
 
+def mac_clean_from(gate, head, login, body):
+    """The one model a Mac second-opinion CLEAN at this head names, on its first line or its "Grading lane:"
+    line, or None. It clears only a no given in the Mac forms."""
+    m = _MAC_CLEAN.match(first_line(body))
+    if login != gate.VERDICT_LOGIN or not m or not head.startswith(m.group(1) or m.group(2)):
+        return None
+    named = models_in(first_line(body) + "\n" + "\n".join(ln for ln in body.splitlines() if "grading lane" in ln.lower()))
+    return named.pop() if len(named) == 1 else None
+
+
 def needs_work_at(gate, head, comments, author=None):
-    """The line of a comment that still says no. A verdict naming this head with any other word than CLEAN
-    (NEEDS_WORK, FAIL, BLOCK, unknown) blocks for as long as the head stands. Every other no, from anyone and
-    whatever head, number or reason its line names, blocks until the same grader posts a later exact CLEAN at
-    this head: the order of the comments decides, never the words around the no. A loose read is safe here:
-    it can only block."""
-    standing = []  # [line, the models that still have to clear it]
-    for _login, body in comments:
-        body = body or ""
+    """None, or (line, owed) for a comment that still says no. owed is None for a verdict naming this head with
+    any other word than CLEAN (NEEDS_WORK, FAIL, BLOCK, unknown): it blocks for as long as the head stands.
+    Every other no, from anyone and whatever head, number or reason its line names, blocks until its graders
+    post a later exact CLEAN at this head, and owed says who still has to: the order the comments were last
+    written in decides, never the words around the no. A loose read is safe here: it can only block."""
+    standing = []  # [line, the models that still have to clear it, given in a Mac form]
+    for note in by_edit_time(comments):
+        _login, body = note[0], note[1] or ""
+        review = getattr(note, "review", False)
         word, sha, bare = verdict_line(body)
         if word and word != "CLEAN" and head.startswith(sha):
-            return bare
-        clean = bool(gate.VERDICT_LINE.match(body.lstrip()[:400]) and _CLEAN.match(first_line(body)))
+            return bare, None
+        clean = bool(not review and gate.VERDICT_LINE.match(body.lstrip()[:400]) and _CLEAN.match(first_line(body)))
         lines = no_lines(body, clean)
-        if clean and not lines:
+        if lines:
+            standing.append(("review: " * review + lines[0], who_said_no(body), bool(_MAC_FORM.match(bare))))
+        elif clean:
             model = clean_from(gate, head, _login, body, author)
-            standing = [(ln, left - {model}) for ln, left in standing if left - {model}]
-        elif lines:
-            standing.append((lines[0], who_said_no(lines, body)))
-    return standing[-1][0] if standing else None
+            standing = [(ln, left - {model}, mac) for ln, left, mac in standing if left - {model}]
+        elif not review:
+            model = mac_clean_from(gate, head, _login, body)
+            standing = [(ln, left - {model} if mac else left, mac) for ln, left, mac in standing if not mac or left - {model}]
+    if not standing:
+        return None
+    owed = sorted(set().union(*(left for _ln, left, _mac in standing)))
+    text = " and ".join(m.capitalize() for m in owed)
+    if any(mac for _ln, _left, mac in standing):
+        text += " (the Mac second opinion's own CLEAN also clears its own no)"
+    return standing[-1][0], text
 
 
 def held_by_comment(head, comments):
@@ -450,14 +524,20 @@ def evaluate(gh, gate, ready, repo, number, holds):
         said = held_by_comment(head, comments)
         if said:
             why.append("held by a comment: %s" % said[:60])
-        reviews = [((r.get("author") or {}).get("login"), r.get("body") or "") for r in pr.get("reviews") or []]
+        reviews = [Note((r.get("author") or {}).get("login"), r.get("body") or "", r.get("submittedAt") or "", True)
+                   for r in pr.get("reviews") or []]
         said = held_by_comment(head, reviews)
         if said:
             why.append("held by a review: %s" % said[:60])
         word, detail = ready.judge(gate, head, comments)
-        negative = needs_work_at(gate, head, comments, lane(gate.author_of(pr.get("body"))))
-        if negative:
-            why.append("NEEDS_WORK at this head: %s" % negative[:90])
+        # A no in the text of a review is read like one in a comment. A CLEAN there clears nothing.
+        negative = needs_work_at(gate, head, list(comments) + [r for r in reviews if r[1].strip()],
+                                 lane(gate.author_of(pr.get("body"))))
+        if negative and negative[1] is None:
+            why.append("NEEDS_WORK at this head: %s" % negative[0][:90])
+        elif negative:
+            why.append("a standing no, cleared only by a later exact CLEAN at the live head from %s: %s"
+                       % (negative[1], negative[0][:90]))
         elif word != "READY":
             why.append("%s: %s" % (word, detail))
         elif not newest_is_exact(gate, head, comments):
@@ -645,9 +725,11 @@ def merge(args, deps=None):
     done = sum(1 for m in res["merged"] if m.get("merged"))
     unknown = [m for m in res["merged"] if m.get("state") == "UNKNOWN"]
     untried = max(0, sum(1 for p in res["preflight"] if p["status"] == "PASS") - len(res["merged"]))
-    say("TOTAL: %d merged, %d not merged, %d unknown, %d not tried, %d skipped.%s"
+    other = [m for m in res["merged"] if m.get("state") == "MERGED-OTHER-HEAD"]
+    say("TOTAL: %d merged, %d not merged, %d unknown, %d not tried, %d skipped.%s%s"
         % (done, len(passed) - done - len(unknown) - untried, len(unknown), untried, len(skipped), "".join(
-            " UNKNOWN: %s#%d, %s. Look at it on GitHub." % (m["repo"], m["number"], m["error"]) for m in unknown)))
+            " UNKNOWN: %s#%d, %s. Look at it on GitHub." % (m["repo"], m["number"], m["error"]) for m in unknown), "".join(
+            " NOT MERGED BY THIS RUN, BUT MERGED ON GITHUB: %s#%d, %s." % (m["repo"], m["number"], m["error"]) for m in other)))
     return 0 if res["exit_code"] == 0 and done == len(passed) else 1
 
 

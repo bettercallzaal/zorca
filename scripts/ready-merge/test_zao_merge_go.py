@@ -290,6 +290,82 @@ class ZaoMergeGoTests(unittest.TestCase):
         self.assertEqual(res["merged"][0]["state"], "MERGED-OTHER-HEAD")
         self.assertEqual(res["exit_code"], 1)
 
+    def _three(self, runner, meta=None):
+        lines = []
+        res = zmg.run_batch(
+            [{"repo": "o/r", "number": n, "head": H1, "extra_args": []} for n in (1, 2, 3)],
+            execute=True, skip_failed=True, runner=runner, on_progress=lines.append, retry_delay=0,
+            meta_fn=meta or (lambda r, n, runner=None: (M1, "")))
+        return res, lines
+
+    def test_a_failed_merge_whose_github_read_never_worked_is_unknown_and_stops_the_batch(self):
+        """Round 5: gh failing, timing out or answering without a state is not "not merged"."""
+        def timed_out(cmd, timeout):
+            raise zmg.subprocess.TimeoutExpired(cmd, timeout)
+        for name, answer in (("gh fails", lambda c, t: (1, "", "network error")), ("not json", lambda c, t: (0, "oops", "")),
+                             ("no state", lambda c, t: (0, "{}", "")), ("a list", lambda c, t: (0, "[]", "")),
+                             ("times out", timed_out)):
+            with self.subTest(read=name):
+                tried = []
+
+                def runner(cmd, timeout=180):
+                    if "--dry-run" in cmd:
+                        return 0, "DRY RUN: every pre-merge gate passed", ""
+                    if "--no-wait-main" in cmd:
+                        tried.append(cmd[2])
+                        return (1, "error connecting to api.github.com", "") if cmd[2] == "2" else (0, "merged", "")
+                    if cmd[:3] == ["gh", "pr", "view"]:
+                        return answer(cmd, timeout)
+                    return 0, f"MAIN-GREEN: main at {M1[:8]}", ""
+                res, lines = self._three(runner)
+                self.assertEqual(tried, ["1", "2"], lines)  # 3 is never tried
+                self.assertEqual([(m["number"], m["merged"], m.get("state")) for m in res["merged"]],
+                                 [(1, True, None), (2, False, "UNKNOWN")])
+                self.assertEqual(res["exit_code"], 1)
+                self.assertTrue(any("MERGE-UNKNOWN  o/r#2" in l and "could not be read" in l for l in lines), lines)
+                self.assertFalse(any("MERGE-FAILED" in l for l in lines), lines)
+
+    def test_control_one_read_that_worked_and_shows_open_is_merge_failed(self):
+        reads = []
+
+        def runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                return (1, "REFUSED: head moved", "") if cmd[2] == "2" else (0, "merged", "")
+            if cmd[:3] == ["gh", "pr", "view"]:
+                reads.append(1)
+                return (1, "", "flaky") if len(reads) < 3 else (0, json.dumps({"state": "OPEN", "headRefOid": H1}), "")
+            return 0, f"MAIN-GREEN: main at {M1[:8]}", ""
+        res, lines = self._three(runner)
+        self.assertEqual([(m["number"], m["merged"], m.get("state")) for m in res["merged"]],
+                         [(1, True, None), (2, False, None), (3, True, None)])
+        self.assertTrue(any("MERGE-FAILED   o/r#2" in l for l in lines), lines)
+        self.assertEqual(zmg.fetch_merge_truth("o/r", 2, H1, runner=lambda c, timeout=0: (1, "", ""), delay=0), ("UNREADABLE", None))
+
+    def test_the_merged_line_is_on_screen_before_the_follow_up_read(self):
+        """Round 5: when the read after a good merge hangs, the PR must already be shown as MERGED."""
+        seen = []
+
+        def runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            return 0, "merged", ""
+
+        def meta(repo, number, runner=None):
+            seen.append(list(lines))
+            if number == 2:
+                raise zmg.subprocess.TimeoutExpired(["gh"], 30)
+            return M1, ""
+        lines = []
+        with self.assertRaises(zmg.subprocess.TimeoutExpired):
+            zmg.run_batch([{"repo": "o/r", "number": n, "head": H1, "extra_args": []} for n in (1, 2, 3)],
+                          execute=True, runner=runner, meta_fn=meta, on_progress=lines.append, retry_delay=0)
+        for number, before in zip((1, 2), seen):
+            self.assertTrue(any("MERGED         o/r#%d [%s]" % (number, H1[:8]) in l for l in before), before)
+        self.assertFalse(any("o/r#3" in l and "MERG" in l for l in lines), lines)  # 3 was never tried, and is not shown as tried
+        self.assertTrue(any("MERGE-COMMIT   o/r#1 -> main@%s" % M1[:8] in l for l in lines), lines)
+
     def test_main_green_only_from_a_line_starting_with_the_green_form_for_this_sha(self):
         # Codex on #69: a zero-exit output that merely contains MAIN-GREEN must not pass.
         for bad in ("warning: not MAIN-GREEN yet, see log",

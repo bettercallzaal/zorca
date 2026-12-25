@@ -129,14 +129,20 @@ def fetch_merge_truth(repo, number, expected_head, runner=run_cmd, attempts=3, d
       ("MERGED-NO-OID", None)     MERGED at the pinned head, but no read gave a merge commit oid
                                   (retried, since the API can lag a just-completed merge): the
                                   caller fails it through VERIFY-MISSING-SHA, borrowing no sha
-      (None, None)                not merged, or never readable
+      ("UNREADABLE", None)        no read worked (gh failed or timed out every time, or never gave a
+                                  state), so whether it merged is NOT known
+      (None, None)                read, and not merged
     """
     merged_no_oid = False
+    was_read = False
     for i in range(max(1, attempts)):
-        rc, out, _ = runner(
-            ["gh", "pr", "view", str(number), "-R", repo, "--json", "state,mergedAt,mergeCommit,headRefOid"],
-            timeout=30,
-        )
+        try:
+            rc, out, _ = runner(
+                ["gh", "pr", "view", str(number), "-R", repo, "--json", "state,mergedAt,mergeCommit,headRefOid"],
+                timeout=30,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            rc, out = 1, ""
         if rc == 0:
             try:
                 data = json.loads(out)
@@ -144,6 +150,7 @@ def fetch_merge_truth(repo, number, expected_head, runner=run_cmd, attempts=3, d
                 data = {}
             if not isinstance(data, dict):
                 data = {}
+            was_read = was_read or (isinstance(data.get("state"), str) and bool(data.get("state")))
             if data.get("state") == "MERGED":
                 # Any field of the wrong type reads as missing, never as a crash (Codex, PR 69).
                 head = data.get("headRefOid")
@@ -159,7 +166,9 @@ def fetch_merge_truth(repo, number, expected_head, runner=run_cmd, attempts=3, d
                 merged_no_oid = True
         if i + 1 < attempts and delay > 0:
             time.sleep(delay)
-    return ("MERGED-NO-OID", None) if merged_no_oid else (None, None)
+    if merged_no_oid:
+        return "MERGED-NO-OID", None
+    return (None, None) if was_read else ("UNREADABLE", None)
 
 
 def extract_merge_sha(stdout):
@@ -292,6 +301,13 @@ def run_batch(
         if rc != 0 and late_state in ("MERGED", "MERGED-NO-OID"):
             emit(f"  [{idx}/{len(passing)}] NOTE           {e['repo']}#{e['number']} zao-merge exited {rc} but GitHub shows MERGED")
             results["exit_code"] = 1
+        elif rc != 0 and late_state == "UNREADABLE":
+            # Nothing was read, so "not merged" would be a guess. Not counted either way, nothing after it is tried.
+            msg = f"zao-merge exited {rc} and GitHub could not be read, so whether it merged is unknown; the batch stopped here"
+            results["merged"].append({**e, "merged": False, "state": "UNKNOWN", "error": msg})
+            results["exit_code"] = 1
+            emit(f"  [{idx}/{len(passing)}] MERGE-UNKNOWN  {e['repo']}#{e['number']} -> {msg}")
+            break
         elif rc != 0 and "MERGE STATE UNKNOWN" in out + "\n" + err:
             # zao-merge's own gh call timed out (its exit 3) and GitHub does not show MERGED yet. That is not
             # a failed merge: it is not counted either way and nothing after it is tried.
@@ -306,6 +322,8 @@ def run_batch(
             results["exit_code"] = 1
             emit(f"  [{idx}/{len(passing)}] MERGE-FAILED   {e['repo']}#{e['number']} -> {err_msg}")
             continue
+        # Said before the follow-up read: if that read hangs, the screen must already show this PR as merged.
+        emit(f"  [{idx}/{len(passing)}] MERGED         {e['repo']}#{e['number']} [{e['head'][:8]}]")
         gh_sha, body = meta_fn(e["repo"], e["number"], runner=runner)
         if rc != 0:
             # A recovered merge uses only the oid from the recovery read (None when it gave none,
@@ -314,7 +332,7 @@ def run_batch(
         else:
             final_sha = gh_sha or extract_merge_sha(out) or None
         results["merged"].append({**e, "merged": True, "merge_sha": final_sha})
-        emit(f"  [{idx}/{len(passing)}] MERGED         {e['repo']}#{e['number']} -> main@{(final_sha or '?')[:8]}")
+        emit(f"  [{idx}/{len(passing)}] MERGE-COMMIT   {e['repo']}#{e['number']} -> main@{(final_sha or '?')[:8]}")
         if final_sha:
             to_verify.append({**e, "merge_sha": final_sha})
         else:
