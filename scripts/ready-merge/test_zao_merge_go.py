@@ -128,6 +128,41 @@ class ZaoMergeGoTests(unittest.TestCase):
         self.assertEqual(res["merged"][0]["merge_sha"], M1)
         self.assertEqual(res["verified"][0]["main_state"], "MAIN-GREEN")
 
+    def test_a_merge_command_that_times_out_is_unknown_and_stops_the_batch(self):
+        import subprocess
+        merges = []
+
+        def fake_runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                merges.append(cmd[2])
+                if cmd[2] == "2":
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                return 0, "merged", ""
+            if "--verify-main-only" in cmd:
+                return 0, "MAIN-GREEN: main at %s" % M1[:8], ""
+            return 1, "", ""
+
+        said = []
+        res = zmg.run_batch(
+            [{"repo": "o/r", "number": n, "head": H1, "extra_args": []} for n in (1, 2, 3)],
+            execute=True,
+            skip_failed=True,
+            runner=fake_runner,
+            meta_fn=lambda r, n, runner=None: (M1, ""),
+            on_progress=said.append,
+            retry_delay=0,
+        )
+        self.assertEqual(merges, ["1", "2"])  # 3 is never tried
+        self.assertEqual([(m["number"], m["merged"], m.get("state")) for m in res["merged"]],
+                         [(1, True, None), (2, False, "UNKNOWN")])
+        self.assertEqual(res["exit_code"], 1)
+        self.assertEqual([v["main_state"] for v in res["verified"]], ["MAIN-GREEN"])
+        self.assertIn("MERGE-UNKNOWN", "\n".join(said))
+        self.assertIn("=== Done: 1/3 merged", "\n".join(said))
+        self.assertIn("MERGE-UNKNOWN  o/r#2", zmg.format_report(res, True))
+
     def test_nonzero_zao_merge_and_github_open_stays_merge_failed(self):
         def fake_runner(cmd, timeout=180):
             if "--dry-run" in cmd:

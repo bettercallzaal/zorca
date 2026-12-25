@@ -69,13 +69,14 @@ def read_text(path):
 
 def read_holds(cli, path=None):
     """Holds from --hold plus the optional hold file. A MISSING file is fine; any other read
-    problem, or an entry that is not OWNER/REPO#N and so would match no PR, raises
-    HoldReadError so a hold is never silently dropped."""
+    problem, or an entry that is not OWNER/REPO#N and so would match no PR (a bare "#12" too), raises
+    HoldReadError so a hold is never silently dropped. A comment is a # followed by anything but a number."""
     path = path or HOLD_FILE
     holds = {h.strip().lower() for h in cli}
     try:
         holds |= {ln.strip().lower() for ln in read_text(path).splitlines()
-                  if ln.strip() and not ln.lstrip().startswith("#")}
+                  # "#12" is a hold written without its repo, not a comment: it stays and is refused below
+                  if ln.strip() and not (ln.lstrip().startswith("#") and not re.match(r"#\s*\d", ln.lstrip()))}
     except FileNotFoundError:
         pass
     except (OSError, UnicodeDecodeError) as e:

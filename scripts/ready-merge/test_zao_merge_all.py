@@ -123,6 +123,18 @@ class T(unittest.TestCase):
         rc, _, err = run([], go)
         self.assertEqual((rc, go.calls), (2, []))
 
+    def test_a_hold_written_without_its_repo_refuses_and_a_comment_does_not(self):
+        for text in ("#12\n", "# held today\n#12 waits on art\n", "  # 12\n"):
+            with open(MA.HOLD_FILE, "w") as f:
+                f.write(text)
+            go = FakeGo([E(1, H1)])
+            rc, _, err = run([], go)
+            self.assertEqual((rc, go.calls), (2, []), text)
+            self.assertIn("is not OWNER/REPO#N", err)
+        with open(MA.HOLD_FILE, "w") as f:
+            f.write("# held today\n#none\n")
+        self.assertEqual(MA.read_holds([]), set())
+
     def test_unreadable_process_listing_is_treated_as_agent(self):
         self.assertTrue(MA.in_agent_session(env={}, ps=lambda pid: []))          # empty ps output
         self.assertTrue(MA.in_agent_session(env={}, ps=lambda pid: ["x"]))       # one field only

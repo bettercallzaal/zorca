@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import subprocess
 import tempfile
 import types
 import unittest
@@ -175,6 +176,20 @@ class Merging(Base):
         self.assertIn("SKIP   o/r#1  zao-merge: REFUSED: base is red", out)
         self.assertEqual([c[2] for c in self.runner.merges()], ["2"])
 
+    def test_a_merge_that_times_out_is_named_unknown_and_stops_the_batch(self):
+        class Slow(Runner):
+            def __call__(self, cmd, timeout=360):
+                if cmd[0] == "zao-merge" and cmd[2] == "2" and "--dry-run" not in cmd and "--verify-main-only" not in cmd:
+                    self.calls.append(list(cmd))
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                return super().__call__(cmd, timeout)
+
+        rc, out = self.zm(FakeGitHub([pr(), pr(number=2), pr(number=3)]), runner=Slow())
+        self.assertEqual(rc, 1, out)
+        self.assertEqual([c[2] for c in self.runner.merges()], ["1", "2"], out)  # 3 is never tried
+        self.assertIn("TOTAL: 1 merged, 2 not merged, 0 skipped. UNKNOWN: the merge of o/r#2 timed out", out)
+        self.assertIn("MAIN-GREEN", out)  # the merge before it is still checked
+
     def test_unreadable_pr_list_refuses(self):
         gh = FakeGitHub([pr()])
         gh.open_prs = lambda repos=(): (_ for _ in ()).throw(ZM.ReadError("search failed"))
@@ -340,7 +355,7 @@ class Holds(Base):
                 self.assertEqual([c[2] for c in self.runner.merges()], ["2"])
 
     def test_missing_or_malformed_hold_list_stops_everything(self):
-        for entry in ("o/r#9 waiting on art\n", "o/r#01\n"):
+        for entry in ("o/r#9 waiting on art\n", "o/r#01\n", "#12\n", "# none\n  #12 waits on art\n", "# 12\n"):
             self.write(self.batch.HOLD_FILE, entry)
             rc, out = self.zm(FakeGitHub([pr()]))
             self.assertEqual((rc, self.runner.calls), (2, []))
@@ -549,6 +564,26 @@ class SaysNo(Base):
         for text in ("NOT CLEAN", "FAIL: reason", "Codex: FAIL. Do not ship."):
             self.skipped(FakeGitHub([pr()], {1: [verdict(), CLAUDE, (ME, text)]}), "NEEDS_WORK at this head")
 
+    def test_a_number_on_the_line_is_not_another_head(self):
+        """The Dec 24 review of d4e15244: a no whose line holds a run number, a date or another commit still blocks."""
+        for text in ("NEEDS_WORK: regression since a6cd551, the parser drops rows", "NEEDS_WORK, see CI run 12345678",
+                     "Claude: FAIL. The fix in 42885398 did not land here.", "This is NOT CLEAN, found on 20261224",
+                     "NEEDS_WORK since a6cd551", "NEEDS_WORK at line 4288539", "NEEDS_WORK at 20261224",
+                     "FAIL: what 1234abc changed is still wrong", "NEEDS_WORK, ahead 1234abcd of main",
+                     "Claude: FAIL. The fix at 4288539a did not land here.", "FAIL: the bug from head abc1234 is still here",
+                     "NEEDS_WORK, look at a6cd551", "NEEDS_WORK at 1234567", "BLOCKED at defaced"):
+            with self.subTest(text=text):
+                self.assertTrue(self.left_out(verdict(), CLAUDE, (ME, text)))
+                self.skipped(FakeGitHub([pr()], {1: [verdict(), CLAUDE, (ME, text)]}), "NEEDS_WORK at this head")
+
+    def test_control_a_no_that_names_another_head_in_words_is_history(self):
+        for text in ("Codex: NEEDS_WORK at head %s" % H2, "Codex: NEEDS_WORK at %s" % H2[:8], "Codex: FAIL, head `%s`" % H2[:12],
+                     "Codex re-grade, head %s: **NEEDS_WORK**" % H2):
+            with self.subTest(text=text):
+                self.assertFalse(self.left_out((ME, text), CLAUDE))
+                self.assertTrue(self.left_out((ME, text.replace(H2, H).replace(H2[:12], H[:12]).replace(H2[:8], H[:8])), CLAUDE))
+        self.assertTrue(self.left_out((ME, "Codex: NEEDS_WORK, see run 12345678"), CLAUDE))
+
     def test_only_the_same_grader_clears_a_no_that_names_no_head(self):
         for word in self.WORDS:
             for name, own, other in (("Codex", verdict(), CLAUDE), ("Claude", CLAUDE, verdict())):
@@ -650,9 +685,17 @@ class Reads(unittest.TestCase):
     def test_failed_broken_and_cut_short_reads_raise(self):
         import json
         full = json.dumps([{"repository": {"nameWithOwner": "o/r"}, "number": n} for n in range(ZM.SEARCH_LIMIT)])
-        for answer in ((1, "", "rate limit"), (0, "not json", ""), (0, full, "")):
+        for answer in ((1, "", "rate limit"), (0, "not json", ""), (0, full, ""), (0, "null", ""), (0, "{}", ""),
+                       (0, '[{"number": 1}]', ""), (0, '[{"repository": null, "number": 1}]', ""),
+                       (0, '[{"repository": {"nameWithOwner": null}, "number": 1}]', ""), (0, '["o/r#1"]', ""),
+                       (0, '[{"repository": {"nameWithOwner": "o/r"}}]', "")):
             with self.assertRaises(ZM.ReadError):
                 self.gh(answer).open_prs(["o/r"])
+
+    def test_control_an_empty_list_is_no_open_prs(self):
+        self.assertEqual(self.gh((0, "[]", "")).open_prs(["o/r"]), [])
+        row = '[{"repository": {"nameWithOwner": "o/r"}, "number": 7}]'
+        self.assertEqual(self.gh((0, row, "")).open_prs(["o/r"]), [("o/r", 7)])
 
     def test_unknown_mergeable_is_read_once_more(self):
         a = '{"state": "OPEN", "isDraft": false, "mergeable": "%s"}'

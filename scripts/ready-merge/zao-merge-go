@@ -267,7 +267,15 @@ def run_batch(
         emit(f"  [{idx}/{len(passing)}] MERGING        {e['repo']}#{e['number']} [{e['head'][:8]}]...")
         extra = [a for a in e["extra_args"] if a != "--no-wait-main"]
         cmd = [zao_merge_bin, e["repo"], str(e["number"]), "--head", e["head"], *extra, "--no-wait-main"]
-        rc, out, err = runner(cmd, timeout=240)
+        try:
+            rc, out, err = runner(cmd, timeout=240)
+        except subprocess.TimeoutExpired:
+            # Whether it merged is not known, so it is not counted either way and nothing after it is tried.
+            msg = "the merge command timed out, so whether it merged is unknown; the batch stopped here"
+            results["merged"].append({**e, "merged": False, "state": "UNKNOWN", "error": msg})
+            results["exit_code"] = 1
+            emit(f"  [{idx}/{len(passing)}] MERGE-UNKNOWN  {e['repo']}#{e['number']} -> {msg}")
+            break
         late_sha = None
         late_state = None
         if rc != 0:
@@ -410,7 +418,8 @@ def format_report(results, execute):
         if m["merged"]:
             lines.append(f"  MERGED         {m['repo']}#{m['number']} -> main@{(m.get('merge_sha') or '?')[:8]}")
         else:
-            lines.append(f"  MERGE-FAILED   {m['repo']}#{m['number']} -> {m.get('error', '')}")
+            word = "MERGE-UNKNOWN " if m.get("state") == "UNKNOWN" else "MERGE-FAILED  "
+            lines.append(f"  {word} {m['repo']}#{m['number']} -> {m.get('error', '')}")
     lines.append("\n[3] Parallel MAIN-GREEN Verification:")
     for v in results["verified"]:
         lines.append(f"  {v['main_state']:18} {v['repo']}#{v['number']} main@{(v.get('merge_sha') or '?')[:8]}")
