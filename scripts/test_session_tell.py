@@ -2,6 +2,9 @@
 """Tests for scripts/session-tell. Standard library only. No network, no sessions.
 
 Run from the repo root:  python3 scripts/test_session_tell.py -v
+
+Red control: SESSION_TELL_AGAINST=/path/to/another/session-tell runs the same
+tests against that copy, to show which tests fail without a change.
 """
 import contextlib
 import importlib.machinery
@@ -18,7 +21,7 @@ import unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = os.path.join(HERE, "session-tell")
+SCRIPT = os.environ.get("SESSION_TELL_AGAINST") or os.path.join(HERE, "session-tell")
 _loader = importlib.machinery.SourceFileLoader("session_tell", SCRIPT)
 _spec = importlib.util.spec_from_loader("session_tell", _loader)
 st = importlib.util.module_from_spec(_spec)
@@ -28,6 +31,8 @@ NOW = 1798160000
 PROC = (4242, "claude")
 LIVE = {4242: (1, "claude.exe")}
 DEAD = {}
+PUB = {"bettercallzaal/zorca"}
+ZORCA = "https://github.com/bettercallzaal/zorca"
 
 
 def hook_input(event, sid="aaaa1111-0000-0000-0000-000000000001", **extra):
@@ -72,24 +77,95 @@ class Base(unittest.TestCase):
 
 
 class WhatIsKept(unittest.TestCase):
-    def test_link_is_the_last_one_cut_at_query_and_fragment(self):
-        msg = "See https://a.example/one and then https://github.com/o/r/pull/7?token=SECRET#frag."
-        self.assertEqual(st.last_link(msg), "https://github.com/o/r/pull/7")
-        self.assertEqual(st.last_link("x https://a.example/p#k=v y"), "https://a.example/p")
+    def link(self, text):
+        try:
+            return st.last_link(text, PUB)
+        except TypeError:  # an older copy under SESSION_TELL_AGAINST
+            return st.last_link(text)
 
-    def test_markdown_and_trailing_punctuation(self):
-        self.assertEqual(st.last_link("PR: [#9](https://github.com/o/r/pull/9)."),
-                         "https://github.com/o/r/pull/9")
-        self.assertEqual(st.last_link("**https://x.example/a**"), "https://x.example/a")
+    def test_a_public_pull_issue_or_commit_is_kept_in_its_short_form(self):
+        msg = "See https://a.example/one and then %s/pull/7?token=SECRET#frag." % ZORCA
+        self.assertEqual(self.link(msg), ZORCA + "/pull/7")
+        self.assertEqual(self.link(ZORCA + "/pull/93/files"), ZORCA + "/pull/93")
+        self.assertEqual(self.link("PR: [#9](%s/issues/9)." % ZORCA), ZORCA + "/issues/9")
+        sha = "a1" * 20
+        self.assertEqual(self.link("**%s/commit/%s**" % (ZORCA, sha)), ZORCA + "/commit/" + sha)
+        self.assertEqual(self.link("https://GitHub.com/BetterCallZaal/Zorca/pull/7"),
+                         "https://github.com/BetterCallZaal/Zorca/pull/7")
+
+    def test_a_repo_not_known_to_be_public_is_host_only(self):
+        for text in ("https://github.com/o/r/pull/7",
+                     "https://github.com/some-owner/private-repo/blob/main/people/A-Name-4500.md",
+                     "https://github.com/some-owner/private-repo/commit/" + "b2" * 20):
+            self.assertEqual(self.link(text), "https://github.com")
+
+    def test_any_other_path_in_a_public_repo_is_host_only(self):
+        for tail in ("/blob/main/notes/A-Name-4500.md", "/pull/7abc", "/tree/main", "/pull/",
+                     "/commit/zzzzzzz", ""):
+            self.assertEqual(self.link(ZORCA + tail), "https://github.com")
+
+    def test_the_public_list_is_local_and_needs_no_network(self):
+        d = tempfile.mkdtemp(prefix="session-tell-test-")
+        self.addCleanup(shutil.rmtree, d, True)
+        self.assertEqual(st.public_repos(d), PUB)
+        with open(os.path.join(d, "public-repos.txt"), "w") as f:
+            f.write("Some-Owner/Open.Repo\nnot a repo line\nhttps://github.com/x/y\n")
+        self.assertEqual(st.public_repos(d), PUB | {"some-owner/open.repo"})
+        with mock.patch("socket.socket", side_effect=AssertionError("network used")), \
+                mock.patch.dict(os.environ, {"ZAO_SESSION_TELL_DIR": d}):
+            self.assertEqual(st.last_link("https://github.com/some-owner/open.repo/pull/3"),
+                             "https://github.com/some-owner/open.repo/pull/3")
+            self.assertEqual(st.last_link("https://github.com/o/r/pull/7"), "https://github.com")
+
+    def test_a_notion_page_keeps_the_id_and_no_title(self):
+        page = "441074f5adac817f96f7f65b31143c31"
+        self.assertEqual(self.link("https://app.notion.com/p/%s?pvs=4" % page),
+                         "https://app.notion.com/p/" + page)
+        self.assertEqual(self.link("https://www.notion.so/team/A-Name-invoice-%s#block" % page),
+                         "https://www.notion.so/" + page)
+        self.assertEqual(self.link("https://www.notion.so/441074f5-adac-817f-96f7-f65b31143c31."),
+                         "https://www.notion.so/" + page)
+        self.assertEqual(self.link("https://www.notion.so/team/A-Name-invoice"),
+                         "https://www.notion.so")
+
+    def test_every_other_link_is_the_host_name_only(self):
+        self.assertEqual(self.link("x https://a.example/p#k=v y"), "https://a.example")
+        self.assertEqual(self.link("**http://X.Example:8443/a/b.c**"), "http://x.example")
+        self.assertEqual(self.link("HTTPS://x.example/" + "a" * 300), "https://x.example")
+        self.assertEqual(self.link("(https://x.example)."), "https://x.example")
+        self.assertEqual(self.link("http://localhost:3000/admin"), "http://localhost")
 
     def test_link_with_a_password_part_is_dropped_whole(self):
-        self.assertEqual(st.last_link("https://user:hunter2@host.example/x"), "")
-        self.assertEqual(st.last_link("https://ok.example/a then https://u:p@h.example/x"),
-                         "https://ok.example/a")
+        self.assertEqual(self.link("https://user:hunter2@host.example/x"), "")
+        self.assertEqual(self.link("https://ok.example/a then https://u:p@h.example/x"),
+                         "https://ok.example")
+        # The password holds a character that used to end the link early.
+        for text in ("https://user:pa)ss@db.example.com/x", "https://user:12)x@db.example.com/x",
+                     "https://user:pa'ss@db.example.com/x", "https://user:12/ss@db.example.com"):
+            self.assertEqual(self.link(text), "", text)
 
-    def test_no_link_long_link_and_non_text(self):
-        self.assertEqual(st.last_link("no link here"), "")
-        self.assertEqual(st.last_link("https://x.example/" + "a" * 300), "")
+    def test_a_key_inside_a_link_path_is_never_kept(self):
+        key = "A1b2" * 9
+        for text in ("https://api.telegram.org/bot" + "123456789:" + key + "/sendMessage",
+                     "https://hooks.slack.com/services/T0AA/B0BB/" + key,
+                     "https://discord.com/api/webhooks/123456789012345678/" + key,
+                     "https://x.example/cb;token=" + key,
+                     "https://x.example/cb&access_token=" + key,
+                     "https://x.example/files/" + "sk-" + key,
+                     ZORCA + "/pull/7;token=" + key,
+                     "https://www.notion.so/" + key + "/page"):
+            kept = self.link(text)
+            self.assertNotIn(key, kept, text)
+            self.assertNotIn("bot", kept)
+            self.assertRegex(kept, r"^https://[a-z.]+(/bettercallzaal/zorca/pull/7)?$", text)
+
+    def test_a_host_that_is_not_plain_or_could_be_a_key_is_dropped(self):
+        self.assertEqual(self.link("https://" + "ab12" * 9 + ".example/x"), "")
+        self.assertEqual(self.link("https://exa_mple.com/x"), "")
+        self.assertEqual(self.link("https://[::1]/x"), "")
+
+    def test_no_link_and_non_text(self):
+        self.assertEqual(self.link("no link here"), "")
         self.assertEqual(st.last_link(None), "")
 
     def test_label_prefers_title_then_folder_and_cuts_key_shapes(self):
@@ -106,14 +182,14 @@ class WhatIsKept(unittest.TestCase):
 
     def test_line_holds_no_session_text_and_no_path(self):
         line = st.build_line(hook_input(
-            "Stop", last_assistant_message="The key is sk-live-123. Done: https://x.example/pr/1?k=sk-live-123",
+            "Stop", last_assistant_message="The key is sk-live-123. Done: https://x.example/pr/sk-live-123?k=sk-live-123",
             background_tasks=[], session_crons=[]), now=NOW, proc=PROC)
         raw = json.dumps(line)
         self.assertNotIn("sk-live", raw)
         self.assertNotIn("The key", raw)
         self.assertNotIn("/secret/", raw)
         self.assertNotIn("/Users/", raw)
-        self.assertEqual(line["link"], "https://x.example/pr/1")
+        self.assertEqual(line["link"], "https://x.example")
         self.assertEqual(sorted(line), ["bg", "ev", "link", "name", "pid", "pname", "q", "sid",
                                         "t", "titled", "ts", "why"])
 
@@ -192,9 +268,15 @@ class Rule(Base):
         self.assertEqual(self.labels(460), [])
         self.assertEqual(len(self.items(450 + 600)), 1)
 
-    def test_background_work_is_between_turns(self):
+    def test_background_work_is_between_turns_then_told_once_as_quiet(self):
         self.put("Stop", 0, last_assistant_message="Build running.", background_tasks=[{"id": "t"}])
-        self.assertEqual(self.labels(7200), [])
+        self.assertEqual(self.labels(3500), [])
+        self.assertEqual(self.labels(3600), [("my-lane", "quiet")])
+        out, _ = self.read(90000)
+        self.assertIn("- QUIET ", out)
+        self.assertIn("TO A CHECKER (1):", out)
+        self.assertEqual(self.ack(out.split()[-1]), 0)
+        self.assertEqual(self.read(900000), ("", 0))
 
     def test_question_mark_is_waiting_at_once(self):
         self.put("Stop", 0, last_assistant_message="Should I merge it?")
@@ -277,7 +359,8 @@ class Reader(Base):
         lines = out.splitlines()
         self.assertEqual(lines[0], "TO A CHECKER (2):")
         self.assertTrue(lines[1].startswith("- FINISHED "))
-        self.assertIn("https://x.example/pr/1", lines[1])
+        self.assertIn("https://x.example", lines[1])
+        self.assertNotIn("/pr/1", out)
         self.assertTrue(lines[2].startswith("- CRASHED "))
         self.assertEqual(lines[3], "WAITING FOR ZAAL, one message (2):")
         self.assertEqual(len(lines), 7)
@@ -316,6 +399,42 @@ class Reader(Base):
         self.ack(self.read(700)[0].split()[-1])
         self.put("SessionEnd", 800, reason="prompt_input_exit")
         self.assertEqual(self.read(900, DEAD), ("", 0))
+
+    def test_reopened_and_closed_with_no_new_work_says_nothing_more(self):
+        self.put("Stop", 0, last_assistant_message="Done.")
+        self.ack(self.read(700)[0].split()[-1])
+        self.put("SessionStart", 5000, source="resume")
+        self.put("SessionEnd", 5100, reason="prompt_input_exit")
+        self.assertEqual(self.read(5200, DEAD), ("", 0))
+        self.put("SessionStart", 6000, source="resume")
+        self.put("Notification", 6001, notification_type="idle_prompt")
+        self.put("SessionEnd", 6100, reason="other")
+        self.assertEqual(self.read(6200, DEAD), ("", 0))
+
+    def test_reopened_with_new_work_then_closed_is_told(self):
+        self.put("Stop", 0, last_assistant_message="Done.")
+        self.ack(self.read(700)[0].split()[-1])
+        self.put("UserPromptSubmit", 5000)
+        self.put("SessionEnd", 5100, reason="prompt_input_exit")
+        self.assertIn("FINISHED", self.read(5200, DEAD)[0])
+
+    def test_ack_keeps_the_pending_file_but_empties_it(self):
+        self.put("Stop", 0, last_assistant_message="Done.")
+        token = self.read(700)[0].split()[-1]
+        self.assertEqual(self.ack(token), 0)
+        with open(os.path.join(self.d, "pending.json")) as f:
+            self.assertEqual(json.load(f), {"token": "", "keys": []})
+        self.assertEqual(self.ack(token), 2)
+        self.assertEqual(self.ack(""), 2)
+
+    def test_a_bad_quiet_min_or_told_shape_is_an_error_not_a_crash(self):
+        self.put("Stop", 0, last_assistant_message="Done.")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(st.cmd_read(["--quiet-min", "abc"]), 2)
+            self.assertEqual(st.cmd_read(["--quiet-min"]), 2)
+        with open(os.path.join(self.d, "told.json"), "w") as f:
+            json.dump({"aaaa1111-0000-0000-0000-000000000001": "not a list"}, f)
+        self.assertEqual(self.read(700), ("", 2))
 
     def test_new_work_in_a_told_session_is_told_once_more(self):
         self.put("Stop", 0, last_assistant_message="Done.")
@@ -432,6 +551,127 @@ class HookCommand(Base):
         r = self.run_hook(json.dumps(hook_input("Stop")).encode(), {"ZAO_SESSION_TELL": "off"})
         self.assertEqual(r.returncode, 0)
         self.assertEqual(st.load_lines(self.d), [])
+
+
+class SwitchOn(Base):
+    """The switch-on entry: it can never block a session, and the text names
+    every settings file. Nothing here touches a real settings file."""
+
+    def run_entry(self, script, stdin=b""):
+        entry = st.hook_entry(script, os.name == "nt")
+        self.assertEqual(entry["args"][:2], ["-S", "-c"])
+        return subprocess.run([sys.executable] + entry["args"], input=stdin,
+                              env=dict(os.environ), capture_output=True, timeout=20)
+
+    def trace(self):
+        with open(os.path.join(self.d, "hook-error.txt")) as f:
+            return f.read()
+
+    def test_control_the_plain_form_exits_2_on_a_missing_path(self):
+        # Why the plain form must not be used: Claude Code reads 2 as "block".
+        missing = os.path.join(self.d, "moved", "session-tell")
+        r = subprocess.run([sys.executable, "-S", missing, "hook"], capture_output=True, timeout=20)
+        self.assertEqual(r.returncode, 2)
+
+    def test_a_missing_script_exits_zero_and_leaves_one_plain_line(self):
+        missing = os.path.join(self.d, "moved", "session-tell")
+        for _ in range(3):
+            r = self.run_entry(missing, json.dumps(hook_input("Stop")).encode())
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
+        text = self.trace()
+        self.assertEqual(text.count("\n"), 1)
+        self.assertIn(missing, text)
+        self.assertIn("could not run", text)
+        self.assertEqual(st.load_lines(self.d), [])
+
+    def test_a_script_that_fails_or_exits_2_still_exits_zero(self):
+        for body in ("raise RuntimeError('boom')\n", "import sys\nsys.exit(2)\n", "def broken(:\n"):
+            bad = os.path.join(self.d, "bad-script")
+            with open(bad, "w") as f:
+                f.write(body)
+            r = self.run_entry(bad)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""), body)
+
+    def test_the_entry_runs_the_real_script_and_leaves_no_trace(self):
+        r = self.run_entry(SCRIPT, json.dumps(hook_input("Stop", last_assistant_message="Done.")).encode())
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
+        self.assertEqual(len(st.load_lines(self.d)), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "hook-error.txt")))
+
+    def test_python_on_windows_python3_elsewhere(self):
+        self.assertEqual(st.hook_entry("/x", True)["command"], "python")
+        self.assertEqual(st.hook_entry("/x", False)["command"], "python3")
+        self.assertEqual(st.hook_entry("/x", False)["timeout"], 5)
+
+    def fake_machine(self, windows):
+        home = os.path.join(self.d, "home")
+        appdata = os.path.join(home, "AppData", "Roaming")
+        root = os.path.join(appdata, "orca", "claude-profiles") if windows else \
+            os.path.join(home, "Library", "Application Support", "orca", "claude-profiles")
+        files = [os.path.join(home, ".claude", "settings.json")]
+        files += [os.path.join(root, name, "home", "settings.json") for name in ("p1", "p2", "p3")]
+        for path in files:
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w") as f:
+                f.write('{"hooks": {}, "mine": "%s"}' % os.path.basename(os.path.dirname(path)))
+        os.makedirs(os.path.join(root, "not-a-profile"))
+        env = {"APPDATA": appdata, "CLAUDE_CONFIG_DIR": os.path.dirname(files[2])}
+        return home, env, [os.path.normpath(p) for p in files]
+
+    def test_names_the_main_file_and_every_orca_profile_file(self):
+        for windows in (True, False):
+            shutil.rmtree(os.path.join(self.d, "home"), True)
+            home, env, files = self.fake_machine(windows)
+            self.assertEqual(st.settings_files(home, env, windows), files)
+            self.assertEqual(len(files), 4)
+        other = os.path.join(self.d, "elsewhere")
+        found = st.settings_files(home, {"CLAUDE_CONFIG_DIR": other}, False)
+        self.assertEqual(found[-1], os.path.normpath(os.path.join(other, "settings.json")))
+        self.assertEqual(len(found), 5)
+
+    def test_the_text_names_each_file_the_entry_the_check_and_the_undo(self):
+        home, env, files = self.fake_machine(os.name == "nt")
+        text = st.entry_text("/stable/zorca/scripts/session-tell", files + ["/no/such/settings.json"],
+                             False, self.d)
+        for path in files:
+            self.assertIn(path + "  [there]", text)
+        self.assertIn("/no/such/settings.json  [not there yet]", text)
+        self.assertIn("(5):", text)
+        entry = [ln for ln in text.splitlines() if ln.startswith("  {")]
+        self.assertEqual([json.loads(ln) for ln in entry],
+                         [st.hook_entry("/stable/zorca/scripts/session-tell", False)])
+        for event in ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "SessionEnd",
+                      "Notification", "permission_prompt|elicitation_dialog|agent_needs_input"):
+            self.assertIn(event, text)
+        for words in ("Undo, per file: remove those six entries from that same file",
+                      "ZAO_SESSION_TELL=off", "Check, once per file", "hook-error.txt",
+                      "never", "No file is changed"):
+            self.assertIn(words, text)
+
+    def test_the_entry_command_only_prints_and_changes_no_file(self):
+        home, env, files = self.fake_machine(os.name == "nt")
+        tell = os.path.join(self.d, "tell-dir")
+        full = dict(os.environ)
+        full.update(env)
+        full.update({"HOME": home, "USERPROFILE": home, "ZAO_SESSION_TELL_DIR": tell})
+        def contents():
+            out = {}
+            for path in files:
+                with open(path) as f:
+                    out[path] = f.read()
+            return out
+        before = contents()
+        r = subprocess.run([sys.executable, SCRIPT, "entry"], env=full, capture_output=True,
+                           timeout=20)
+        self.assertEqual((r.returncode, r.stderr), (0, b""))
+        out = r.stdout.decode()
+        for path in files:
+            self.assertIn(path, out)
+        self.assertIn(SCRIPT.replace("\\", "/"), out)
+        self.assertEqual(contents(), before)
+        self.assertFalse(os.path.exists(tell))
+        made = sorted(os.listdir(os.path.dirname(files[1])))
+        self.assertEqual(made, ["settings.json"])
 
 
 if __name__ == "__main__":
