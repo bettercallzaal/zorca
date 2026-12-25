@@ -141,9 +141,11 @@ def render(url):
 
 
 def visible_text(page):
-    page = re.sub(r"<(script|style)\b.*?</\1\s*>|<!--.*?-->", " ", page, flags=re.S | re.I)
+    # A comment adds no space: React puts an empty one between fixed text and a value.
+    page = re.sub(r"<(script|style)\b.*?</\1\s*>|<!--.*?-->", lambda m: " " if m.group(1) else "", page,
+                  flags=re.S | re.I)
     # Formatting inside a word or before a full stop adds no space; any other tag does.
-    page = re.sub(r"</?(?:b|i|u|em|strong|small|sup|sub|mark|abbr|code)\b[^>]*>", "", page, flags=re.I)
+    page = re.sub(r"</?(?:b|i|u|em|strong|small|sup|sub|mark|abbr|code|span)\b[^>]*>", "", page, flags=re.I)
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", page)).split())
 
 
@@ -266,6 +268,8 @@ class Runner:
             return "wait", "the page could not be reached"
         if status in REFUSED:
             return "wait", f"the page refused the check (status {status})"
+        if status == 404 and deploy == "none" and age < STUCK_AFTER:
+            return "wait", "the page is not there yet"
         if status != 200 or not zaalcheck.page_allowed(final, self.sites[repo]):
             return "broken", f"the page does not load (status {status}, ended at {zaalcheck.clean(final)})"
         proven = self.live_commit(repo, page, sha)
@@ -391,7 +395,10 @@ class Runner:
             key = (row["repo"], row["number"])
             data = json.loads(row["data"])
             # Say "still not live" once, only after it has really had 15 minutes.
-            if key in notes and self.age(data) >= STUCK_AFTER:
+            # A look that never saw the site says nothing about it.
+            unseen = notes.get(key, "").startswith(("it could not be checked", "the page could not be reached",
+                                                    "the page refused"))
+            if key in notes and self.age(data) >= STUCK_AFTER and not unseen:
                 stuck.setdefault(row["repo"], []).append((row["number"], data, notes[key]))
         for repo, items in sorted(stuck.items()):
             path = self.write_card(repo, items, "stuck")

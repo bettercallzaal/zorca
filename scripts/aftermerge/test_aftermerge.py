@@ -389,7 +389,7 @@ class Run(unittest.TestCase):
 
         self.fake.gh = gh
         self.run_once()
-        self.assertEqual(self.state(), "stuck")
+        self.assertEqual(self.state(), "waiting")
         before = self.fake.clock
         self.run_once()
         self.assertEqual(self.fake.clock, before)
@@ -430,6 +430,35 @@ class Run(unittest.TestCase):
         self.fake.status = 0
         self.run_once(wait=0)
         self.assertEqual(os.listdir(os.path.join(self.tmp.name, "pictures")), [])
+
+
+    def test_a_comment_inside_a_word_does_not_split_it(self):
+        self.fake.prs = [pr(1, block(Proof_text="Fractal #127"))]
+        self.fake.page = "<p>Next Fractal #<!-- -->127</p>"
+        self.run_once()
+        self.assertEqual(self.state(), "card")
+
+    def test_a_look_that_saw_nothing_writes_no_card(self):
+        for code in (0, 429):
+            self.fake.clock = START + 6 * 3600
+            self.fake.status = code
+            self.run_once()
+            self.assertEqual((self.state(), self.cards()), ("waiting", {}), code)
+        self.fake.broken_gh, real = False, self.fake.gh
+        self.fake.gh = lambda args: (_ for _ in ()).throw(aftermerge.ReadError("502")) \
+            if "/deployments?" in args[-1] else real(args)
+        self.run_once()
+        self.assertEqual((self.state(), self.cards()), ("waiting", {}))
+
+    def test_a_new_page_still_building_is_not_broken(self):
+        self.fake.deploy = None
+        self.fake.status = 404
+        self.fake.clock = START + 300
+        self.run_once(wait=0)
+        self.assertEqual(self.state(), "waiting")
+        self.fake.status = 200
+        self.run_once()
+        self.assertEqual(self.state(), "card")
 
 
 class Seventh(unittest.TestCase):
