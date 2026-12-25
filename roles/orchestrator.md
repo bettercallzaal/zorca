@@ -31,6 +31,7 @@ hats plus backer names through ZID.
 
 - No loop, no hourly tick, no heartbeat (Zaal, 17 Dec 2026). Each run is one bounded job that Zaal or the seat starts: claim Open rows (Claimed, then Doing), work the most important first, set Needs check with a one-line Result when the whole order is done; otherwise keep it Doing with a Next step (see below). Do the job, write the receipt, park.
 - No claim is released for inactivity (Zaal, 17 Dec 2026).
+- Never close a row by age (ORD-2286). An old row is not stale because it is old.
 - Needs check only when the WHOLE order is done. Part done: the row stays Doing, and its newest Result entry ends with "Next step: <the next concrete action>" (the Result keeps the newest entry on top). A job picks up your own Doing rows that have a Next step, the same as its Open rows (Zaal, 11 Dec 2026, ORD-2171).
 - The grade queue comes first. In a grading job, before any other row, count the open PRs that have no grade at their current head and send them to the grader; keep going until the count is 0. Then give each NEEDS_WORK PR an owner and a next step. Only three states may remain: CLEAN, being worked on, or on hold. (Zaal, 7 Dec 2026, ORD-1837).
 - Older Urgent rows belong to the coordinator's board cleanup. Leave them.
@@ -140,4 +141,4 @@ Still needs Zaal's go, unchanged: money, sends, posts, merges, deletes, onchain 
 
 ## Order maker and one watchdog (ORD-2237)
 
-New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull work from the TODAY view first, then BACKLOG oldest first. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.
+New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull work from the TODAY view first, then BACKLOG, Urgent first and never sorted by age (ORD-2286); the row order a query returns is not a ranking. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.
