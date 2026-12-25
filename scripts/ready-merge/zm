@@ -26,14 +26,11 @@ skips it, and every reason is printed.
                on any line of any comment or review text that is not a quote (>) is a no, and so is FAIL, BLOCK
                or REJECTED written as a verdict. An alert box (> [!CAUTION]) is read, it is not a quote.
                No wording and no number on its line makes a no history: it blocks until a later exact CLEAN
-               at the live head from its grader. Its grader is the model in the lane name on a line that starts
-               with "Grading lane:" (the line zao-merge reads), or on its own verdict line. A quoted line, a
-               sentence about a grading lane and words after the lane name do not count. Without one it belongs
-               to Codex and Claude and both must post that CLEAN; a model named in the words is never used. The
-               skip line says who still has to and which login wrote the no. A comment counts at
-               the time it was last edited. The Mac second opinion's own CLEAN at the live head
-               ("VERDICT: CLEAN at <8 hex>" or "Mac second-opinion verdict ..., head <hex>: **CLEAN**",
-               naming its model) clears a no it gave in those forms, and is never a grade
+               at the live head from BOTH Codex and Claude, whoever wrote the no and whatever it says about
+               its grader. zm does not work out whose no it is. The skip line says who still has to and
+               which login wrote the no. A comment counts at the time it was last edited. The Mac second
+               opinion's CLEAN ("VERDICT: CLEAN at <8 hex>") clears nothing, its own no included, and is
+               never a grade
   independent  the PR names "Author lane:", the verdict names "Grading lane:", and they differ
   two grades   a code change needs CLEAN from Codex and from Claude; docs-only and tests-only (.md, docs/,
                *-test) need one, from Codex or from Claude, unless they touch auth, money, onchain or Respect
@@ -60,7 +57,7 @@ zao-merge-ready calls it OFF-FORM: a seat grader posts its CLEAN again, and the 
 A review's text counts at the time it was sent, not edited. A review that asks for changes is seen
 only while it is that person's latest review.
 An inline code comment (a comment on a line of the diff) is not read: a no written there does not block.
-A Fable CLEAN clears a Claude no and is not a grade: a verdict whose first word is Fable does not count as Claude's.
+A Fable CLEAN counts as Claude's when a no is cleared and is not a grade: a verdict whose first word is Fable does not count as Claude's.
 A timeout after the y, outside the merge command, stops the run: the TOTAL line names what was merged and what
 was not tried, and says main was not checked. A timeout while the list is read, before the question, still
 ends in a traceback; nothing was merged then.
@@ -143,13 +140,10 @@ _TOKEN = re.compile(r"(?<![A-Za-z])(?:" + _NEEDS_WORK + r"|" + _NOT_CLEAN + r")(
 _NOWORD = r"(?:" + _NO + r"|" + _BAD + r")"
 # A GitHub alert box. It is written like a quote and shown as a warning, so its lines are read.
 _ALERT = re.compile(r"^>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$", re.I)
-# The Mac Codex second opinion writes in its own two forms. Its no blocks, and its own CLEAN at the live head
-# (8 or more characters of it) clears a no given in those forms. It is never a grade.
-_MAC_FORM = re.compile(r"^(?:Mac second-opinion verdict\b|VERDICT:)")
+# The Mac Codex second opinion writes in its own two forms. Its no blocks like any other. Its CLEAN clears
+# nothing and is never a grade; the form is known only so the OFF-FORM skip line can say what to do.
 _MAC_CLEAN = re.compile(r"^(?:VERDICT: CLEAN at ([0-9a-f]{8,40})(?: \([^\n]*\))?"
                         r"|Mac second-opinion verdict(?: \([^\n]*\))?, head ([0-9a-f]{8,40}): \*\*CLEAN\*\*)[ .]*$")
-# zao-merge's GRADER_LINE: a line that starts with "Grading lane:", and only the lane name on it.
-_LANE = re.compile(r"(?m)^Grading lane:[ \t]*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
 _STEP = re.compile(r"^\s*\[\d+/\d+\] (MERGING|MERGED|MERGE-FAILED|MERGE-UNKNOWN|MERGED-OTHER-HEAD)\s+(\S+#\d+)")
 _TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 # Only inside an exact-form CLEAN: an earlier no it names as past ("Previous verdict: NEEDS_WORK at <sha>, now
@@ -310,26 +304,6 @@ def models_in(text):
     return {name for name, rx in _MODELS if rx.search(text)}
 
 
-def lane_models(body):
-    """The models in the lane name on the line that starts with "Grading lane:", the line zao-merge reads. A
-    quoted line ("> Grading lane: codex-w1"), a sentence about a grading lane and the words after the lane
-    name ("review-2 (second look after Codex)") name nobody."""
-    m = _LANE.search(body or "")
-    return models_in(m.group(1)) if m else set()
-
-
-def who_said_no(body):
-    """The models whose later CLEAN clears a no. Only the lane name on a line that starts with "Grading lane:",
-    or the comment's own verdict line, says who gave it. A quoted verdict is somebody else's, and a model named
-    anywhere else in the words is never used: "Codex was too kind: NEEDS_WORK" is not Codex's no. With
-    neither, the no belongs to Codex and Claude, and both must clear it."""
-    signed = lane_models(body)
-    word, _sha, bare = verdict_line(body)
-    if (word or _MAC_FORM.match(bare)) and not first_line(body).startswith(">"):
-        signed |= models_in(bare)
-    return signed or {"codex", "claude"}
-
-
 def no_lines(body, clean_form=False):
     """Every line of a comment that says no: the capital token on a line that is not a quote, a no in the first
     line, or a line that is a no by its form. The lines of an alert box (> [!CAUTION]) are read without their
@@ -364,23 +338,13 @@ def clean_from(gate, head, login, body, author):
     return named.pop() if len(named) == 1 and models_in(first.group(1)) == named else None
 
 
-def mac_clean_from(gate, head, login, body):
-    """The one model a Mac second-opinion CLEAN at this head names, on its first line or its "Grading lane:"
-    line, or None. It clears only a no given in the Mac forms."""
-    m = _MAC_CLEAN.match(first_line(body))
-    if login != gate.VERDICT_LOGIN or not m or not head.startswith(m.group(1) or m.group(2)):
-        return None
-    named = models_in(first_line(body)) | lane_models(body)
-    return named.pop() if len(named) == 1 else None
-
-
 def needs_work_at(gate, head, comments, author=None):
     """None, or (line, owed, login) for a comment that still says no; login wrote it. owed is None for a verdict naming this head with
     any other word than CLEAN (NEEDS_WORK, FAIL, BLOCK, unknown): it blocks for as long as the head stands.
-    Every other no, from anyone and whatever head, number or reason its line names, blocks until its graders
-    post a later exact CLEAN at this head, and owed says who still has to: the order the comments were last
-    written in decides, never the words around the no. A loose read is safe here: it can only block."""
-    standing = []  # [line, the models that still have to clear it, given in a Mac form, the login that wrote it]
+    Every other no, from anyone and whatever head, number, grader or reason it names, blocks until Codex and
+    Claude both post a later exact CLEAN at this head, and owed says who still has to: the order the comments
+    were last written in decides, never the words of the no. A loose read is safe here: it can only block."""
+    standing = []  # [line, the graders that still have to clear it, the login that wrote it]
     for note in by_edit_time(comments):
         _login, body = note[0], note[1] or ""
         review = getattr(note, "review", False)
@@ -390,21 +354,14 @@ def needs_work_at(gate, head, comments, author=None):
         clean = bool(not review and gate.VERDICT_LINE.match(body.lstrip()[:400]) and _CLEAN.match(first_line(body)))
         lines = no_lines(body, clean)
         if lines:
-            standing.append(("review: " * review + lines[0], who_said_no(body), bool(_MAC_FORM.match(bare)), _login or "?"))
+            standing.append(("review: " * review + lines[0], {"codex", "claude"}, _login or "?"))
         elif clean:
             model = clean_from(gate, head, _login, body, author)
-            standing = [(ln, left - {model}, mac, by) for ln, left, mac, by in standing if left - {model}]
-        elif not review:
-            model = mac_clean_from(gate, head, _login, body)
-            standing = [(ln, left - {model} if mac else left, mac, by) for ln, left, mac, by in standing
-                        if not mac or left - {model}]
+            standing = [(ln, left - {model}, by) for ln, left, by in standing if left - {model}]
     if not standing:
         return None
-    owed = sorted(set().union(*(left for _ln, left, _mac, _by in standing)))
-    text = " and ".join(m.capitalize() for m in owed)
-    if any(mac for _ln, _left, mac, _by in standing):
-        text += " (the Mac second opinion's own CLEAN also clears its own no)"
-    return standing[-1][0], text, standing[-1][3]
+    owed = sorted(set().union(*(left for _ln, left, _by in standing)))
+    return standing[-1][0], " and ".join(m.capitalize() for m in owed), standing[-1][2]
 
 
 def held_by_comment(head, comments):

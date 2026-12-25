@@ -435,8 +435,10 @@ class Verdicts(Base):
         self.assertEqual(len(self.runner.merges()), 1)
 
     def test_control_old_head_needs_work_and_a_clean_that_mentions_it_do_not_block(self):
-        self.zm(FakeGitHub([pr()], {1: [verdict("NEEDS_WORK", head=H2),
-                                        verdict(who="Codex, re-check after NEEDS_WORK at %s" % H[:8])]}))
+        old = [verdict("NEEDS_WORK", head=H2), verdict(who="Codex, re-check after NEEDS_WORK at %s" % H[:8])]
+        self.zm(FakeGitHub([pr()], {1: old}))
+        self.assertEqual(self.runner.merges(), [])  # the old no is a no: Codex alone does not clear it
+        self.zm(FakeGitHub([pr()], {1: old + [CLAUDE]}))
         self.assertEqual(len(self.runner.merges()), 1)
 
     def test_a_clean_with_other_words_around_it_is_not_clean(self):
@@ -647,40 +649,26 @@ class SaysNo(Base):
                     self.assertFalse(self.left_out(no, other, own))
                     self.assertTrue(self.left_out(no, own, other, no))
 
-    def test_only_the_same_grader_clears_a_no_signed_by_its_grading_lane(self):
+    def test_a_no_signed_by_a_grading_lane_still_needs_both_graders(self):
         for word in self.WORDS:
             for name, own, other in (("codex-w1", verdict(), CLAUDE), ("claude-w2", CLAUDE, verdict())):
                 with self.subTest(word=word, name=name):
                     no = (ME, "%s\n\nGrading lane: %s" % (word, name))
                     self.assertTrue(self.left_out(no, other))
+                    self.assertTrue(self.left_out(no, own))  # its own grader alone does not clear it
                     self.assertTrue(self.left_out(own, no, other))
-                    self.assertFalse(self.left_out(no, own))
                     self.assertFalse(self.left_out(no, other, own))
-                    self.assertTrue(self.left_out(no, own, no))
+                    self.assertTrue(self.left_out(no, own, other, no))
 
-    def test_who_said_it(self):
-        lane_only = (ME, "NEEDS_WORK\n\nGrading lane: codex-w1")
-        self.assertTrue(self.left_out(lane_only, CLAUDE))
-        self.assertFalse(self.left_out(lane_only, verdict()))
-        about_codex = (ME, "NEEDS_WORK: Codex missed this\n\nGrading lane: claude-w2")
-        self.assertTrue(self.left_out(about_codex, verdict()))
-        self.assertFalse(self.left_out(about_codex, verdict(), CLAUDE))
-        nobody = (ME, "NEEDS_WORK")
-        self.assertTrue(self.left_out(nobody, verdict()))
-        self.assertTrue(self.left_out(nobody, CLAUDE))
-        self.assertFalse(self.left_out(nobody, CLAUDE, verdict()))
-        both = [(ME, "Codex: FAIL"), (ME, "Claude: FAIL")]
-        self.assertTrue(self.left_out(*both, verdict()))
-        self.assertTrue(self.left_out(*both, CLAUDE))
-        self.assertFalse(self.left_out(*both, verdict(), CLAUDE))
-        # Round 5 turned both lines round: "neon" is no longer a grader's name, and a name in the words is not
-        # read, so this no is Codex's and Claude's to clear, and a Gemini CLEAN does not clear it.
-        neon = ("ZAODEVZ", "Neon review: **NEEDS_WORK** - two blockers")
-        self.assertFalse(self.left_out(neon, verdict(), CLAUDE))
-        self.assertTrue(self.left_out(neon, verdict(who="Gemini", lane="w3"), verdict()))
-        gemini = (ME, "NEEDS_WORK\n\nGrading lane: gemini-w3")  # signed by its lane: only Gemini clears it
-        self.assertTrue(self.left_out(gemini, verdict(), CLAUDE))
-        self.assertFalse(self.left_out(gemini, verdict(who="Gemini", lane="w3")))
+    def test_who_said_it_does_not_matter(self):
+        for no in ([(ME, "NEEDS_WORK\n\nGrading lane: codex-w1")], [(ME, "NEEDS_WORK: Codex missed this\n\nGrading lane: claude-w2")],
+                   [(ME, "NEEDS_WORK")], [(ME, "Codex: FAIL"), (ME, "Claude: FAIL")], [(ME, "NEEDS_WORK\n\nGrading lane: gemini-w3")],
+                   [("ZAODEVZ", "Neon review: **NEEDS_WORK** - two blockers")]):
+            with self.subTest(no=no[0][1][:40]):
+                self.assertTrue(self.left_out(*no, verdict()))
+                self.assertTrue(self.left_out(*no, CLAUDE))
+                self.assertTrue(self.left_out(*no, verdict(who="Gemini", lane="w3"), verdict()))  # Gemini clears nothing
+                self.assertFalse(self.left_out(*no, verdict(), CLAUDE))
 
     def test_a_clean_that_does_not_count_clears_nothing(self):
         no = (ME, "Codex: NEEDS_WORK")
@@ -771,21 +759,18 @@ class Round3(Base):
                 with self.subTest(login=login, text=text):
                     self.assertTrue(self.ready([(login, text), verdict(), CLAUDE]))
 
-    def test_only_the_same_grader_clears_an_old_no_whatever_head_it_names(self):
+    def test_an_old_no_is_cleared_only_by_both_graders_whatever_head_or_grader_it_names(self):
         old = [(ME, "Seat evaluator verdict (Claude Opus), head %s: **NEEDS_WORK**\n\nGrading lane: w2\n" % H2),
                (ME, "NEEDS_WORK at head %s\n\nGrading lane: claude-w2" % H2),
-               (ME, "VERDICT: NEEDS_WORK at %s (Claude read-only, standing grader)" % H2[:8])]
+               (ME, "VERDICT: NEEDS_WORK at %s (Claude read-only, standing grader)" % H2[:8]),
+               (ME, "Claude: NEEDS_WORK at head %s" % H2), (ME, "Claude: NEEDS_WORK, the neon migration is missing")]
         docs = {"files": [{"path": "README.md"}]}
         for no in old:
             with self.subTest(no=no[1][:50]):
-                self.assertFalse(self.ready([no, verdict()], **docs))  # Codex cannot clear Claude's no
-                self.assertTrue(self.ready([no, CLAUDE], **docs))
-                self.assertFalse(self.ready([no, CLAUDE, no], **docs))  # said again after the CLEAN
-        # Round 5 turned these two round: "Claude:" in the words is not a signature, so Claude alone no longer clears it.
-        for no in ((ME, "Claude: NEEDS_WORK at head %s" % H2), (ME, "Claude: NEEDS_WORK, the neon migration is missing")):
-            with self.subTest(unsigned=no[1][:50]):
                 self.assertFalse(self.ready([no, verdict()], **docs))
-                self.assertFalse(self.ready([no, CLAUDE], **docs))
+                self.assertFalse(self.ready([no, CLAUDE], **docs))  # signed by Claude or not, Claude alone does not clear it
+                self.assertTrue(self.ready([no, verdict(), CLAUDE], **docs))
+                self.assertFalse(self.ready([no, verdict(), CLAUDE, no], **docs))  # said again after the CLEANs
                 self.assertTrue(self.ready([no, verdict(), CLAUDE], **docs))
 
     def test_a_grader_named_only_in_the_reason_is_not_the_grader(self):
@@ -858,7 +843,7 @@ class Round5(Base):
     def test_the_reason_says_who_still_has_to_post_a_clean(self):
         no = (ME, "NEEDS_WORK: the parser drops rows")
         for comments, owed in (([verdict(), CLAUDE, no], "Claude and Codex: "), ([no, verdict()], "Claude: "), ([no, CLAUDE], "Codex: "),
-                               ([(ME, "NEEDS_WORK\n\nGrading lane: gemini-w3"), verdict(), CLAUDE], "Gemini: "),
+                               ([(ME, "NEEDS_WORK\n\nGrading lane: gemini-w3"), CLAUDE], "Codex: "),
                                ([no, (ME, "FAIL\n\nGrading lane: claude-w2"), verdict()], "Claude: ")):
             with self.subTest(owed=owed):
                 self.assertIn(STANDS + owed, self.out(comments, **self.DOCS))
@@ -866,7 +851,7 @@ class Round5(Base):
     def test_the_reason_does_not_say_at_this_head_for_a_no_that_names_another_head(self):
         out = self.out([verdict(), CLAUDE, self.MAC_NO])
         self.assertNotIn("at this head", out)
-        self.assertIn(STANDS + "Codex (the Mac second opinion's own CLEAN also clears its own no): Mac second-opinion verdict", out)
+        self.assertIn(STANDS + "Claude and Codex: Mac second-opinion verdict", out)
         out = self.out([verdict(), CLAUDE, verdict("NEEDS_WORK", who="Claude Opus", lane="w2")])
         self.assertIn(AT_HEAD + "Seat evaluator verdict (Claude Opus), head %s" % H, out)  # this one does name this head
 
@@ -938,17 +923,18 @@ class Round5(Base):
         _, out = self.zm(FakeGitHub([pr(reviews=[review(""), review("Looks good.")])], {1: timed}), "--dry-run")
         self.assertIn("READY  o/r#1", out)
 
-    def test_the_mac_second_opinion_blocks_and_its_own_clean_clears_its_own_no(self):
+    def test_the_mac_second_opinion_blocks_and_its_own_clean_does_not_clear_its_no(self):
         self.assertFalse(self.ready([verdict(), CLAUDE, self.MAC_NO]))
-        self.assertFalse(self.ready([self.MAC_NO, CLAUDE], **self.DOCS))  # a Claude CLEAN does not clear it
+        self.assertFalse(self.ready([self.MAC_NO, CLAUDE], **self.DOCS))
+        self.assertFalse(self.ready([self.MAC_NO, verdict()], **self.DOCS))  # signed mac-codex-grader, and Codex alone is not enough
         for mac in self.MAC_CLEANS:
             with self.subTest(mac=mac[1][:40]):
-                self.assertIsNone(ZM.needs_work_at(GATE, H, [verdict(), CLAUDE, self.MAC_NO, mac]))
+                self.assertIsNotNone(ZM.needs_work_at(GATE, H, [verdict(), CLAUDE, self.MAC_NO, mac]))
+                self.assertFalse(self.ready([self.MAC_NO, mac, CLAUDE], **self.DOCS))
                 self.assertTrue(self.ready([self.MAC_NO, mac, verdict(), CLAUDE]))
-                self.assertTrue(self.ready([self.MAC_NO, mac, CLAUDE], **self.DOCS))
                 self.assertFalse(self.ready([mac, CLAUDE]))  # it is not a grade: the code PR still needs Codex on the seat form
                 self.assertFalse(self.ready([mac, self.MAC_NO, CLAUDE], **self.DOCS))  # a no after it stands
-        self.assertTrue(self.ready([self.MAC_NO, verdict(), CLAUDE]))  # the Codex seat CLEAN clears it as well
+        self.assertTrue(self.ready([self.MAC_NO, verdict(), CLAUDE]))  # the two seat CLEANs clear it
 
     def test_a_mac_clean_clears_nothing_else(self):
         mac = self.MAC_CLEANS[0]
@@ -1031,7 +1017,6 @@ class Round6(Base):
         self.assertFalse(self.ready(comments))
         self.assertIn(STANDS + "Claude: ", self.out(comments))
         self.assertFalse(self.ready([no, verdict()], files=[{"path": "README.md"}]))  # the docs PR: one Codex CLEAN
-        self.assertEqual(ZM.who_said_no(text), {"codex", "claude"})
         self.assertTrue(self.ready(comments + [CLAUDE]))
 
     def test_a_quoted_grading_lane_line_does_not_hand_the_no_to_that_grader(self):
@@ -1046,18 +1031,12 @@ class Round6(Base):
     def test_a_quoted_verdict_as_the_first_line_does_not_hand_the_no_to_that_grader(self):
         self.owed_by_both(self.QUOTED_FIRST)
 
-    def test_control_a_no_signed_by_its_own_lane_line_is_still_that_graders(self):
-        self.assertEqual(ZM.who_said_no("NEEDS_WORK\n\nGrading lane: codex-w1"), {"codex"})
-        self.assertEqual(ZM.who_said_no("NEEDS_WORK\n\nGrading lane: mac-codex-grader\n"), {"codex"})
-        self.assertEqual(ZM.who_said_no(verdict("NEEDS_WORK", head=H2, who="Claude Opus", lane="w2")[1]), {"claude"})
-
-    def test_a_mac_clean_is_named_only_by_its_first_line_or_a_line_that_starts_with_grading_lane(self):
+    def test_a_mac_clean_clears_no_mac_no_however_it_is_signed(self):
         bare = "VERDICT: CLEAN at %s" % H[:8]
         for tail in ("> Grading lane: mac-codex-grader", "The Codex grading lane agrees.",
-                     "Grading lane: review-2 (second look after Codex)"):
+                     "Grading lane: review-2 (second look after Codex)", "Grading lane: mac-codex-grader"):
             with self.subTest(tail=tail):
                 self.assertIsNotNone(ZM.needs_work_at(GATE, H, [Round5.MAC_NO, (ME, bare + "\n\n" + tail)]))
-        self.assertIsNone(ZM.needs_work_at(GATE, H, [Round5.MAC_NO, (ME, bare + "\n\nGrading lane: mac-codex-grader")]))
 
     def test_a_timeout_after_a_merge_ends_in_a_total_line_not_a_traceback(self):
         class Hangs(Runner):  # the read after PR 2's merge never answers
@@ -1105,10 +1084,12 @@ class Round6(Base):
     def test_the_off_form_line_after_a_mac_clean_says_what_frees_the_pr(self):
         for mac in Round5.MAC_CLEANS:
             with self.subTest(mac=mac[1][:40]):
-                out = self.out([verdict(), CLAUDE, Round5.MAC_NO, mac])
+                out = self.out([verdict(), CLAUDE, mac])
                 self.assertIn("OFF-FORM", out)
                 self.assertIn("a seat grader posting its CLEAN again at this head", out)
-                self.assertTrue(self.ready([verdict(), CLAUDE, Round5.MAC_NO, mac, verdict()]))
+                self.assertTrue(self.ready([verdict(), CLAUDE, mac, verdict()]))
+                self.assertFalse(self.ready([verdict(), CLAUDE, Round5.MAC_NO, mac, verdict()]))  # the Mac no needs both again
+                self.assertTrue(self.ready([verdict(), CLAUDE, Round5.MAC_NO, mac, verdict(), CLAUDE]))
         out = self.out([verdict(), CLAUDE, (ME, "Seat verdict at %s: CLEAN" % H)])  # another off-form comment
         self.assertNotIn("a seat grader posting", out)
 
@@ -1118,7 +1099,56 @@ class Round6(Base):
             ZM.main(["--help"])
         text = " ".join(out.getvalue().split())
         self.assertIn("An inline code comment (a comment on a line of the diff) is not read", text)
-        self.assertIn("A Fable CLEAN clears a Claude no and is not a grade", text)
+        self.assertIn("A Fable CLEAN counts as Claude's when a no is cleared and is not a grade", text)
+
+
+class Round7(Base):
+    """The Dec 24 read of 8cd6d0b9 and the decision on it: zm no longer works out whose no it is. Any no is cleared
+    only by a later exact CLEAN at the live head from both Codex and Claude."""
+    CODE, ready, out = Round3.CODE, Round3.ready, Round5.out
+    DOCS = Round5.DOCS
+    PASTED = "Seat evaluator verdict (Codex, fresh context), head %s: **CLEAN**\n\nGrading lane: codex-w1\n" % H
+    NO = "NEEDS_WORK: two rows are dropped on a short file."
+
+    def needs_both(self, text, login=ME):
+        """A no after both CLEANs is not cleared by Codex posting again, nor by one Codex CLEAN on a docs PR."""
+        no = (login, text)
+        comments = [CLAUDE, verdict(), no, verdict()]
+        self.assertFalse(self.ready(comments))
+        self.assertIn(STANDS + "Claude: ", self.out(comments))
+        self.assertFalse(self.ready([no, verdict()], **self.DOCS))
+        self.assertFalse(self.ready([no, CLAUDE], **self.DOCS))
+        self.assertTrue(self.ready(comments + [CLAUDE]))
+        self.assertTrue(self.ready([no, CLAUDE, verdict()], **self.DOCS))
+
+    def test_a_pasted_verdict_with_its_grading_lane_line_does_not_hand_the_no_to_that_grader(self):
+        for name, text in (("fence", "I do not agree with this one:\n\n```\n%s```\n\n%s" % (self.PASTED, self.NO)),
+                           ("no quote mark", "I do not agree with this one:\n\n%s\n%s" % (self.PASTED, self.NO)),
+                           ("details", "I do not agree.\n\n<details>\n\n%s\n</details>\n\n%s" % (self.PASTED, self.NO))):
+            with self.subTest(shape=name):
+                self.needs_both(text)
+
+    def test_a_verdict_first_line_that_names_a_model_does_not_hand_the_no_to_that_model(self):
+        for text in ("VERDICT: NEEDS_WORK. Codex missed the short file, two rows are dropped.",
+                     "VERDICT: NOT CLEAN - the Codex pass did not open the short file.",
+                     "Mac second-opinion verdict: NEEDS_WORK, Codex missed the short file."):
+            with self.subTest(text=text):
+                self.needs_both(text)
+
+    def test_any_no_is_cleared_only_by_a_later_clean_from_both_codex_and_claude(self):
+        for login, text in ((ME, "NEEDS_WORK\n\nGrading lane: codex-w1"), (ME, "FAIL\n\nGrading lane: claude-w2"),
+                            (ME, "NEEDS_WORK"), ("a-stranger", "NEEDS_WORK: the parser drops rows"),
+                            (ME, verdict("NEEDS_WORK", head=H2)[1]), Round5.MAC_NO):
+            for kind in (self.CODE, self.DOCS):
+                with self.subTest(no=text[:40], login=login, files=kind["files"][0]["path"]):
+                    no = (login, text)
+                    self.assertFalse(self.ready([verdict(), CLAUDE, no], **kind))  # CLEANs before the no do not count
+                    self.assertFalse(self.ready([verdict(), CLAUDE, no, verdict()], **kind))
+                    self.assertFalse(self.ready([verdict(), CLAUDE, no, CLAUDE], **kind))
+                    self.assertTrue(self.ready([no, verdict(), CLAUDE], **kind))
+                    self.assertTrue(self.ready([no, CLAUDE, verdict()], **kind))
+        for gone in ("who_said_no", "lane_models", "mac_clean_from"):
+            self.assertFalse(hasattr(ZM, gone), gone)
 
 
 class Checks(Base):
