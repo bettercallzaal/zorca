@@ -7,10 +7,16 @@ zao-merge --dry-run accepted or refused.
 """
 import re
 
+# A verdict line is found loosely and read strictly (ORD-2492). "head <sha>: NOT **CLEAN**" is a verdict,
+# and it is not CLEAN: it comes back UNREADABLE, so an older CLEAN never stands behind it.
+_SEAT_FIND_RE = re.compile(
+    r"^\s*Seat evaluator (?:re-)?verdict\b[^\n]*?\bhead\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
 _SEAT_LINE_RE = re.compile(
-    r"^\s*Seat evaluator verdict\b[^\n]*?\bhead\s+([0-9a-fA-F]{7,40})\b[^\n]*?:\s*\**\s*(CLEAN|NEEDS_WORK)\b",
+    r"^\s*Seat evaluator (?:re-)?verdict(?: \d+(?: of \d+)?(?: today)?)?(?: \([^\n]*\))?(?:,| at) "
+    r"head\s+([0-9a-f]{7,40})\s*:\s*\**\s*(?:(CLEAN)\b\**\.?(?=\s|$)(?![^\n]*\*\*NEEDS_WORK)|(NEEDS_WORK)\b)",
     re.IGNORECASE,
 )
+_VERDICT_FIND_RE = re.compile(r"^\s*VERDICT:[^\n]*?\b([0-9a-f]{7,40})\b", re.IGNORECASE)
 _VERDICT_LINE_RE = re.compile(
     r"^\s*VERDICT:\s*(CLEAN|NEEDS_WORK)\s+at\s+([0-9a-fA-F]{7,40})\b",
     re.IGNORECASE,
@@ -29,7 +35,8 @@ _HASH_NUM_RE = re.compile(r"#(\d+)")
 def parse_verdict_line(body):
     """Parse line 1 of a PR comment for a canonical verdict.
 
-    Returns (verdict_word, sha_str) or (None, None).
+    Returns (verdict_word, sha_str) or (None, None). The word is UNREADABLE when the line is a
+    verdict that names a head but says neither CLEAN nor NEEDS_WORK in a known form.
     Ignores 'Mac second-opinion verdict' advisory lines (not a merge gate) and
     body-only mentions below line 1.
     """
@@ -47,10 +54,16 @@ def parse_verdict_line(body):
 
     m = _SEAT_LINE_RE.match(first)
     if m:
-        return m.group(2).upper(), m.group(1).lower()
+        # zao-merge needs bold. An unbolded CLEAN re-verdict must not stand in front of an older NEEDS_WORK.
+        if m.group(2) and "re-verdict" in first.lower() and f"**{m.group(2)}**" not in first:
+            return None, None
+        return (m.group(2) or m.group(3)).upper(), m.group(1).lower()
     m = _VERDICT_LINE_RE.match(first)
     if m:
         return m.group(1).upper(), m.group(2).lower()
+    m = _SEAT_FIND_RE.match(first) or _VERDICT_FIND_RE.match(first)
+    if m:
+        return "UNREADABLE", m.group(1).lower()
     return None, None
 
 
@@ -58,7 +71,7 @@ def classify_pr_verdict(comments, current_head):
     """Return (status, pinned_40, matched_sha) for a PR's comments against current_head.
 
     - status in {'CLEAN', 'NEEDS_WORK', 'SHORT_SHA_CLEAN', 'SHORT_SHA_NEEDS_WORK',
-                 'STALE_GRADE', 'UNGRADED'}
+                 'UNREADABLE', 'STALE_GRADE', 'UNGRADED'}
     - pinned_40 is True ONLY when the newest canonical verdict matches the exact
       40-character current_head on line 1.
     """
@@ -78,6 +91,8 @@ def classify_pr_verdict(comments, current_head):
     v, sha = newest
     if not head_valid:
         return "STALE_GRADE", False, sha
+    if v == "UNREADABLE" and head.startswith(sha):
+        return "UNREADABLE", False, sha
 
     if _FULL_SHA_RE.match(sha):
         if sha == head:

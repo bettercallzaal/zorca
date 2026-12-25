@@ -60,6 +60,33 @@ class VerdictParserTests(unittest.TestCase):
         stale = [{"body": f"VERDICT: CLEAN at {H2}\n"}]
         self.assertEqual(vp.classify_pr_verdict(stale, H1), ("STALE_GRADE", False, H2))
 
+    def test_a_verdict_that_does_not_say_clean_is_never_clean(self):
+        seat = f"Seat evaluator verdict (Codex, read-only), head {H1}: "
+        clean = {"body": seat + "**CLEAN**\n"}
+        for bad in (seat + "NOT **CLEAN** - **NEEDS_WORK**", seat + "NOT CLEAN", seat + "not yet: CLEAN", seat + "**CLEAN**\\n\\nx",
+                    seat + "**CLEAN** for the docs, **NEEDS_WORK** for the code", seat + "pending",
+                    f"Seat evaluator verdict withdrawn, head {H1}: **CLEAN**",
+                    f"Seat evaluator verdict (x), head {H1[:8]}: NOT **CLEAN**",
+                    f"VERDICT: NOT CLEAN at {H1}", f"VERDICT: HOLD at {H1}"):
+            for comments in ([{"body": bad}], [clean, {"body": bad}]):  # an older CLEAN does not stand behind it
+                status, pinned, _ = vp.classify_pr_verdict(comments, H1)
+                self.assertEqual((status, pinned), ("UNREADABLE", False), bad)
+            self.assertEqual(vp.classify_pr_verdict([{"body": bad}, clean], H1), ("CLEAN", True, H1), bad)
+        self.assertEqual(vp.classify_pr_verdict([{"body": seat.replace(H1, H2) + "NOT **CLEAN**"}], H1)[0], "STALE_GRADE")
+
+    def test_reads_a_re_verdict(self):
+        clean = {"body": f"Seat evaluator verdict (x), head {H1}: **CLEAN**\n"}
+        again = f"Seat evaluator re-verdict 2 of 2 today (x), head {H1}: "
+        self.assertEqual(vp.classify_pr_verdict([clean, {"body": again + "**NEEDS_WORK** (security)"}], H1), ("NEEDS_WORK", True, H1))
+        for good in ("**CLEAN**", "**CLEAN**.", "**CLEAN** (docs only)", "**CLEAN**. The NEEDS_WORK blocker is fixed."):
+            self.assertEqual(vp.classify_pr_verdict([{"body": again + good}], H1), ("CLEAN", True, H1), good)
+
+    def test_an_unbolded_clean_re_verdict_does_not_override_needs_work(self):
+        bad = {"body": f"Seat evaluator verdict (x), head {H1}: **NEEDS_WORK**"}
+        for word in ("CLEAN", "**CLEAN", "CLEAN**"):
+            again = {"body": f"Seat evaluator re-verdict (x), head {H1}: {word}"}
+            self.assertEqual(vp.classify_pr_verdict([bad, again], H1), ("NEEDS_WORK", True, H1), word)
+
     def test_parse_dry_run_output_pass_flags_and_refused(self):
         p = vp.parse_dry_run_output(0, "DRY RUN: every pre-merge gate passed, so a real run would merge here.")
         self.assertEqual(p["status"], "PASS")

@@ -18,6 +18,7 @@ import argparse
 import importlib.machinery
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 
@@ -37,14 +38,14 @@ def in_agent_session(env=None, ps=None):
     """True when an agent process is an ancestor of this one, or the agent env marker is set.
     Fails closed: a process listing that cannot be read or parsed counts as an agent session."""
     env = os.environ if env is None else env
-    if env.get("CLAUDECODE") or env.get("CLAUDE_CODE_ENTRYPOINT"):
+    if any(env.get(k) for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "CODEX_SANDBOX")):
         return True
     ps = ps or (lambda pid: subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True).stdout.split(None, 1))
     pid = os.getppid()
     try:
         for _ in range(40):
             ppid, comm = ps(pid)
-            name = os.path.basename(comm.strip())
+            name = re.sub(r"\.exe$", "", os.path.basename(comm.strip()).lower())  # Windows says Codex.exe
             if name in ("claude", "codex"):
                 return True
             if int(ppid) <= 1:
@@ -59,18 +60,30 @@ class HoldReadError(Exception):
     pass
 
 
+def read_text(path):
+    """A small text file however Windows saved it: Notepad adds a BOM and PowerShell 5 writes UTF-16."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    return raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+
+
 def read_holds(cli, path=None):
     """Holds from --hold plus the optional hold file. A MISSING file is fine; any other read
-    problem raises HoldReadError so a hold is never silently dropped."""
+    problem, or an entry that is not OWNER/REPO#N and so would match no PR (a bare "#12" too), raises
+    HoldReadError so a hold is never silently dropped. A comment is a # followed by anything but a number."""
     path = path or HOLD_FILE
     holds = {h.strip().lower() for h in cli}
     try:
-        with open(path, encoding="utf-8") as f:
-            holds |= {ln.strip().lower() for ln in f if ln.strip() and not ln.startswith("#")}
+        holds |= {ln.strip().lower() for ln in read_text(path).splitlines()
+                  # "#12" is a hold written without its repo, not a comment: it stays and is refused below
+                  if ln.strip() and not (ln.lstrip().startswith("#") and not re.match(r"#\s*\d", ln.lstrip()))}
     except FileNotFoundError:
         pass
     except (OSError, UnicodeDecodeError) as e:
         raise HoldReadError("cannot read hold file %s: %s" % (path, e))
+    bad = sorted(h for h in holds if not re.match(r"[\w.-]+/[\w.-]+#[1-9][0-9]*$", h, re.A))
+    if bad:
+        raise HoldReadError("hold entry %a is not OWNER/REPO#N" % bad[0][:60])
     return holds
 
 
