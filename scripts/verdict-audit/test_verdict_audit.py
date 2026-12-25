@@ -57,6 +57,10 @@ class FakeGh:
             return 0, json.dumps({"head": {"sha": p["head"]}, "merged_at": p.get("merged_at")})
         if "/issues/" in path:
             return 0, json.dumps([self.pulls[n].get("comments", [])])
+        if "/actions/runs?head_sha=" in path:
+            sha = path.split("head_sha=")[1].split("&")[0]
+            p = next(v for v in self.pulls.values() if v["head"] == sha)
+            return 0, json.dumps([{"workflow_runs": p.get("workflows", [])}])
         sha = path.split("/commits/")[1].split("/")[0]
         p = next(v for v in self.pulls.values() if v["head"] == sha)
         if "/check-runs" in path:
@@ -567,6 +571,112 @@ class SameNameChecks(unittest.TestCase):
         rc, out = self.check([dict(run("build"), check_suite=None)])
         self.assertEqual(rc, 2, out)
         self.assertIn("CANNOT_READ check-runs (no check suite id)", out)
+
+
+def workflow(suite, at, wf=7, event="pull_request"):
+    return {"check_suite_id": suite, "workflow_id": wf, "event": event, "created_at": at}
+
+
+class TextEdited(unittest.TestCase):
+    """zorca 73, round 5: editing a PR's text starts the same workflow again at the same head."""
+
+    CLEAN_AT, MERGE = "2026-12-10T10:00:00Z", "2026-12-10T11:00:00Z"
+    FIRST = "2026-12-10T08:59:00Z"
+
+    def edited(self, began, done, first=None, second=None, merged=MERGE, extra="", concl="success", fail=()):
+        """One check that ran on opening (suite 1) and again on the edit (suite 2)."""
+        return audit({1: {"head": H, "merged_at": merged, "comments": [verdict("CLEAN", extra=extra)],
+                          "runs": [first or run("privacy"),
+                                   run("privacy", done=done, suite=2, concl=concl if done else None,
+                                       status="completed" if done else "in_progress")],
+                          "workflows": [workflow(1, self.FIRST), second or workflow(2, began)]}}, fail=fail)
+
+    def test_text_edited_after_the_clean_and_before_the_merge_is_ok(self):
+        rc, out = self.edited("2026-12-10T10:30:00Z", "2026-12-10T10:31:00Z")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("OK CLEAN at head, 1 check(s) green before it\n", out)
+
+    def test_text_edited_after_the_merge_is_ok(self):
+        for concl in ("success", "failure"):
+            with self.subTest(concl=concl):
+                rc, out = self.edited("2026-12-10T11:30:00Z", "2026-12-10T11:31:00Z", concl=concl)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("OK CLEAN at head, 1 check(s) green before it\n", out)
+
+    def test_text_edited_after_a_pending_ci_merge_is_not_counted(self):
+        rc, out = self.edited("2026-12-10T11:30:00Z", "2026-12-10T11:31:00Z", extra=" pending CI green",
+                              first=run("privacy", done="2026-12-10T10:30:00Z"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 of 1 green at the merge", out)
+
+    def test_a_check_that_never_finished_before_still_flags(self):
+        # The first run finished only after the merge: the edit's run is no repeat.
+        rc, out = self.edited("2026-12-10T11:30:00Z", "2026-12-10T11:31:00Z",
+                              first=run("privacy", done="2026-12-10T11:40:00Z"))
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count("CLEAN_BEFORE_CI:privacy"), 2, out)
+        self.assertEqual(out.count("MERGED_BEFORE_CI:privacy"), 2, out)
+
+    def test_a_same_named_check_that_is_no_repeat_still_flags(self):
+        late = "2026-12-10T11:30:00Z"
+        for why, second in (("another workflow", workflow(2, late, wf=8)),
+                            ("another event", workflow(2, late, event="push")),
+                            ("not from Actions", workflow(3, late)),
+                            ("queued before the CLEAN", workflow(2, self.FIRST))):
+            with self.subTest(why=why):
+                rc, out = self.edited(late, "2026-12-10T11:31:00Z", second=second)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("CLEAN_BEFORE_CI:privacy; MERGED_BEFORE_CI:privacy", out)
+
+    def test_a_repeat_red_or_unfinished_at_the_merge_still_flags(self):
+        for done, concl, reason in (("2026-12-10T10:31:00Z", "failure", "MERGED_RED_CI:privacy=failure"),
+                                    ("2026-12-10T11:01:00Z", "success", "MERGED_BEFORE_CI:privacy")):
+            with self.subTest(reason=reason):
+                rc, out = self.edited("2026-12-10T10:30:00Z", done, concl=concl)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(reason, out)
+
+    def test_on_an_open_pr_a_repeat_must_be_green_now(self):
+        began, done = "2026-12-10T10:30:00Z", "2026-12-10T10:31:00Z"
+        rc, out = self.edited(began, done, merged=None)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 check(s) green before it, 2 of 2 green now, 0 still running", out)
+        for at, concl in ((done, "failure"), (None, None)):
+            with self.subTest(concl=concl):
+                rc, out = self.edited(began, at, merged=None, concl=concl)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("CLEAN_BEFORE_CI:privacy", out)
+
+    def test_an_unreadable_workflow_list_is_cannot_read(self):
+        rc, out = self.edited("2026-12-10T11:30:00Z", "2026-12-10T11:31:00Z", fail=("/actions/runs",))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("CANNOT_READ workflow runs", out)
+
+
+class RunningNow(unittest.TestCase):
+    """zorca 73, round 5: "0 still running" was printed while a rerun was in progress."""
+
+    LATER = "2026-12-10T10:30:00Z"
+
+    def open_pr(self, extra=" pending CI green", **pull):
+        rc, out = audit({1: dict({"head": H, "comments": [verdict("CLEAN", extra=extra)]}, **pull)})
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def test_a_rerun_in_progress_counts_as_running(self):
+        rerun = run("test", done=None, concl=None, status="in_progress")
+        self.assertIn("0 of 1 green now, 1 still running", self.open_pr(runs=[run("test", done=self.LATER), rerun]))
+
+    def test_a_rerun_after_a_plain_clean_is_counted_too(self):
+        rerun = run("test", done=None, concl=None, status="in_progress")
+        self.assertIn("0 of 1 green now, 1 still running", self.open_pr(extra="", runs=[run("test"), rerun]))
+
+    def test_a_commit_status_back_to_pending_counts_as_running(self):
+        entry = lambda state, at: {"context": "vercel", "state": state, "updated_at": at}
+        first, green = entry("pending", "2026-12-10T10:20:00Z"), entry("success", self.LATER)
+        again = entry("pending", "2026-12-10T10:40:00Z")  # GitHub lists the newest first
+        self.assertIn("0 of 1 green now, 1 still running", self.open_pr(statuses=[again, green, first]))
+        self.assertIn("1 of 1 green now, 0 still running", self.open_pr(statuses=[green, first]))
 
 
 class OpenAndFailClosed(unittest.TestCase):

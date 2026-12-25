@@ -52,7 +52,12 @@ Checks are judged by run history (filter=all plus the statuses list): the run
 in force at a moment is the last one completed at or before it, so a rerun
 after the CLEAN or the merge changes nothing. Check runs with one name in two
 check suites, and a commit status with that name, are separate checks: green on
-one does not cover red on another.
+one does not cover red on another. Editing a PR's text can start the same workflow
+again at the same head, in a new suite. Such a repeat, begun after the CLEAN or the
+merge, is left out of that moment if the same check of the same workflow and event
+had already finished in an earlier suite; if none had, the flag stands. One begun
+after the CLEAN is still judged at the merge, and on an open PR must be green now.
+An OK row on an open PR counts what is green and what is running now.
 A head with no CI at all is noted ("no CI at head"), not flagged: a repo with no
 runner has its suite evidenced in the verdict body, which this audit cannot run.
 
@@ -299,6 +304,58 @@ def state_at(runs, when):
     return best[1] if best else None
 
 
+def state_now(key, runs):
+    """Conclusion now, or None while the check is running, even if an older run was green.
+
+    Any unfinished check run counts as running. For a commit status only the newest
+    entry counts (GitHub lists newest first), as old pending entries stay in the list.
+    """
+    if key[1] == "status":
+        return runs[0][1]
+    if any(done_at is None for done_at, _ in runs):
+        return None
+    return state_at(runs, "9999")
+
+
+class Suites:
+    """Which workflow, event and start time each check suite at a head belongs to.
+
+    Read only when a check had not finished in time, so most PRs need no extra read.
+    """
+
+    def __init__(self, gh, repo, sha):
+        self.gh, self.repo, self.sha, self.known = gh, repo, sha, None
+
+    def _read(self):
+        self.known = {}
+        for page in self.gh.pages("repos/%s/actions/runs?head_sha=%s&per_page=100" % (self.repo, self.sha),
+                                  "workflow runs"):
+            if not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list):
+                raise CannotRead("workflow runs (bad page)")
+            for r in page["workflow_runs"]:
+                if not isinstance(r, dict):
+                    raise CannotRead("workflow runs (bad item)")
+                if r.get("check_suite_id") and r.get("workflow_id") and r.get("event") and r.get("created_at"):
+                    self.known["suite %s" % r["check_suite_id"]] = (
+                        (r["workflow_id"], r["event"]), r["created_at"])
+
+    def repeats(self, key, checks, when):
+        """True if this check began after `when` as a repeat of one already finished by then.
+
+        A repeat has the same check name, workflow and event (editing the PR text
+        starts one). Anything not shown to be a repeat is not one, so its flag stands.
+        """
+        earlier = [k for k in checks if k != key and k[0] == key[0] and k[1] != "status"
+                   and state_at(checks[k], when) is not None]
+        if key[1] == "status" or not earlier:
+            return False
+        if self.known is None:
+            self._read()
+        mine = self.known.get(key[1])
+        return bool(mine) and mine[1] > when and any(
+            self.known.get(k[1], (None,))[0] == mine[0] for k in earlier)
+
+
 def newest_clean_at(comments, head):
     """The newest grader comment whose line 1 is CLEAN at exactly head, or None."""
     found = None
@@ -346,13 +403,21 @@ def audit_pr(gh, repo, n, grader):
         clean_at = comment_time(clean) or ""
         pending_ok = bool(PENDING_CI.search(first_line(clean.get("body"))))
     # Each check is judged by the run in force at the moment that matters: at
-    # the CLEAN, and at the merge. A rerun after either does not change it.
+    # the CLEAN, and at the merge. A rerun after either does not change it, and
+    # a repeat of the whole workflow begun after it is left out of that moment.
+    suites = Suites(gh, repo, head)
     before_clean, green_at_merge, green_now, running_now = 0, 0, 0, 0
+    at_clean_total = at_merge_total = len(checks)
     for key in sorted(checks):
         name, runs = key[0], checks[key]
+        now = state_now(key, runs)
         if pinned_clean:
             at_clean = state_at(runs, clean_at)
-            if at_clean is None:
+            # A repeat begun after the CLEAN is judged at the merge instead. On an
+            # open PR nothing judges it later, so it must be green now.
+            if at_clean is None and (merged_at or now in GREEN) and suites.repeats(key, checks, clean_at):
+                at_clean_total -= 1
+            elif at_clean is None:
                 if not pending_ok:
                     reasons.append("CLEAN_BEFORE_CI:%s" % name)
                 else:
@@ -366,7 +431,6 @@ def audit_pr(gh, repo, n, grader):
             else:
                 before_clean += 1
         if not merged_at:
-            now = state_at(runs, "9999")
             green_now += now in GREEN
             running_now += now is None
         if merged_at:
@@ -374,22 +438,25 @@ def audit_pr(gh, repo, n, grader):
             # it: red at the merge then green again later is still flagged.
             at_merge = state_at(runs, merged_at)
             green_at_merge += at_merge in GREEN
-            if at_merge is None:
+            if at_merge is None and suites.repeats(key, checks, merged_at):
+                at_merge_total -= 1
+            elif at_merge is None:
                 reasons.append("MERGED_BEFORE_CI:%s" % name)
             elif at_merge not in GREEN:
                 reasons.append("MERGED_RED_CI:%s=%s" % (name, at_merge))
     if reasons:
         return "FLAG", reasons + notes, head
-    if pending_ok and before_clean < len(checks):
-        # Every count is measured, never assumed: green at the merge, or green
-        # and still running now on an open PR.
-        why = "CLEAN pending CI at head, %d of %d check(s) green before it" % (before_clean, len(checks))
+    # Every count is measured, never assumed: green at the merge, or green and
+    # still running now on an open PR, whatever kind of CLEAN it has.
+    if pending_ok and before_clean < at_clean_total:
+        why = "CLEAN pending CI at head, %d of %d check(s) green before it" % (before_clean, at_clean_total)
         if merged_at:
-            why += ", %d of %d green at the merge" % (green_at_merge, len(checks))
-        else:
-            why += ", %d of %d green now, %d still running" % (green_now, len(checks), running_now)
-        return "OK", [why] + notes, head
-    return "OK", ["CLEAN at head, %d check(s) green before it" % len(checks)] + notes, head
+            why += ", %d of %d green at the merge" % (green_at_merge, at_merge_total)
+    else:
+        why = "CLEAN at head, %d check(s) green before it" % before_clean
+    if not merged_at:
+        why += ", %d of %d green now, %d still running" % (green_now, len(checks), running_now)
+    return "OK", [why] + notes, head
 
 
 def bad_since(text):
