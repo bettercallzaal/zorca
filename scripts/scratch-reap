@@ -25,39 +25,55 @@ clone or file of work in it. Three reviews each found a new way in which
 removing the whole folder lost saved work, so the default no longer does it.
 
 It looks for folders with one of these names, at any depth, but never inside
-a `.git` folder and never inside another such folder:
+a `.git` folder or a bare repo and never inside another such folder:
   node_modules, .next, .pnpm-store, pnpm-store, npm-cache   (REMAKE)
-  dist, build                                               (REMAKE_IF_GIT_SAYS)
+Nothing else is on the list. A folder named dist or build is never looked at.
 One of them is removed only when ALL of these hold:
   1. Mine. The job folder is in the list with a token and a file id, sits
      directly under the root, is a real folder, and its marker and file id
      match the list (the same test as in mode 2). No KEEP file at its top.
   2. A real folder. Not a link, not a junction, not any other special entry.
-  3. No `.git` in it. No entry named `.git` at any depth, file or folder.
-  4. Nothing links out of it. No link or junction inside it points outside
-     it, no special entry I can not place is in it, and no other disk is
-     mounted in it.
-  5. Git says it can go, or no git repo covers it.
-     - The nearest folder above it, up to the job folder, that has a `.git`
-       entry is asked. Git must take that folder as the top of its own repo
-       (`git rev-parse --show-toplevel` is that folder). `git ls-files` must
-       list no tracked file inside the folder. `git status --ignored` for the
-       folder must answer with exactly one line: the folder, or a folder
-       above it, as ignored. Anything else keeps it: a file git would show as
-       new, a changed or staged file, an empty answer, a warning.
-     - When no folder up to the job folder has a `.git` entry and git finds
-       no repo above the job folder either, a REMAKE name may go by its name.
-       A folder named dist or build may NOT: it goes only when git says it
-       is ignored and untracked.
-     - When a repo above the job folder covers it, it is kept.
+  3. No repo in it. No entry named `.git` at any depth, file or folder, in
+     any letter case, and no folder that holds both `objects` and `refs`
+     (a bare repo, or part of one).
+  4. Nothing links out of it and no mount is crossed. No link or junction
+     inside it points outside it and no special entry I can not place is in
+     it. It is not a mount point and none is inside it: on Linux by the
+     system's list (/proc/self/mountinfo; a list that can not be read keeps
+     it), everywhere by its disk id against the folder it sits in and the
+     disk id of every folder inside it. On Windows a mount shows as a
+     junction or link.
+  5. No git repo tracks anything in it, and the nearest one says it can go.
+     - EVERY folder above it, up to and including the job folder, that has
+       a `.git` entry is asked: `git ls-files` must list no tracked file
+       inside the folder. One file, one error or one answer that can not be
+       read keeps it.
+     - The nearest of them is also asked `git status --ignored` for the
+       folder, which must answer with exactly one line: the folder, or a
+       folder above it, as ignored. Anything else keeps it: a file git would
+       show as new, a changed or staged file, an empty answer, a warning.
+     - When no folder up to the job folder has a `.git` entry, git is asked
+       from where the folder sits (`git rev-parse --show-toplevel`) and must
+       say there is no repo; then the folder may go by its name.
+     - Every `.git` entry anywhere in the job folder must be one that git
+       takes as the repo of the folder it sits in (`git rev-parse
+       --show-toplevel` is that folder). One that is not keeps every folder
+       of the job: its settings (core.worktree) may point at any other
+       folder here.
+     - A repo above the job folder keeps every folder of the job. It is not
+       asked what it tracks.
   6. Everything in it could be read. One folder that can not be listed keeps
      it and is reported as NOT-READ.
 Right before each delete it looks again: is the job folder still mine, still
-without a KEEP file, and is the folder still the same real folder (file id).
+without a KEEP file, is the folder still the same real folder (file id), and
+is it still free of mounts. The remover checks the disk id of every folder
+before it goes in.
 This mode needs no receipt, does not use the network and ignores --online and
 --scratch. What it does NOT look at: what is inside a folder that passed. A
-recording saved inside an ignored node_modules or an ignored dist is removed
-with it. Git ignoring a folder is the whole proof.
+recording saved inside an ignored node_modules is removed with it; so is a
+file in a node_modules that git ignores only file by file (a `*.wav` rule),
+because git then reports the whole folder as ignored. Git ignoring a folder
+is the whole proof.
 
 MODE 2, --whole-folder: remove the whole job folder. OFF BY DEFAULT.
 ---------------------------------------------------------------------
@@ -132,7 +148,9 @@ so Git for Windows sees paths longer than 260 characters; the script's own
 walk and remover handle them too.
 
 The remover never goes through a link or junction: it removes the link itself
-and leaves what the link points to. If the system refuses a delete it stops at
+and leaves what the link points to. It never goes into a mount: a folder that
+is a mount point, or holds one, is refused (BLOCKED) before anything in it is
+removed. If the system refuses a delete it stops at
 once, prints BLOCKED with the exact message, and tries no other way. A
 read-only file is removed without clearing the read-only flag when that flag
 could be shared with a hard link outside the folder; if that can not be done
@@ -174,9 +192,9 @@ Usage:
   scratch-reap list  --root ROOT
 
 `sweep` is for crashes: run it at the next start. It looks only at folders in
-the list. A job counts as ended when `end --delete` was run on it, or when
-nothing in its folder changed for --stale-hours. A dry-run `end` does not mark
-it. Folders not in the list are counted and left alone.
+the list, and only at a job whose folder had no change for --stale-hours. A
+job on which `end --delete` was run gets no other treatment: its folder may
+be in use again. Folders not in the list are counted and left alone.
 
 Output lines start with MODE, MADE, WOULD-REMOVE, REMOVED, KEPT, WHY,
 NOT-READ, SUMMARY, NOTE, SKIP, GONE, NOT-MINE or BLOCKED.
@@ -208,8 +226,9 @@ BUILD_OUTPUT = THROWAWAY | {".next", "dist", ".turbo", ".cache", "__pycache__",
                             ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 # Mode 1 (the default). Folders that can be made again, by name. Short on purpose.
 REMAKE = {"node_modules", ".next", ".pnpm-store", "pnpm-store", "npm-cache"}
-# These names are also used for real output, so git must say ignored and untracked.
-REMAKE_IF_GIT_SAYS = {"dist", "build"}
+# Linux: the system's list of mounts. Other systems have none; there a mount
+# shows as a link or junction (Windows) or by its disk id.
+MOUNT_LIST = "/proc/self/mountinfo" if sys.platform.startswith("linux") else None
 TAG = ""  # " [whole-folder]" on a run with --whole-folder; set by main
 REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: links, junctions, cloud stubs
 GIT_TIMEOUT = 30
@@ -484,7 +503,7 @@ def scan(folder, throwaway):
             return
         # Every folder with a .git entry is checked as its own repo: also one nested
         # in another repo, in an ignored folder or in a throwaway folder.
-        if any(e.name == ".git" for e in entries):
+        if any(e.name.lower() == ".git" for e in entries):
             repos.append(show(d))
             in_repo = True
         for e in entries:
@@ -980,8 +999,47 @@ def win_delete_readonly(path):
         return False
 
 
+def mounts_in(folder):
+    """Linux: the mount points that are folder or lie inside it, from the system's
+    list. None when that list can not be read. Other systems: always []."""
+    if not MOUNT_LIST:
+        return []
+    try:
+        with open(MOUNT_LIST, "rb") as f:
+            points = [re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]),
+                             line.split(b" ")[4]) for line in f if line.strip()]
+    except (OSError, IndexError, ValueError):
+        return None
+    top = os.fsencode(os.path.realpath(folder))
+    return sorted(os.fsdecode(p) for p in set(points)
+                  if p == top or p.startswith(top + os.fsencode(os.sep)))
+
+
+def mount_problem(folder):
+    """Why folder may not be removed as far as mounts go, or None. Unsure means keep."""
+    found = mounts_in(folder)
+    if found is None:
+        return "the system's list of mounts (%s) could not be read" % MOUNT_LIST
+    if found:
+        return "it is a mount point, or one is inside it: %s" % "; ".join(found[:MAX_LISTED])
+    try:
+        if os.lstat(folder).st_dev != os.lstat(os.path.dirname(folder)).st_dev:
+            return "it is on another disk than the folder it sits in, so it is a mount point"
+    except OSError as e:
+        return "could not be looked at for mounts (%s)" % e
+    return None
+
+
+def git_folder_names(entries):
+    """True when a folder's entries look like a git folder without the name `.git`
+    (a bare repo, or what is left of one): it holds both `objects` and `refs`."""
+    return {"objects", "refs"} <= {e.name.lower() for e in entries}
+
+
 def remove_tree(folder):
-    """Remove folder and what is in it. Never goes through a link or junction.
+    """Remove folder and what is in it. Never goes through a link or junction,
+    and never into a mount: a folder that is a mount point or holds one is
+    refused before anything is removed.
 
     Raises Blocked on the first delete the system refuses.
     """
@@ -1000,7 +1058,10 @@ def remove_tree(folder):
         if is_link(p):
             rm_link(p)
             return
-        if stat.S_ISDIR(os.lstat(p).st_mode):
+        st = os.lstat(p)
+        if stat.S_ISDIR(st.st_mode):
+            if st.st_dev != dev:
+                raise OSError("another disk is mounted at %s; I do not go into it" % show(p))
             for e in list(os.scandir(p)):
                 rm(e.path)
             os.rmdir(p)
@@ -1021,8 +1082,13 @@ def remove_tree(folder):
     folder = lp(folder)
     try:
         if is_link(folder) or not os.path.isdir(folder):
+            dev = None
             rm(folder)
             return
+        mount = mount_problem(folder)  # looked at again here, right before the delete
+        if mount:
+            raise OSError("%s: %s" % (show(folder), mount))
+        dev = os.lstat(folder).st_dev
         marker = os.path.join(folder, MARKER)
         for e in list(os.scandir(folder)):
             if e.name != MARKER:
@@ -1037,12 +1103,13 @@ def remove_tree(folder):
 def find_remake(folder):
     """Mode 1: folders in the job folder whose name says they can be made again.
 
-    Returns (paths, unread). Never follows a link, never looks inside a `.git`
-    folder, and never looks for more inside a folder it found. A link or
-    junction with such a name is returned too, so that it is reported as kept.
+    Returns (paths, repos, unread). repos: every folder it passed that holds a
+    `.git` entry, in any letter case. Never follows a link, never looks inside
+    a `.git` folder or a bare repo, and never looks for more inside a folder it
+    found. A link or junction with such a name is returned too, so that it is
+    reported as kept.
     """
-    found, unread = [], []
-    names = REMAKE | REMAKE_IF_GIT_SAYS
+    found, repos, unread = [], [], []
 
     def walk(d):
         try:
@@ -1050,19 +1117,22 @@ def find_remake(folder):
         except OSError as e:
             unread.append("%s (%s)" % (show(d), e))
             return
+        if git_folder_names(entries):
+            return
         for e in entries:
-            if e.name == ".git":
+            if e.name.lower() == ".git":
+                repos.append(d)
                 continue
             kind = what_is(e.path)
             if kind is None:
                 unread.append("%s (could not be looked at)" % show(e.path))
-            elif e.name in names and kind != "file":
+            elif e.name in REMAKE and kind != "file":
                 found.append(e.path)
             elif kind == "dir":
                 walk(e.path)
 
     walk(lp(folder))
-    return found, unread
+    return found, repos, unread
 
 
 def inner_problems(cand):
@@ -1082,9 +1152,12 @@ def inner_problems(cand):
         except OSError as e:
             unread.append("%s (%s)" % (show(d), e))
             continue
+        if git_folder_names(entries):
+            gits.append("%s (holds objects and refs, as a bare repo does)" % show(d))
+            continue
         for e in entries:
             p = e.path
-            if e.name == ".git":
+            if e.name.lower() == ".git":
                 gits.append(show(p))
                 continue
             kind = what_is(p)
@@ -1109,9 +1182,12 @@ def inner_problems(cand):
                     mounts.append(show(p))
                 else:
                     todo.append(p)
+    mount = mount_problem(cand)
+    if mount:
+        why.append(mount)
     if gits:
-        why.append("holds %d entry(ies) named .git, so a repo or a clone may be in it: %s" % (
-            len(gits), "; ".join(sorted(gits)[:MAX_LISTED])))
+        why.append("holds %d entry(ies) named .git or bare repo(s), so a repo or a clone "
+                   "may be in it: %s" % (len(gits), "; ".join(sorted(gits)[:MAX_LISTED])))
     if links:
         why.append("%d link(s) or junction(s) inside it point outside it: %s" % (
             len(links), "; ".join(sorted(links)[:MAX_LISTED])))
@@ -1126,54 +1202,60 @@ def inner_problems(cand):
     return why, unread
 
 
-def git_problems(cand, job_folder):
-    """Mode 1: (reasons, unread) from git. Empty reasons: git says the folder is
-    ignored and untracked, or no git repo covers it and its name alone is enough."""
-    name = os.path.basename(cand)
-    stop = norm(job_folder)
-    repo, d = None, os.path.dirname(cand)
-    for _ in range(4096):
-        if os.path.lexists(os.path.join(d, ".git")):
-            repo = d
-            break
-        if norm(d) == stop or os.path.dirname(d) == d:
-            break
-        d = os.path.dirname(d)
-    else:
-        return ["could not find where it sits in the job folder"], [show(cand)]
-    if repo is None:
-        ok, out = git(show(os.path.dirname(cand)), "rev-parse", "--show-toplevel")
-        if ok:
-            return ["a git repo above the job folder covers it (%s); that repo was not "
-                    "looked at, so it is kept" % out.strip()], []
-        if "not a git repository" not in out:
-            return ["git could not say whether a repo covers it (%s)" % out], [show(cand)]
-        if name in REMAKE_IF_GIT_SAYS:
-            return ["a folder named %s goes only when git says it is ignored and "
-                    "untracked, and no git repo covers this one" % name], []
+def job_git_problems(folder, repos):
+    """Mode 1: (reasons, unread) from git that keep EVERY folder of this job.
+
+    A repo above the job folder keeps all of it: that repo is not looked at. So
+    does a `.git` entry in the job folder that git does not take as the repo of
+    the folder it sits in: its settings may point at any other folder here.
+    """
+    ok, out = git(show(os.path.dirname(folder)), "rev-parse", "--show-toplevel")
+    if ok:
+        return ["a git repo above the job folder covers it (%s); that repo was not "
+                "looked at, so it is kept" % out.strip()], []
+    if "not a git repository" not in out:
+        return ["git could not say whether a repo above the job folder covers it "
+                "(%s)" % out], [show(folder)]
+    why, unread = [], []
+    for repo in repos:
+        ok, top = git(show(repo), "rev-parse", "--show-toplevel")
+        try:
+            same = ok and norm(lp(top.strip())) == norm(repo)
+        except (OSError, ValueError):
+            same = False
+        if not ok:
+            unread.append(show(repo))
+        if not same:
+            why.append("%s has a .git entry, but git does not take that folder as the top "
+                       "of a repo (it says: %s), so I can not tell which folders here it "
+                       "covers" % (show(repo), top.strip() or "no folder"))
+    return why, unread
+
+
+def git_problems(cand, repos):
+    """Mode 1: (reasons, unread) from git for one folder. repos: the folders of
+    this job that hold a `.git` entry. Empty reasons: no repo above it tracks
+    anything inside it and the nearest one says it is ignored and untracked, or
+    no git repo covers it and its name alone is enough."""
+    above = sorted((r for r in repos if cand.startswith(r + os.sep)), key=len, reverse=True)
+    if not above:
+        ok, top = git(show(os.path.dirname(cand)), "rev-parse", "--show-toplevel")
+        if ok or "not a git repository" not in top:
+            return ["no .git entry is above it in the job folder, but git does not say "
+                    "that no repo covers it (it says: %s)" % top.strip()], [show(cand)]
         return [], []
-    repo_shown = show(repo)
-    ok, top = git(repo_shown, "rev-parse", "--show-toplevel")
-    if not ok:
-        return ["%s has a .git entry, but git could not say which folder is the top of "
-                "that repo (%s)" % (repo_shown, top)], [repo_shown]
-    try:
-        same = norm(lp(top.strip())) == norm(repo)
-    except (OSError, ValueError):
-        same = False
-    if not same:
-        return ["%s has a .git entry, but git does not take that folder as the top of a "
-                "repo (it answers for %s), so git can not say that this folder is "
-                "ignored" % (repo_shown, top.strip() or "no folder")], []
-    rel = os.path.relpath(cand, repo).replace(os.sep, "/")
-    ok, out = git(repo_shown, "--literal-pathspecs", "ls-files", "-z", "--", rel)
-    if not ok:
-        return ["git could not list the tracked files in it (%s)" % out], [show(cand)]
-    tracked = [e for e in out.split("\0") if e]
-    if tracked:
-        return ["%d tracked file(s) sit inside it: %s" % (
-            len(tracked), "; ".join(tracked[:MAX_LISTED]))], []
-    ok, out = git(repo_shown, "--literal-pathspecs", "status", "--porcelain", "-z",
+    for repo in above:  # every repo above it is asked, not only the nearest
+        rel = os.path.relpath(cand, repo).replace(os.sep, "/")
+        ok, out = git(show(repo), "--literal-pathspecs", "ls-files", "-z", "--", rel)
+        if not ok:
+            return ["git could not list the files that the repo at %s tracks in it "
+                    "(%s)" % (show(repo), out)], [show(cand)]
+        tracked = [e for e in out.split("\0") if e]
+        if tracked:
+            return ["%d tracked file(s) sit inside it, says the repo at %s: %s" % (
+                len(tracked), show(repo), "; ".join(tracked[:MAX_LISTED]))], []
+    rel = os.path.relpath(cand, above[0]).replace(os.sep, "/")
+    ok, out = git(show(above[0]), "--literal-pathspecs", "status", "--porcelain", "-z",
                   "--untracked-files=normal", "--ignored=traditional", "--", rel)
     if not ok:
         return ["git status failed or gave a warning for it (%s)" % out], [show(cand)]
@@ -1186,7 +1268,7 @@ def git_problems(cand, job_folder):
             "(git status said: %s)" % said], []
 
 
-def remake_problems(cand, job_folder):
+def remake_problems(cand, repos):
     """Mode 1: (reasons to keep this folder, what could not be read, its file id)."""
     kind = what_is(cand)
     if kind is None:
@@ -1198,7 +1280,7 @@ def remake_problems(cand, job_folder):
     except OSError as e:
         return ["could not be looked at (%s)" % e], [show(cand)], None
     why, unread = inner_problems(cand)
-    why2, unread2 = git_problems(cand, job_folder)
+    why2, unread2 = git_problems(cand, repos)
     return why + why2, unread + unread2, (st.st_ino, st.st_dev)
 
 
@@ -1217,10 +1299,13 @@ def handle_remake(root, job, entry, delete):
         for w in why:
             say("WHY ", w)
         return 1
-    cands, unread = find_remake(folder)
+    cands, repos, unread = find_remake(folder)
+    shared, more = job_git_problems(folder, repos) if cands else ([], [])
+    unread.extend(more)
     removed, would, kept, code = [], 0, 0, 0
     for cand in cands:
-        why, more, fid = remake_problems(cand, lp(folder))
+        why, more, fid = remake_problems(cand, repos)
+        why = shared + why
         unread.extend(more)
         if not why and delete:  # look again right before the delete
             why = last_look(root, job, entry)
@@ -1331,13 +1416,9 @@ def cmd_sweep(root, delete, online, stale_hours, whole=False):
                     "not the one I made; it is left alone)" % folder)
                 worst = max(worst, 1)
             continue
-        if not entry["ended"]:
-            if owned(root, job, entry):
-                idle = None
-            else:
-                newest = scan(folder, set())[3]
-                idle = (time.time() - newest) / 3600.0
-            if idle is not None and idle < stale_hours:
+        if not owned(root, job, entry):  # the same rule for every job, ended or not
+            idle = (time.time() - scan(folder, set())[3]) / 3600.0
+            if idle < stale_hours:
                 say("SKIP", "%s (still in use: changed %.1f h ago)" % (folder, idle))
                 continue
         worst = max(worst, handle(root, job, entry, delete, online, None, whole))
@@ -1361,16 +1442,17 @@ def cmd_list(root):
 WHOLE_HELP = ("OFF BY DEFAULT. Remove the WHOLE job folder when every check passes "
               "(saved, pushed, receipt); with --delete it needs --online. Without this "
               "switch only folders that can be made again (node_modules, .next, package "
-              "caches, an ignored dist or build) are removed and the job folder always "
+              "stores, npm-cache) are removed and the job folder always "
               "stays. Every line of a run with this switch says [whole-folder].")
 
 
 def main(argv=None):
     global TAG
-    ap = argparse.ArgumentParser(prog="scratch-reap", description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(prog="scratch-reap", description=__doc__.split("\n")[0],
+                                 allow_abbrev=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("make", "end", "sweep", "list"):
-        p = sub.add_parser(name)
+        p = sub.add_parser(name, allow_abbrev=False)
         p.add_argument("--root", required=True)
         if name in ("make", "end"):
             p.add_argument("--job", required=True)
