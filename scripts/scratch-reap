@@ -480,9 +480,13 @@ def git(repo, *args, stdin=None, strict=True, timeout=GIT_TIMEOUT):
     The caller's GIT_ variables are not passed on: GIT_DIR, GIT_WORK_TREE,
     GIT_INDEX_FILE and the like would point every check at one other repo.
     core.longpaths lets Git for Windows open paths over 260 characters.
+    GIT_DISCOVERY_ACROSS_FILESYSTEM: without it git stops looking for a repo
+    above a folder at the first disk boundary, so a repo above a scratch root
+    that is a disk of its own would not be found.
     """
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C", LANGUAGE="C")
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C", LANGUAGE="C",
+               GIT_DISCOVERY_ACROSS_FILESYSTEM="1")
     try:
         r = subprocess.run(["git", "-c", "core.longpaths=true", "-C", repo] + list(args),
                            capture_output=True, text=True, timeout=timeout, env=env,
@@ -492,8 +496,26 @@ def git(repo, *args, stdin=None, strict=True, timeout=GIT_TIMEOUT):
         return False, str(e)
     err = (r.stderr or "").strip()
     if r.returncode != 0 or (strict and err):
-        return False, (err.splitlines() or ["exit %d" % r.returncode])[0][:200]
+        why = (err.splitlines() or ["exit %d" % r.returncode])[0][:200]
+        if stopped_at_boundary(err) and not stopped_at_boundary(why):
+            why += " [git stopped at a %s]" % BOUNDARY_WORDS[0]  # said on a later line
+        return False, why
     return True, r.stdout
+
+
+BOUNDARY_WORDS = ("filesystem boundary", "mount point")
+
+
+def stopped_at_boundary(text):
+    """True when git's answer speaks of stopping at a disk boundary."""
+    return any(w in text.lower() for w in BOUNDARY_WORDS)
+
+
+def says_no_repo(text):
+    """True only when git's answer means that no repo covers the folder. An
+    answer that speaks of stopping at a filesystem boundary is not that: git
+    did not look further up, where a repo may be. It counts as not known."""
+    return "not a git repository" in text and not stopped_at_boundary(text)
 
 
 def owned(root, job, entry):
@@ -1315,7 +1337,7 @@ def job_git_problems(folder, repos, shaped=(), unread_walk=()):
     if ok:
         return ["a git repo above the job folder covers it (%s); that repo was not "
                 "looked at, so it is kept" % out.strip()], []
-    if "not a git repository" not in out:
+    if not says_no_repo(out):
         return ["git could not say whether a repo above the job folder covers it "
                 "(%s)" % out], [show(folder)]
     why, unread = [], []
@@ -1352,7 +1374,7 @@ def git_problems(cand, repos):
     above = sorted((r for r in repos if cand.startswith(r + os.sep)), key=len, reverse=True)
     if not above:
         ok, top = git(show(os.path.dirname(cand)), "rev-parse", "--show-toplevel")
-        if ok or "not a git repository" not in top:
+        if ok or not says_no_repo(top):
             return ["no .git entry is above it in the job folder, but git does not say "
                     "that no repo covers it (it says: %s)" % top.strip()], [show(cand)]
         return [], []

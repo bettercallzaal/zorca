@@ -1103,7 +1103,10 @@ class CallerGitVariables(Base):
             self.assertIsNotNone(env)
             for name in env:
                 if name.upper().startswith("GIT_"):
-                    self.assertIn(name, ("GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT"))
+                    self.assertIn(name, ("GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT",
+                                         "GIT_DISCOVERY_ACROSS_FILESYSTEM"))
+            # round 5: git must look for a repo above across a disk boundary
+            self.assertEqual(env.get("GIT_DISCOVERY_ACROSS_FILESYSTEM"), "1")
 
 
 class Remotes(Base):
@@ -2360,6 +2363,102 @@ class Round4(Ready):
         code, out = run_default("sweep", "--root", self.root, "--delete", "--stale-hours", "24")
         self.assertIn("SKIP", out)  # the job is fresh, so a good value leaves it
         self.assertTrue(os.path.isfile(precious), out)
+
+
+class Round5(Ready):
+    """What the round 5 Linux review found at 4fc6619: the scratch root is on
+    another disk than a repo above it, git stops looking at the disk boundary,
+    and that answer was taken as "no repo". Default mode with --delete. Each
+    test fails on that head (the mount test where it can run)."""
+
+    kept = Round3.kept
+    BOUNDARY = ("fatal: not a git repository (or any parent up to mount point /made/up)\n"
+                "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+                "fatal: not a git repository\n"
+                "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n")
+
+    def setUp(self):
+        if OLD:
+            self.skipTest("a copy from before the two modes has no default mode")
+        super().setUp()
+
+    def stand_in(self, words):
+        """Every "not a git repository" that git gives is swapped for `words`, the
+        answer git gives when it stops at a disk boundary. Runs on any system."""
+        real, seen = subprocess.run, []
+
+        def answer(cmd, *a, **k):
+            r = real(cmd, *a, **k)
+            if r.returncode != 0 and "not a git repository" in (r.stderr or ""):
+                seen.append(cmd)
+                r.stderr = words
+            return r
+
+        return mock.patch.object(sr.subprocess, "run", answer), seen
+
+    def test_git_answer_that_stops_at_a_disk_boundary_keeps_the_job(self):
+        precious = os.path.join(self.repo, "node_modules", "p", "precious.txt")
+        write(precious, "only here\n")
+        for words in self.BOUNDARY:
+            patch, seen = self.stand_in(words)
+            with patch:
+                out = self.kept("git could not say whether a repo above the job folder "
+                                "covers it", precious)
+            self.assertTrue(seen, "the stand-in answer was never given\n" + out)
+            self.assertIn("NOT-READ", out)
+            self.assertRegex(out, "filesystem boundary|mount point")
+        code, out = self.end_default("job1", "--delete")  # a control: git's plain answer
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.lexists(os.path.dirname(os.path.dirname(precious))), out)
+
+    def test_boundary_answer_for_a_folder_with_no_repo_in_the_job(self):
+        cand = os.path.join(self.folder, "plain", "node_modules")
+        write(os.path.join(cand, "f.js"))
+        for words in self.BOUNDARY:
+            patch, seen = self.stand_in(words)
+            with patch:
+                why, unread = sr.git_problems(cand, [])
+            self.assertTrue(seen)
+            self.assertTrue(why, "taken as: no repo covers it")
+            self.assertRegex(why[0], "filesystem boundary|mount point")
+            self.assertEqual(unread, [sr.show(cand)])
+        self.assertEqual(sr.git_problems(cand, []), ([], []))  # a control: the plain answer
+
+    def test_real_scratch_root_on_another_disk_than_a_repo_above_on_linux(self):
+        # fsb, as the Linux review ran it: a tmpfs is the scratch root, the repo
+        # above it tracks a file in the job's node_modules, the file is changed
+        if not sys.platform.startswith("linux"):
+            self.skipTest("needs Linux")
+        probe = subprocess.run(["unshare", "-Urm", "true"], capture_output=True)
+        if probe.returncode != 0:
+            self.skipTest("this system does not let me make a mount (unshare -Urm)")
+        outer = os.path.join(self.top, "outer")
+        root = os.path.join(outer, "scratch")
+        os.makedirs(root)
+        g(outer, "init")
+        write(os.path.join(outer, "a.txt"))
+        g(outer, "add", "-A")
+        g(outer, "commit", "-m", "one")
+        tracked = os.path.join(root, "j", "node_modules", "tracked.md")
+        sh = ('mount -t tmpfs tmpfs "$1" && "$2" "$3" make --root "$1" --job j && '
+              'mkdir "$1/j/node_modules" && echo first > "$4" && '
+              'git -C "$5" add -f scratch/j/node_modules/tracked.md && '
+              'git -C "$5" commit -q -m tracked && echo changed > "$4" && { '
+              '"$2" "$3" end --root "$1" --job j; echo "dry run gave $?"; '
+              '"$2" "$3" end --root "$1" --job j --delete; echo "delete gave $?"; '
+              'echo "file says $(cat "$4")"; git -C "$5" status --porcelain; }')
+        r = subprocess.run(["unshare", "-Urm", "sh", "-c", sh, "sh", root, sys.executable,
+                            SCRIPT, tracked, outer], capture_output=True, text=True,
+                           env=GIT_ENV)
+        out = r.stdout + r.stderr
+        self.assertIn("a git repo above the job folder covers it", out)
+        self.assertIn("dry run gave 1", out)
+        self.assertIn("delete gave 1", out)
+        self.assertNotIn("WOULD-REMOVE", out)
+        self.assertNotIn("REMOVED", out)
+        self.assertNotIn("BLOCKED", out)
+        self.assertIn("file says changed", out)
+        self.assertIn(" M scratch/j/node_modules/tracked.md", out)
 
 
 def all_ids():
