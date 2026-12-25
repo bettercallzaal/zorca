@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read and check the "Zaal check" block in a PR body.
 
-    zaalcheck.py --body-file body.md
+    zaalcheck.py --body-file body.md --repo owner/name
     zaalcheck.py --pr 12 --repo owner/name
 
 Exit 0 ready, 1 not ready, 2 could not read. The block is plain text written by
@@ -114,7 +114,8 @@ def main(argv=None):
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--body-file", help="file with the PR text, - for stdin")
     src.add_argument("--pr", type=int)
-    ap.add_argument("--repo", help="owner/name")
+    # Without the repo any approved site would pass here and be refused after the merge.
+    ap.add_argument("--repo", required=True, help="owner/name")
     a = ap.parse_args(argv)
     try:
         if a.body_file == "-":
@@ -123,8 +124,6 @@ def main(argv=None):
             with open(a.body_file, encoding="utf-8") as f:
                 body = f.read()
         else:
-            if not a.repo:
-                ap.error("--pr needs --repo")
             p = subprocess.run(["gh", "pr", "view", str(a.pr), "-R", a.repo, "--json", "body"],
                                capture_output=True, encoding="utf-8", timeout=60)
             if p.returncode != 0:

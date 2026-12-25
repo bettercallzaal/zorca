@@ -16,7 +16,7 @@ Copy `zaal-check.md` into the PR text before review, then check it:
 
 ```
 python scripts/aftermerge/zaalcheck.py --pr 12 --repo owner/name
-python scripts/aftermerge/zaalcheck.py --body-file body.md
+python scripts/aftermerge/zaalcheck.py --body-file body.md --repo owner/name
 ```
 
 The lines that go into the card (Before, After, Exact spot, User test, Admin
@@ -40,7 +40,21 @@ hosts in `sites.json` are read.
 
 A server error (5xx) is looked at a second time, 30 seconds later, before the
 card says broken. Broken is final: a site down for more than 30 seconds is not
-looked at again.
+looked at again. An answer of 401, 403 or 429 is not "broken": the page turned the
+check away, so the row waits.
+
+Only merges into the default branch count. A row not live 15 minutes after the
+merge gets one "Still not live" card and is looked at again on later runs; after 3
+days it is given up and never looked at again. To drop one sooner:
+`aftermerge.py mark owner/name 12 dismiss`.
+
+Known limits:
+
+- Run it at least once a day, or pass `--hours`: older merges are not seen.
+- A redirect from an approved site is followed, and the headless browser does not
+  check where it ended.
+- A before picture can be old: it is the last picture this script took of the page.
+- Sensitive names written as one lower-case word (`loginform.tsx`) are not caught.
 
 A site counts as live when its Production build for the merge commit succeeded
 (or there is no record after 5 minutes), the page loads on an approved host, and

@@ -34,7 +34,7 @@ def block(**over):
 def pr(number=1, body=None, files=("app/page.tsx",)):
     return {"number": number, "title": f"PR {number}", "body": block() if body is None else body,
             "mergedAt": MERGED, "mergeCommit": {"oid": SHA}, "url": f"https://github.com/o/site/pull/{number}",
-            "files": [{"path": p} for p in files]}
+            "files": [{"path": p} for p in files], "baseRefName": "main"}
 
 
 class Fake:
@@ -57,7 +57,7 @@ class Fake:
         if self.broken_gh:
             raise aftermerge.ReadError("gh: no sign-in")
         if args[:2] == ["repo", "view"]:
-            return {"visibility": self.visibility}
+            return {"visibility": self.visibility, "defaultBranchRef": {"name": "main"}}
         if args[:2] == ["pr", "list"]:
             return self.prs
         path = args[1]
@@ -374,6 +374,78 @@ class Run(unittest.TestCase):
         self.run_once()
         self.assertEqual(self.state(), "not_right")
         self.assertEqual(len(self.cards()), 1)
+
+    def later(self, days):
+        self.fake.clock += days * 86400
+
+    def test_a_row_that_cannot_be_checked_stops_holding_up_runs(self):
+        self.fake.version = "f" * 40
+        real = self.fake.gh
+
+        def gh(args):
+            if args[0] == "api" and "/compare/" in args[1]:
+                raise aftermerge.ReadError("404")
+            return real(args)
+
+        self.fake.gh = gh
+        self.run_once()
+        self.assertEqual(self.state(), "stuck")
+        before = self.fake.clock
+        self.run_once()
+        self.assertEqual(self.fake.clock, before)
+
+    def test_an_old_row_is_given_up(self):
+        self.fake.status = 0
+        self.run_once()
+        self.later(4)
+        out = self.run_once()
+        self.assertEqual(self.state(), "gave_up")
+        self.assertIn("given up", out)
+        asked = len(self.fake.fetched)
+        self.run_once()
+        self.assertEqual(len(self.fake.fetched), asked)
+
+    def test_a_row_can_be_dismissed_by_hand(self):
+        self.fake.status = 0
+        self.run_once()
+        self.runner.db.close()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(aftermerge.main(["--home", self.tmp.name, "mark", REPO, "1", "dismiss"]), 0)
+        self.run_once()
+        self.assertEqual(self.state(), "dismissed")
+
+    def test_a_merge_into_a_side_branch_is_ignored(self):
+        self.fake.prs[0]["baseRefName"] = "stack/one"
+        self.run_once()
+        self.assertEqual(self.cards(), {})
+        self.assertEqual(self.runner.rows(), [])
+
+    def test_a_refused_check_is_not_broken(self):
+        for code in (401, 403, 429):
+            self.fake.status = code
+            self.run_once(wait=0)
+            self.assertEqual(self.state(), "waiting", code)
+
+    def test_no_before_picture_without_having_seen_the_old_page(self):
+        self.fake.status = 0
+        self.run_once(wait=0)
+        self.assertEqual(os.listdir(os.path.join(self.tmp.name, "pictures")), [])
+
+
+class Seventh(unittest.TestCase):
+    def test_text_of_neighbouring_elements_is_not_glued(self):
+        page = "<ul><li>Line one</li><li>Line two</li></ul><p><b>meeting 127</b>.</p>"
+        self.assertEqual(aftermerge.visible_text(page), "Line one Line two meeting 127.")
+
+    def test_more_sensitive_names(self):
+        for path in ("src/lib/password.ts", "lib/api-token.ts", "src/credentials.ts", "lib/cookies.ts",
+                     "lib/jwt.ts", "api/stripe/route.ts", "api/webhook/route.ts", "lib/permissions.ts",
+                     "lib/userRole.ts", "db/rls.ts", ".github/workflows/ci.yml"):
+            self.assertTrue(aftermerge.sensitive_path(path), path)
+
+    def test_the_check_needs_the_repo(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            zaalcheck.main(["--body-file", "nothing.md"])
 
 
 class Lock(unittest.TestCase):

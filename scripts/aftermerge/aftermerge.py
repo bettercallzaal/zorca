@@ -4,6 +4,7 @@
     aftermerge.py run                     find merged PRs, wait, write cards
     aftermerge.py list                    what was merged, checked, liked, not right
     aftermerge.py mark REPO PR liked      record his answer (or not-right --words ...)
+    aftermerge.py mark REPO PR dismiss    stop looking at that PR
 
 It writes files and never sends anything. No model calls. Run it by hand or as a
 step inside an existing timer. State and cards live in --home (default
@@ -33,16 +34,22 @@ import zaalcheck
 DEPLOY_GRACE = 300  # no deployment record after this long: say so
 RETRY_5XX = 30  # seconds before the second look at a server error
 PAGE_MAX = 3_000_000
+STUCK_AFTER = 900  # not live this long after the merge: say so, and stop waiting on it
+GIVE_UP = 3 * 86400  # not resolved this long after the merge: never looked at again
+# Answers that turn away this script, which says nothing about the page itself.
+REFUSED = (401, 403, 429)
 FILES_MAX = 100  # gh returns no more changed files than this
 # Files that make a change sensitive even when the block says it is not.
 SENSITIVE_PATHS = re.compile(
     r"(^|[/._-])(auth|oauth|log-?in|sign-?in|siwe|signer|sessions?|middleware|keys?|wallets?|pay|payments?|checkout"
-    r"|billing|admin|private|schema|migrations|supabase|secrets?)([/._-]|$)|(^|/)\.env|\.(sol|sql)$",
+    r"|billing|admin|private|schema|migrations|supabase|secrets?|passwords?|tokens?|credentials?|cookies?|jwt|stripe"
+    r"|webhooks?|permissions?|roles?|policy|policies|rls)([/._-]|$)|(^|/)\.env|\.(sol|sql)$|(^|/)\.github/workflows/",
     re.I)
 # Where a new word starts inside a name: WalletSignIn, HeaderAuth, OAuth.
 CAPITALS = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 # Rows in these states are finished: a later run never touches them again.
-FINAL = ("card", "broken", "nothing_to_see", "one_at_a_time", "liked", "not_right", "other_run")
+FINAL = ("card", "broken", "nothing_to_see", "one_at_a_time", "liked", "not_right", "other_run",
+         "gave_up", "dismissed")
 
 
 def sensitive_path(path):
@@ -135,7 +142,9 @@ def render(url):
 
 def visible_text(page):
     page = re.sub(r"<(script|style)\b.*?</\1\s*>|<!--.*?-->", " ", page, flags=re.S | re.I)
-    return " ".join(html.unescape(re.sub(r"<[^>]+>", "", page)).split())
+    # Formatting inside a word or before a full stop adds no space; any other tag does.
+    page = re.sub(r"</?(?:b|i|u|em|strong|small|sup|sub|mark|abbr|code)\b[^>]*>", "", page, flags=re.I)
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", page)).split())
 
 
 def epoch(iso):
@@ -171,16 +180,22 @@ class Runner:
 
     def notice(self, repo, hours):
         """Save newly merged PRs of one approved, public repo."""
-        if self.gh(["repo", "view", repo, "--json", "visibility"])["visibility"] != "PUBLIC":
+        seen = self.gh(["repo", "view", repo, "--json", "visibility,defaultBranchRef"])
+        if seen["visibility"] != "PUBLIC":
             print(f"skipped, not public: {repo}")
             return
+        default = (seen.get("defaultBranchRef") or {}).get("name")
+        if not default:
+            raise ReadError(f"{repo}: the default branch could not be read")
         since = datetime.datetime.fromtimestamp(self.now() - hours * 3600, datetime.timezone.utc)
         found = self.gh(["pr", "list", "-R", repo, "--state", "merged", "--limit", "100",
                          "--search", f"merged:>={since:%Y-%m-%dT%H:%M:%SZ}",
-                         "--json", "number,title,body,mergedAt,mergeCommit,url,files"])
+                         "--json", "number,title,body,mergedAt,mergeCommit,url,files,baseRefName"])
         if len(found) >= 100:
             raise ReadError(f"{repo}: 100 or more merges, the list may be cut short")
         for pr in found:
+            if pr.get("baseRefName") != default:
+                continue  # merged into a side branch: nothing went live
             old = self.rows("repo=? AND number=?", (repo, pr["number"]))
             if old and old[0]["state"] not in ("not_ready",):
                 continue
@@ -249,6 +264,8 @@ class Runner:
             status, final, text = self.get(page)
         if status == 0:
             return "wait", "the page could not be reached"
+        if status in REFUSED:
+            return "wait", f"the page refused the check (status {status})"
         if status != 200 or not zaalcheck.page_allowed(final, self.sites[repo]):
             return "broken", f"the page does not load (status {status}, ended at {zaalcheck.clean(final)})"
         proven = self.live_commit(repo, page, sha)
@@ -271,6 +288,9 @@ class Runner:
         name = f"{hashlib.sha256(page.encode()).hexdigest()[:12]}-{label}.png"
         out = os.path.join(self.home, "pictures", name)
         return out if self.shot(page, out) else None
+
+    def age(self, data):
+        return self.now() - epoch(data["merged"])
 
     def baseline(self, page):
         """Path of the last picture taken of this page before this change."""
@@ -337,18 +357,21 @@ class Runner:
             results = {}
             for row in self.rows("state IN ('waiting', 'stuck')"):
                 repo, number, data = row["repo"], row["number"], json.loads(row["data"])
-                if repo not in self.sites:
-                    continue
-                try:
-                    verdict, note = self.check(repo, data)
-                except ReadError as e:
-                    errors.append(str(e))
-                    continue
-                notes[(repo, number)] = note
+                verdict, note = "wait", None
+                if repo in self.sites:
+                    try:
+                        verdict, note = self.check(repo, data)
+                    except ReadError as e:
+                        errors.append(str(e))
+                        note = "it could not be checked"
+                    notes[(repo, number)] = note
                 page = data["fields"]["page"]
                 if verdict == "wait":
-                    # Not live yet, so the page still shows the old version.
-                    if note != "the proof text is not on the page" and not os.path.isfile(self.baseline(page)):
+                    if self.age(data) >= GIVE_UP:
+                        self.save(repo, number, "gave_up")
+                    # Only these two say the page still shows the old version.
+                    elif (note in ("still building", "the real domain still serves an older commit")
+                          and not os.path.isfile(self.baseline(page))):
                         self.shot(page, self.baseline(page))
                     continue
                 kind = "look" if verdict == "live" else "broken"
@@ -358,7 +381,9 @@ class Runner:
                 cards.append(path)
                 for number, _, _ in items:
                     self.save(repo, number, "card" if kind == "look" else "broken", card=path)
-            if not self.rows("state='waiting'") or self.now() >= deadline:
+            young = any(r["repo"] in self.sites and self.age(json.loads(r["data"])) < STUCK_AFTER
+                        for r in self.rows("state='waiting'"))
+            if not young or self.now() >= deadline:
                 break
             self.sleep(every)
         stuck = {}
@@ -366,7 +391,7 @@ class Runner:
             key = (row["repo"], row["number"])
             data = json.loads(row["data"])
             # Say "still not live" once, only after it has really had 15 minutes.
-            if key in notes and self.now() - epoch(data["merged"]) >= 900:
+            if key in notes and self.age(data) >= STUCK_AFTER:
                 stuck.setdefault(row["repo"], []).append((row["number"], data, notes[key]))
         for repo, items in sorted(stuck.items()):
             path = self.write_card(repo, items, "stuck")
@@ -377,7 +402,7 @@ class Runner:
             print(f"card: {path}")
         for state, label in (("waiting", "still waiting"), ("not_ready", "not ready, no card"),
                              ("one_at_a_time", "sensitive, check one at a time"),
-                             ("nothing_to_see", "nothing to see")):
+                             ("nothing_to_see", "nothing to see"), ("gave_up", "given up, not looked at again")):
             found = [f"{r['repo']}#{r['number']}" for r in self.rows("state=?", (state,))]
             if found:
                 print(f"{label}: {', '.join(found)}")
@@ -410,16 +435,30 @@ def main(argv=None):
     m = sub.add_parser("mark")
     m.add_argument("repo")
     m.add_argument("number", type=int)
-    m.add_argument("answer", choices=["liked", "not-right"])
+    m.add_argument("answer", choices=["liked", "not-right", "dismiss"])
     m.add_argument("--words", help="his own words")
     a = ap.parse_args(argv)
     os.makedirs(a.home, exist_ok=True)
     runner = Runner(a.home, zaalcheck.load_sites())
+    try:
+        return dispatch(runner, a)
+    finally:
+        runner.db.close()
+
+
+def dispatch(runner, a):
+    """The command itself, on an open state file."""
     if a.cmd == "list":
         for row in runner.rows():
             print(f"{row['state']:15} {row['repo']}#{row['number']}  {row['card'] or ''}")
         return 0
     if a.cmd == "mark":
+        if a.answer == "dismiss":
+            if not runner.rows("repo=? AND number=?", (a.repo, a.number)):
+                print("no such PR is recorded")
+                return 1
+            runner.save(a.repo, a.number, "dismissed", words=a.words)
+            return 0
         if not runner.rows("repo=? AND number=? AND state IN ('card', 'liked', 'not_right')", (a.repo, a.number)):
             print("no card was written for that PR")
             return 1
