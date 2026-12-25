@@ -1,12 +1,12 @@
 ---
 type: draft
-status: draft, not a rule until Zaal merges this PR
+status: draft, not a rule until Zaal merges this PR and copies it to his laws page
 component: Zaal modes (ORD-1937)
 ---
 
 # Zaal modes (DRAFT, ORD-1937)
 
-Status: draft only. Nothing here is a rule until Zaal merges this PR. His merge is the only gate.
+Status: draft only, and still a draft after merge. Nothing here is a rule until Zaal merges this PR and copies it to his laws page.
 
 Source: Zaal's idea by voice, Max chat line at 05:32 Tue Dec 8 (Agent orders ORD-1937).
 The idea is a short list of states. Each state decides which asks reach Zaal, how they reach him, and which machine does the work.
@@ -63,4 +63,4 @@ When he is driving (Z4), Max chat serves only `drive` asks, oldest first, and st
 ## Open picks for Zaal
 
 1. Does the mode come from him saying it ("I'm driving"), from Max chat asking, or both? Default: both, he says it and Max chat confirms in one line.
-2. Should the tag go on Waiting on Zaal lines as a word at the start (`[drive]`)? Default: yes.
+2. Should the tag go on Waiting on Zaal lines as a word at the start (`[drive]`)? Default: yes. Never on a `READY |` or `HOLD` line: those stay exactly as they are and count as `computer`.
