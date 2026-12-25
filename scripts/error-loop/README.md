@@ -93,8 +93,12 @@ Windows PowerShell does not expand `~`.
   and digits in a row, or the same with dashes, with no more on either side (a
   40 character commit id is not one). SQL cannot see a link Notion shows as a
   mention, or a link shown under other words, so an order whose only proof is
-  one of those is counted as having no link. The number can be too high and is
-  never too low: the test can fail when it should pass, never the other way.
+  one of those is counted as having no link. The number can therefore be too
+  high. It can also be too low in two ways: any :// clears a row, also one
+  with no web address after it, and any 32 character code or dashed id clears
+  it, also one that is not a Notion page. So a pass means every Done order
+  holds text shaped like a link or a page id. It does not mean every Done
+  order has proof.
   The whole Result is not read again in rows mode: that answer was 133,161
   characters for 33 orders on 2026-12-24, too long for the session to save.
 - Test 5: only the newest dated line of the Result, taken from its first and
