@@ -3,7 +3,10 @@
 
 It starts one approved order as one Orca worker. Run it after watch.py and
 gate.py. By default it is a dry run: it prints the exact command and the
-worker's brief, starts nothing and writes nothing.
+worker's brief and starts nothing. A dry run still holds launch.lock while it
+runs. One that passes every check records nothing else. One that is refused adds
+a line to launch.jsonl and lists the gate's wake in refused.json, as any refusal
+does, so the gate may wake that order again.
 
     python -B launch.py --snapshot snap.json --approved approved.txt --usage usage.json --state STATE
     python -B launch.py ... --test-start --order ORD-N
@@ -16,6 +19,9 @@ Before it starts anything, every one of these must hold:
   - 15 GB free on C and on D (and the gate's own floor on C)
   - the gate said wake for this order (wake.json, not older than 15 minutes)
   - the snapshot is fresh and still shows the order Open for this machine
+  - the order's row was last edited at least two minutes before the approved
+    list was last saved. Approval is of the row as it stood then: after an
+    edit, a person reads the row again and saves the list again
   - no run.json (one unfinished start at a time), and no earlier start that
     ran past its time limit without a receipt and is not marked stopped
   - this order was never started before (started.json), and the last start
@@ -24,10 +30,22 @@ Before it starts anything, every one of these must hold:
     whose answer says it covers every Run (scope "all"). A list for one Run
     only can miss a full machine, so it counts as unreadable
 
-It records run.json and started.json BEFORE it calls Orca. A crash after that
-leaves both, so the order is never started a second time. Any answer from Orca
-that is not a clear yes is kept as "unknown": the launcher writes OFF and a
-notice, and never retries.
+It writes the brief file first; if that fails, nothing is recorded and it is a
+plain error. Then it records run.json and started.json BEFORE it calls Orca. A
+crash after that leaves both, so the order is never started a second time. Any
+answer from Orca that is not a clear yes is kept as "unknown": the launcher
+writes OFF and a notice, and never retries.
+
+One answer is a refusal, not an unknown: Orca's own command line turning down a
+flag ("Unknown flag ..." with its list of valid flags, a non-zero exit, no
+dispatch id, and no request id, which means nothing was sent to Orca). Then the
+two records are taken back and the order may be tried again. Every other error,
+including a request Orca received and turned down, stays "unknown".
+
+Orca's answer is added to launch.jsonl before any state file is changed, so the
+dispatch id is on file even if the next write fails. Each state write is tried
+six times. If one still fails, the launcher writes OFF and a notice that holds
+the dispatch id, and --stop-overdue finds the id in launch.jsonl.
 
 A refusal or an error BEFORE those two files are written starts nothing. The
 launcher then lists the gate's wake in refused.json, and the gate may wake that
@@ -42,6 +60,15 @@ start; --stop-overdue then runs the one worker-stop for it (without the flag the
 command is only printed). This check runs before the OFF check, so it still
 works after an unclear start turned the loop off. It never starts anything.
 
+An overdue start with no dispatch id anywhere cannot be stopped from here, and
+it blocks every start until a person clears it. Look first (orca orchestration
+worker-list --environment local --terminal-state active), stop the worker by
+hand if it is still there, then run:
+    python -B launch.py ... --mark-stopped ORD-N
+That marks the start "stopped" in started.json and adds a notice. It works only
+on a start that is past its time limit with no receipt, starts nothing, and
+does not remove OFF. The README has the same steps.
+
 The owner's notice (notify:owner) is a line added to NOTICE.txt in the state
 folder. Nothing sends it anywhere.
 
@@ -54,6 +81,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 from gate import (AGENT, ISO, ORDER_ID, blockers, fresh, free_gb_of, parse, read_approved, read_json,
                   write_json)
@@ -66,6 +94,10 @@ DRIVES = ("C:\\", "D:\\")
 MAX_JOBS = 3
 WAKE_MAX_AGE_S = 900
 ORCA_TIMEOUT_S = 300
+EDIT_MARGIN_S = 120  # the row's last edit must be this long before the approved list was saved
+WRITE_TRIES = 6
+WRITE_WAIT_S = 0.5
+UNKNOWN_FLAG = re.compile(r"Unknown flag (--[a-z][a-z-]*) for command: orchestration worker-start", re.ASCII)
 URL = re.compile(r"https://app\.notion\.com/p/[0-9a-f]{32}", re.ASCII)
 DISPATCH = re.compile(r"ctx_[0-9a-f]{6,32}", re.ASCII)
 SAFE_ARG = re.compile(r"[A-Za-z0-9_.:/\\ -]+", re.ASCII)
@@ -159,6 +191,55 @@ def dispatch_of(data):
     return None
 
 
+def usage_refusal(code, data):
+    """The flag Orca's command line turned down before it sent anything, or None.
+
+    Only this one shape counts: a non-zero exit, ok false, code invalid_argument, the
+    "Unknown flag" message, the list of valid flags, no dispatch id and no request id.
+    A request that reached Orca carries an orchestrationRequestId and is never a refusal here.
+    """
+    if code in (0, None) or not isinstance(data, dict) or data.get("ok") is not False or dispatch_of(data):
+        return None
+    err = data.get("error")
+    info = err.get("data") if isinstance(err, dict) else None
+    if not isinstance(info, dict) or err.get("code") != "invalid_argument":
+        return None
+    flag = UNKNOWN_FLAG.fullmatch(err["message"]) if isinstance(err.get("message"), str) else None
+    if not flag or not isinstance(info.get("validFlags"), list) or "orchestrationRequestId" in info:
+        return None
+    return flag.group(1)
+
+
+def write_hard(path, data):
+    """write_json, tried WRITE_TRIES times. True when the file was written."""
+    for attempt in range(WRITE_TRIES):
+        try:
+            write_json(path, data)
+            return True
+        except OSError:
+            if attempt + 1 < WRITE_TRIES:
+                time.sleep(WRITE_WAIT_S)
+    return False
+
+
+def logged_dispatch(state_dir, order, run_id):
+    """The dispatch id launch.jsonl holds for this start, or None."""
+    found = None
+    try:
+        with open(os.path.join(state_dir, "launch.jsonl"), encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(rec, dict) and rec.get("order") == order and rec.get("run_id") == run_id
+                        and isinstance(rec.get("dispatch"), str) and DISPATCH.fullmatch(rec["dispatch"])):
+                    found = rec["dispatch"]
+    except OSError:
+        return None
+    return found
+
+
 def notice(state_dir, now, text):
     with open(os.path.join(state_dir, "NOTICE.txt"), "a", encoding="utf-8") as fh:
         fh.write("%s %s\n" % (now.strftime(ISO), text))
@@ -232,7 +313,11 @@ def stop_overdue(state_dir, started, late, orca, runner, now, really):
     for order in late:
         dispatch = started[order].get("dispatch")
         if not isinstance(dispatch, str) or not DISPATCH.fullmatch(dispatch):
-            out.append({"order": order, "stop": "no dispatch id on record: a person must look"})
+            # A start whose record could not be written still has its id in the log.
+            dispatch = logged_dispatch(state_dir, order, started[order].get("run_id"))
+        if dispatch is None:
+            out.append({"order": order, "stop": "no dispatch id on record: a person must look, then clear it "
+                                                "with --mark-stopped %s (see the README)" % order})
             continue
         argv = stop_command(orca, dispatch)
         if not really:
@@ -245,15 +330,35 @@ def stop_overdue(state_dir, started, late, orca, runner, now, really):
             clear = False
         if clear:
             started[order]["stopped"] = now.strftime(ISO)
+            started[order]["dispatch"] = dispatch
             write_json(os.path.join(state_dir, "started.json"), {"orders": started})
         notice(state_dir, now, "%s ran past its time limit; stop %s" % (order, "done" if clear else "UNCLEAR"))
         out.append({"order": order, "stopped": clear})
     return out
 
 
+def mark_stopped_by_hand(state_dir, started, order, now):
+    """A person says an overdue start is not running. Starts nothing and leaves OFF alone."""
+    def no(why):
+        return REFUSED, {"result": "not-marked", "order": order, "why": [why]}
+    if not isinstance(order, str) or not ORDER_ID.fullmatch(order):
+        return ERROR, {"result": "error", "why": ["--mark-stopped is not an order id"]}
+    if order not in started:
+        return no("no start on record for this order")
+    if started[order].get("stopped"):
+        return no("already marked stopped")
+    if order not in overdue(state_dir, started, now):
+        return no("that start is not past its time limit with no receipt")
+    started[order]["stopped"] = now.strftime(ISO)
+    started[order]["stopped_by"] = "hand"
+    write_json(os.path.join(state_dir, "started.json"), {"orders": started})
+    notice(state_dir, now, "%s was marked stopped by hand" % order)
+    return OK, {"result": "marked-stopped", "order": order}
+
+
 def launch(snapshot_path, approved_path, usage_path, state_dir, now, order=None, test_start=False,
            stop_late=False, orca=("orca",), agent="claude", worktree="current", runner=run_orca,
-           free=free_gb_of, before_start=None):
+           free=free_gb_of, before_start=None, mark_stopped=None):
     """Returns (exit_code, record). One launcher at a time, by launch.lock."""
     orca = list(orca)
     lock = os.path.join(state_dir, "launch.lock")
@@ -264,6 +369,11 @@ def launch(snapshot_path, approved_path, usage_path, state_dir, now, order=None,
     except OSError:
         return ERROR, {"result": "error", "why": ["state folder unusable"]}
     try:
+        if mark_stopped is not None:
+            started = read_started(state_dir)
+            if started is None:
+                return ERROR, {"result": "not-marked", "why": ["started.json unreadable"]}
+            return mark_stopped_by_hand(state_dir, started, mark_stopped, now)
         code, record = _launch(snapshot_path, approved_path, usage_path, state_dir, now, order, test_start,
                                stop_late, orca, agent, worktree, runner, free, before_start)
         # "refused" and "error" are returned only before started.json is written: nothing was started.
@@ -335,6 +445,14 @@ def _launch(snapshot_path, approved_path, usage_path, state_dir, now, order, tes
             why.append("order link unreadable")
         else:
             url = rows[0]["url"]
+            # Approval is of the row as it stood when the list was last saved.
+            try:
+                saved = dt.datetime.fromtimestamp(os.path.getmtime(approved_path), dt.timezone.utc)
+                if (saved - parse(rows[0].get("edited"))).total_seconds() < EDIT_MARGIN_S:
+                    why.append("order row was edited after the approved list was last saved, or under two "
+                               "minutes before: read the row again and save the list again")
+            except (OSError, TypeError, ValueError):
+                why.append("order's last edited time unreadable")
 
     frees = [free(d) for d in DRIVES]
     if any(f is None or f < MIN_FREE_GB for f in frees):
@@ -371,33 +489,68 @@ def _launch(snapshot_path, approved_path, usage_path, state_dir, now, order, tes
     if not test_start:
         return OK, dict(record, result="dry-run", brief=brief)
 
+    # The brief first: if it cannot be written nothing is on record yet, so this is a plain error.
+    try:
+        with open(spec, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(brief)
+    except OSError:
+        return ERROR, {"result": "error", "order": order, "why": ["the brief file could not be written"]}
     # Recorded before the start. A crash from here on leaves both files, and both block a second start.
+    started_path, run_path = os.path.join(state_dir, "started.json"), os.path.join(state_dir, "run.json")
     run = {"order": order, "run_id": run_id, "at": now.strftime(ISO), "deadline": deadline, "state": "starting"}
+    before = dict(started)
     started[order] = dict(run)
-    write_json(os.path.join(state_dir, "started.json"), {"orders": started})
-    write_json(os.path.join(state_dir, "run.json"), run)
-    with open(spec, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(brief)
+    write_json(started_path, {"orders": started})
+    write_json(run_path, run)
     if before_start:
         before_start()
     try:
         code, data = runner(argv)
     except Exception as err:
         code, data = None, {"error": type(err).__name__}
+    flag = usage_refusal(code, data)
+    if flag:
+        # Orca's command line never sent the request, so nothing started: take both records back.
+        try:
+            os.remove(run_path)
+            write_json(started_path, {"orders": before})
+            return ERROR, {"result": "error", "order": order, "command": argv,
+                           "why": ["Orca turned down the command line before any start: unknown flag %s" % flag]}
+        except OSError:
+            pass  # the records could not be taken back: kept as unknown below
     found = dispatch_of(data)
     clear = code == 0 and bool(data) and data.get("ok") is True and found is not None
     run["state"] = "started" if clear else "unknown"
     if found:
         run["dispatch"] = found
+        record["dispatch"] = found
+    # The answer goes in the log before any state file changes, so a failed write cannot lose the id.
+    try:
+        log(state_dir, {"at": now.strftime(ISO), "order": order, "run_id": run_id, "result": "orca-answered",
+                        "state": run["state"], "dispatch": found})
+    except OSError:
+        pass
     started[order] = dict(run)
-    write_json(os.path.join(state_dir, "started.json"), {"orders": started})
-    write_json(os.path.join(state_dir, "run.json"), run)
+    saved = [write_hard(started_path, {"orders": started}), write_hard(run_path, run)]
+    if clear and all(saved):
+        return OK, dict(record, result="started")
     if clear:
-        return OK, dict(record, result="started", dispatch=run["dispatch"])
-    with open(os.path.join(state_dir, "OFF"), "a", encoding="utf-8") as fh:
-        fh.write("%s launcher: unclear answer from Orca for %s\n" % (now.strftime(ISO), order))
-    notice(state_dir, now, "start of %s gave no clear answer; the loop is OFF and it will not be retried" % order)
-    return ERROR, dict(record, result="unknown", why=["Orca gave no clear yes; not retried"])
+        what, result = "was started but its record could not be written", "unrecorded"
+        why = "Orca started the worker but the record could not be written; the loop is OFF"
+    else:
+        what, result, why = "gave no clear answer", "unknown", "Orca gave no clear yes; not retried"
+    # Each on its own: one that fails must not stop the other.
+    try:
+        with open(os.path.join(state_dir, "OFF"), "a", encoding="utf-8") as fh:
+            fh.write("%s launcher: start of %s %s\n" % (now.strftime(ISO), order, what))
+    except OSError:
+        pass
+    try:
+        notice(state_dir, now, "start of %s %s; dispatch id %s; the loop is OFF and it will not be retried"
+               % (order, what, found or "not known"))
+    except OSError:
+        pass
+    return ERROR, dict(record, result=result, why=[why])
 
 
 def main(argv=None):
@@ -407,6 +560,8 @@ def main(argv=None):
     ap.add_argument("--order", help="ORD-N; needed with --test-start")
     ap.add_argument("--test-start", action="store_true", help="really start one worker (default: dry run)")
     ap.add_argument("--stop-overdue", action="store_true", help="really stop a start past its time limit")
+    ap.add_argument("--mark-stopped", metavar="ORD-N",
+                    help="by hand: mark an overdue start as stopped, after looking. Starts nothing")
     ap.add_argument("--orca", nargs="+", default=["orca"], help="the Orca command")
     ap.add_argument("--agent", default="claude")
     ap.add_argument("--worktree", default="current", help="a real start needs a named one, such as name:pickup-test")
@@ -421,7 +576,7 @@ def main(argv=None):
     try:
         code, record = launch(args.snapshot, args.approved, args.usage, args.state, now, order=args.order,
                               test_start=args.test_start, stop_late=args.stop_overdue, orca=args.orca,
-                              agent=args.agent, worktree=args.worktree)
+                              agent=args.agent, worktree=args.worktree, mark_stopped=args.mark_stopped)
     except Exception as err:
         code, record = ERROR, {"result": "error", "why": [type(err).__name__]}
     record["at"] = now.strftime(ISO)
@@ -433,7 +588,7 @@ def main(argv=None):
             code = ERROR
     print(json.dumps(record, sort_keys=True))
     if brief:
-        print("DRY RUN: nothing was started and nothing was written. The brief the worker would get:\n" + brief)
+        print("DRY RUN: nothing was started and nothing was recorded. The brief the worker would get:\n" + brief)
     return code
 
 

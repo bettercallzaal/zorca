@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import gate
 import launch
@@ -48,6 +49,13 @@ elif verb == "worker-start":
         print(json.dumps({"ok": True, "result": {"dispatchId": "ctx_0123456789ab", "state": "ready"}}))
     elif mode == "fail":
         print(json.dumps({"ok": False, "error": {"failedStage": "agent_readiness"}})); sys.exit(1)
+    elif mode == "unknown-flag":  # the real CLI's answer to a flag it does not know, copied in shape
+        print(json.dumps({"ok": False, "error": {"code": "invalid_argument",
+              "message": "Unknown flag --task-title for command: orchestration worker-start",
+              "data": {"validFlags": ["agent", "json", "spec-file", "worktree"], "suggestions": []}}})); sys.exit(1)
+    elif mode == "turned-down-after-sending":  # the request reached Orca: it carries a request id
+        print(json.dumps({"ok": False, "error": {"code": "invalid_argument", "message": "Missing --task or --spec",
+              "data": {"orchestrationRequestId": "cc3302e5-9bbe-4589-a611-81500fe4bdab"}}})); sys.exit(1)
     elif mode == "unclear-with-id":
         print(json.dumps({"ok": True, "result": {"dispatchId": "ctx_0123456789ab", "state": "outcome_unknown"}})); sys.exit(1)
     else:
@@ -65,7 +73,8 @@ def stamp(t):
 
 def raw_row(n, **kw):
     r = {"Order ID": n, "Status": "Open", "Agent": gate.AGENT, "Machine": None, "Urgent": "__NO__",
-         "Created": "2026-01-01 09:00:00Z", "url": LINK, "read_at": stamp(NOW)}
+         "Created": "2026-01-01 09:00:00Z", "Last edited time": "2026-01-02 10:00:00Z", "url": LINK,
+         "read_at": stamp(NOW)}
     r.update(kw)
     return r
 
@@ -111,7 +120,7 @@ class Reader(Base):
         snap = self.build()
         self.assertEqual(snap, {"read_at": stamp(NOW), "switch": "on", "orders": [
             {"id": "ORD-7", "status": "Open", "agent": gate.AGENT, "machine": "", "urgent": False,
-             "created": "2026-01-01T09:00:00Z", "url": LINK}]})
+             "created": "2026-01-01T09:00:00Z", "edited": "2026-01-02T10:00:00Z", "url": LINK}]})
         self.put("snap.json", snap)
         self.put("sign.json", {"at": stamp(NOW), "ok": True})
         self.put("usage.json", {"read_at": stamp(NOW), "week_pct": 1})
@@ -237,7 +246,7 @@ class LauncherBase(Base):
         self.orca = [sys.executable, self.path("fake_orca.py")]
         self.put("snap.json", {"read_at": stamp(NOW), "switch": "on", "orders": [
             {"id": "ORD-7", "status": "Open", "agent": gate.AGENT, "machine": "", "urgent": False,
-             "created": "2026-01-01T09:00:00Z", "url": LINK}]})
+             "created": "2026-01-01T09:00:00Z", "edited": "2026-01-02T10:00:00Z", "url": LINK}]})
         self.put("usage.json", {"read_at": stamp(NOW), "week_pct": 10})
         self.put("sign.json", {"at": stamp(NOW), "ok": True})
         self.put("wake.json", {"at": stamp(NOW), "order": "ORD-7", "urgent": False})
@@ -685,6 +694,203 @@ class WakeAgain(LauncherBase):
         self.assertIsNone(watch.check(self.path("approved.txt"), self.d, self.t))
         self.put("wake.json", dict(self.get("wake.json"), at=stamp(self.t + dt.timedelta(minutes=5))))
         self.assertEqual(watch.check(self.path("approved.txt"), self.d, self.t), "woke with nothing new")
+
+
+class ReviewFixes(LauncherBase):
+    """One test for each point of the review of head 6d1885d. Each fails on that head."""
+
+    def edit_snapshot(self, **kw):
+        snap = self.get("snap.json")
+        snap["orders"][0].update(kw)
+        self.put("snap.json", snap)
+
+    def fail_writes_after_the_answer(self, times):
+        """launch.write_json raises `times` times, counted from the moment Orca has answered."""
+        left = [times]
+
+        def write(path, data):
+            if self.calls() and left[0] > 0:
+                left[0] -= 1
+                raise PermissionError("in use")
+            gate.write_json(path, data)
+        for name, value in (("write_json", write), ("WRITE_WAIT_S", 0)):
+            patch = mock.patch.object(launch, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    # point 2
+    def test_the_reader_keeps_the_rows_last_edited_time(self):
+        self.put("rows.json", {"results": [raw_row(7)], "has_more": False})
+        self.put("count.json", {"results": [{"n": 1, "read_at": stamp(NOW)}], "has_more": False})
+        self.text("SWITCH", "on")
+        args = (self.path("rows.json"), self.path("count.json"), self.path("approved.txt"), self.path("SWITCH"), NOW)
+        self.assertEqual(reader.build(*args)["orders"][0]["edited"], "2026-01-02T10:00:00Z")
+        self.assertIn('"Last edited time"', reader.queries({"ORD-7"})[0]["data"]["query"])
+        for bad in ("yesterday", None):
+            self.put("rows.json", {"results": [raw_row(7, **{"Last edited time": bad})], "has_more": False})
+            with self.assertRaises(reader.Refused):
+                reader.build(*args)
+
+    def test_an_order_edited_after_it_was_approved_is_refused(self):
+        saved = os.path.getmtime(self.path("approved.txt"))
+        for edited, word in ((saved + 30, "edited after"), (saved - 30, "edited after"), (None, "unreadable")):
+            with self.subTest(edited=edited):
+                when = stamp(dt.datetime.fromtimestamp(edited, dt.timezone.utc)) if edited else "last week"
+                self.edit_snapshot(edited=when)
+                self.refused(word)
+                self.assertEqual(self.go(test_start=False)[0], launch.REFUSED)  # a dry run says so too
+        snap = self.get("snap.json")
+        del snap["orders"][0]["edited"]
+        self.put("snap.json", snap)
+        self.refused("unreadable")
+        # Saved again after the edit: the person has read the row as it now stands.
+        self.edit_snapshot(edited=stamp(dt.datetime.fromtimestamp(saved - 3600, dt.timezone.utc)))
+        self.assertEqual(self.go()[1]["result"], "started")
+
+    def test_the_readme_says_the_limits_are_only_words(self):
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as fh:
+            text = " ".join(fh.read().split())
+        self.assertIn("The limits on the worker are only words in its brief", text)
+        self.assertIn("must be solved before anything schedules", text)
+
+    # point 3
+    def test_orcas_own_unknown_flag_error_is_a_refusal_and_the_order_can_start_later(self):
+        self.text("mode", "unknown-flag")
+        code, rec = self.go()
+        self.assertEqual((code, rec["result"]), (launch.ERROR, "error"), rec)
+        self.assertIn("unknown flag --task-title", rec["why"][0])
+        self.assertTrue(rec["wake_listed_as_refused"])
+        self.assertEqual(self.get("started.json"), {"orders": {}})
+        for name in ("run.json", "OFF", "NOTICE.txt"):
+            self.assertFalse(os.path.exists(self.path(name)), name)
+        self.text("mode", "ok")
+        self.assertEqual(self.go()[1]["result"], "started")
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_an_error_from_a_request_orca_received_is_still_unknown(self):
+        self.text("mode", "turned-down-after-sending")
+        code, rec = self.go()
+        self.assertEqual((code, rec["result"]), (launch.ERROR, "unknown"))
+        self.assertEqual(self.get("started.json")["orders"]["ORD-7"]["state"], "unknown")
+        self.assertTrue(os.path.exists(self.path("OFF")))
+
+    def test_only_the_exact_unknown_flag_answer_counts_as_a_refusal(self):
+        good = {"ok": False, "error": {"code": "invalid_argument", "data": {"validFlags": []},
+                "message": "Unknown flag --x for command: orchestration worker-start"}}
+        self.assertEqual(launch.usage_refusal(1, good), "--x")
+        self.assertIsNone(launch.usage_refusal(0, good))
+        self.assertIsNone(launch.usage_refusal(None, good))
+        for change in ({"ok": True}, {"dispatchId": "ctx_0123456789ab"}, {"error": "Unknown flag --x"},
+                       {"error": dict(good["error"], code="internal")},
+                       {"error": dict(good["error"], data={"validFlags": [], "orchestrationRequestId": "r"})},
+                       {"error": dict(good["error"], data={})},
+                       {"error": dict(good["error"], message="Unknown flag --x for command: orchestration send")}):
+            self.assertIsNone(launch.usage_refusal(1, dict(good, **change)), change)
+
+    # point 4
+    def test_a_write_that_fails_after_orca_answered_does_not_lose_the_dispatch_id(self):
+        self.fail_writes_after_the_answer(10 ** 6)
+        code, rec = self.go()
+        self.assertEqual((code, rec["result"], rec["dispatch"]), (launch.ERROR, "unrecorded", "ctx_0123456789ab"))
+        self.assertTrue(os.path.exists(self.path("OFF")))
+        for name in ("launch.jsonl", "NOTICE.txt"):
+            with open(self.path(name), encoding="utf-8") as fh:
+                self.assertIn("ctx_0123456789ab", fh.read(), name)
+        self.assertNotIn("dispatch", self.get("started.json")["orders"]["ORD-7"])
+        mock.patch.stopall()
+        # The record has no id, the log does: the overdue stop still finds the worker.
+        code, rec = self.go(now=NOW + dt.timedelta(hours=2), stop_late=True)
+        self.assertEqual(rec["overdue"], [{"order": "ORD-7", "stopped": True}])
+        self.assertIn("ctx_0123456789ab", self.calls("worker-stop")[0])
+        self.assertEqual(self.get("started.json")["orders"]["ORD-7"]["dispatch"], "ctx_0123456789ab")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_a_write_that_fails_at_first_is_tried_again(self):
+        self.fail_writes_after_the_answer(3)
+        code, rec = self.go()
+        self.assertEqual((code, rec["result"]), (launch.OK, "started"))
+        for name in ("run.json", "started.json"):
+            self.assertIn("ctx_0123456789ab", json.dumps(self.get(name)), name)
+        self.assertFalse(os.path.exists(self.path("OFF")))
+
+    # point 5
+    def test_a_brief_that_cannot_be_written_records_nothing(self):
+        spec = self.path("brief-ORD-7-%s.md" % NOW.strftime("%Y%m%dT%H%M%SZ"))
+        os.mkdir(spec)  # a folder in the way: the brief cannot be written
+        code, rec = self.go()
+        self.assertEqual((code, rec["result"]), (launch.ERROR, "error"), rec)
+        self.assertIn("brief", rec["why"][0])
+        self.assertTrue(rec["wake_listed_as_refused"])
+        for name in ("started.json", "run.json", "OFF"):
+            self.assertFalse(os.path.exists(self.path(name)), name)
+        self.assertEqual(self.calls(), [])
+        os.rmdir(spec)
+        self.assertEqual(self.go()[1]["result"], "started")
+
+    # point 6
+    def test_the_checker_turns_off_for_a_launch_lock_left_behind(self):
+        open(self.path("launch.lock"), "x").close()
+        for age, off in ((800, None), (1000, "launch.lock left by a killed run")):
+            os.utime(self.path("launch.lock"), (NOW.timestamp() - age,) * 2)
+            self.assertEqual(watch.check(self.path("approved.txt"), self.d, NOW), off)
+        with open(self.path("OFF"), encoding="utf-8") as fh:
+            self.assertIn("launch.lock", fh.read())
+        self.assertEqual(self.go()[0], launch.ERROR)  # the lock itself still keeps every launcher out
+
+    # point 7
+    def test_what_is_said_about_a_dry_run_is_true(self):
+        before = sorted(os.listdir(self.d) + ["orca.log"])  # orca.log is the fake Orca's own
+        self.assertEqual(self.go(test_start=False)[1]["result"], "dry-run")
+        self.assertEqual(sorted(os.listdir(self.d)), before)  # one that passes records nothing
+        self.put("usage.json", {"read_at": stamp(NOW), "week_pct": 99})
+        code = launch.main(["--snapshot", self.path("snap.json"), "--approved", self.path("approved.txt"),
+                            "--usage", self.path("usage.json"), "--state", self.d, "--orca"] + self.orca)
+        self.assertEqual(code, launch.REFUSED)  # one that is refused does write
+        self.assertEqual(sorted(set(os.listdir(self.d)) - set(before)), ["launch.jsonl", "refused.json"])
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as fh:
+            readme = fh.read()
+        with open(os.path.join(HERE, "launch.py"), encoding="utf-8") as fh:
+            source = fh.read()
+        for text in (readme, source):
+            self.assertNotIn("starts nothing and writes nothing", " ".join(text.split()))
+            self.assertNotIn("nothing was written", text)
+            self.assertIn("refused.json", text)
+        self.assertIn("launch.lock", launch.__doc__)
+
+    # point 8
+    def test_a_person_can_clear_an_overdue_start_that_has_no_dispatch_id(self):
+        self.text("mode", "garbage")
+        self.go()
+        late = NOW + dt.timedelta(hours=2)
+        self.assertEqual(self.go(mark_stopped="ORD-7")[1]["result"], "not-marked")  # not overdue yet
+        self.assertEqual(self.go(now=late, mark_stopped="ORD-9")[1]["result"], "not-marked")
+        code, rec = self.go(now=late, stop_late=True)
+        self.assertIn("--mark-stopped ORD-7", rec["overdue"][0]["stop"])
+        code, rec = self.go(now=late, mark_stopped="ORD-7")
+        self.assertEqual((code, rec["result"]), (launch.OK, "marked-stopped"))
+        got = self.get("started.json")["orders"]["ORD-7"]
+        self.assertEqual((got["stopped"], got["stopped_by"]), (stamp(late), "hand"))
+        with open(self.path("NOTICE.txt"), encoding="utf-8") as fh:
+            self.assertIn("marked stopped by hand", fh.read())
+        self.assertEqual(self.go(now=late)[1]["why"], ["off"])  # no longer overdue; OFF is still a person's to remove
+        self.assertEqual(self.go(now=late, mark_stopped="ORD-7")[1]["result"], "not-marked")
+        self.assertEqual((len(self.calls()), self.calls("worker-stop")), (1, []))
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as fh:
+            self.assertIn("--mark-stopped ORD-N", fh.read())
+
+    # point 9
+    def test_a_number_that_is_not_a_whole_percent_is_refused(self):
+        for bad in (0.42, 12.5, -1, 101, True, "40"):
+            with self.subTest(bad=bad):
+                self.put("rec.json", {"at": NOW.timestamp(), "seven_day": bad})
+                self.assertIsNone(usage.from_records(self.d, NOW))
+                self.put("hand.json", {"read_at": stamp(NOW), "week_pct": bad})
+                self.assertIsNone(usage.from_hand(self.path("hand.json"), NOW))
+                self.put("usage.json", {"read_at": stamp(NOW), "week_pct": bad})
+                self.refused("usage-unreadable")
+        os.remove(self.path("hand.json"))
+        self.put("rec.json", {"at": NOW.timestamp(), "seven_day": 42.0})
+        self.assertEqual(usage.from_records(self.d, NOW)[0], 42.0)
 
 
 if __name__ == "__main__":

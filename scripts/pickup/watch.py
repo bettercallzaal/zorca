@@ -14,6 +14,8 @@ Turns the loop off when:
   - two runs in a row have no receipt written before their deadline
   - the approved list, the wake or the run file cannot be read
   - gate.lock is older than ten minutes: a gate was killed and left it
+  - launch.lock is older than fifteen minutes: a launcher was killed and left it
+    (a launcher may wait on two Orca calls of five minutes each, so its limit is longer)
 
 Low usage headroom, low disk and a stale checker do not switch off. The gate
 refuses to start on each of them by itself.
@@ -30,6 +32,7 @@ from gate import ISO, ORDER_ID, is_new, parse, read_approved, read_json, refused
 
 MAX_FAILS = 2
 MAX_LOCK_S = 600
+MAX_LAUNCH_LOCK_S = 900  # launch.py may wait 300 s on worker-list and 300 s on worker-start
 
 
 def switch_off(state_dir, why, now):
@@ -58,12 +61,13 @@ def check(approved_path, state_dir, now):
         return switch_off(state_dir, "approved list unreadable", now)
 
     # Never removed here: a person looks first.
-    try:
-        lock_age = now.timestamp() - os.path.getmtime(os.path.join(state_dir, "gate.lock"))
-    except FileNotFoundError:
-        lock_age = 0
-    if lock_age > MAX_LOCK_S:
-        return switch_off(state_dir, "gate.lock left by a killed run", now)
+    for name, limit in (("gate.lock", MAX_LOCK_S), ("launch.lock", MAX_LAUNCH_LOCK_S)):
+        try:
+            lock_age = now.timestamp() - os.path.getmtime(os.path.join(state_dir, name))
+        except FileNotFoundError:
+            lock_age = 0
+        if lock_age > limit:
+            return switch_off(state_dir, "%s left by a killed run" % name, now)
 
     wake_path = os.path.join(state_dir, "wake.json")
     judged_path = os.path.join(state_dir, "judged.json")

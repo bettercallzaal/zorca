@@ -10,6 +10,10 @@ session id and folder in those files are never copied out.
 The highest weekly percent among records written in the last hour is used, with
 that record's own time as read_at. No record in the last hour means no usage.json.
 
+The percent must be a whole number from 0 to 100. Anything else, such as 0.42 or
+12.5, is taken as some other unit and that record is passed over. A record that
+stored a fraction as exactly 0 or 1 cannot be told from a real 0 or 1 percent.
+
 By hand instead:  --hand hand.json  holding {"read_at": "2026-01-01T12:00:00Z",
 "week_pct": 12}. A hand number older than one hour is refused, the same limit the
 gate applies.
@@ -25,11 +29,7 @@ import json
 import os
 import sys
 
-from gate import ISO, MAX_AGE_S, fresh, read_json, write_json
-
-
-def is_pct(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 100
+from gate import ISO, MAX_AGE_S, fresh, is_pct, read_json, write_json
 
 
 def from_records(folder, now):

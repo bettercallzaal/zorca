@@ -50,11 +50,19 @@ a dated number can be given by hand: `--hand hand.json` holding
 `{"read_at": "2026-01-01T12:00:00Z", "week_pct": 12}`. A hand number over one
 hour old is refused, the same limit the gate applies.
 
+The percent must be a whole number from 0 to 100. A value such as 0.42 or 12.5
+is taken as some other unit and refused, by `usage.py` and by the gate. A record
+that stored a fraction as exactly 0 or 1 cannot be told from a real 0 or 1
+percent.
+
 ## The launcher
 
 `launch.py` is a dry run unless `--test-start` is given: it prints the exact
-command and the worker's brief, starts nothing and writes nothing. A real start
-needs `--test-start`, `--order ORD-N`, and an approved list holding that one
+command and the worker's brief and starts nothing. A dry run still holds
+`launch.lock` while it runs. One that passes every check records nothing else.
+One that is refused adds a line to `launch.jsonl` and lists the gate's wake in
+`refused.json`, as any refusal does, so the gate may wake that order again. A
+real start needs `--test-start`, `--order ORD-N`, and an approved list holding that one
 order and no other. It does at most one start per run. Its checks, its files and
 what it does on an unclear answer are in the docstring at the top of the file.
 
@@ -66,8 +74,24 @@ what it does on an unclear answer are in the docstring at the top of the file.
   settings, money and keys, installing anything, starting or messaging another
   agent or worker, and changing the pickup scripts, the approved list or the
   state folder (except the receipt). It tells the worker to write to no Notion row.
-- `run.json` and `started.json` are written before Orca is called. An order in
-  `started.json` is never started again, by this launcher, for any reason.
+- The brief file is written first. If that fails, nothing is recorded and the
+  run is a plain error. Then `run.json` and `started.json` are written, before
+  Orca is called. An order in `started.json` is never started again, by this
+  launcher, for any reason.
+- One answer from Orca takes those two records back: Orca's own command line
+  turning down a flag (`Unknown flag ...` with its list of valid flags, a
+  non-zero exit, no dispatch id and no request id). Nothing was sent, so nothing
+  started, and the order may be tried again. Every other error stays "unknown",
+  including one from a request Orca did receive.
+- Orca's answer goes in `launch.jsonl` before any state file changes, so the
+  dispatch id is on file even if the next write fails. Each state write is tried
+  six times. If one still fails the launcher writes `OFF` and a notice holding
+  the dispatch id, and `--stop-overdue` finds the id in `launch.jsonl`.
+- An order whose row was edited after the approved list was last saved is
+  refused (the snapshot's `edited` time against the list file's own time, with
+  two minutes to spare). Approval is of the row as it stood then. After any
+  edit, a person reads the row again and saves the list again. Saving the list
+  approves every order on it as it stands at that moment.
 - A refusal or an error before those two files are written starts nothing. The
   launcher then lists the gate's wake in `refused.json`, and the gate may wake
   that order again on a later check. One refusal allows one more wake. An order
@@ -83,6 +107,42 @@ what it does on an unclear answer are in the docstring at the top of the file.
   is using, such as `name:pickup-test`. `current` is the caller's own checkout,
   where the worker would switch branches, and is refused with `--test-start`.
 
+## The worker's limits are only words
+
+The limits on the worker are only words in its brief. The worker is an ordinary
+Orca worker under the same user account. No sandbox, permission mode or
+restricted account is asked for, and none is built here. Nothing stops it from
+merging, sending, deleting, or writing the state folder and the approved list;
+it is only told not to. The facts the checker judges (`OFF`, `started.json`,
+`approved.txt`, the receipt) sit where the worker can change them.
+
+This is acceptable only for a start made by hand with a person watching. It
+must be solved before anything schedules this launcher.
+
+The edit check above narrows one gap and does not close it. A row edited after
+the snapshot was read, up to 15 minutes before the start, or while the worker is
+reading it, is not seen. The worker could also change the list file's time.
+
+## Clearing a start by hand
+
+A start past its time limit with no receipt blocks every later start of every
+order. With a dispatch id on record, `--stop-overdue` stops it. With none
+(Orca's answer was unreadable, or the launcher was killed mid-start) the
+launcher says "a person must look". Then:
+
+1. Look: `orca orchestration worker-list --environment local --terminal-state active`.
+   `launch.jsonl` and `NOTICE.txt` in the state folder may hold a dispatch id.
+2. If the worker is still there, stop it: `orca orchestration worker-stop --dispatch <id>`.
+3. Mark the start: `python -B launch.py --snapshot snap.json --approved approved.txt
+   --usage usage.json --state STATE --mark-stopped ORD-N`. It sets `"stopped"`
+   and `"stopped_by": "hand"` on that order in `started.json` and adds a line to
+   `NOTICE.txt`. It works only on a start that is past its time limit with no
+   receipt. It starts nothing. Editing `started.json` by hand to add
+   `"stopped": "<UTC time>"` does the same.
+4. `OFF` is not removed by any script. Remove it by hand once the cause is known.
+
+The order stays in `started.json` and is never started again.
+
 ## One state folder, kept
 
 "Already started once" is remembered only in the state folder. Use one fixed
@@ -91,15 +151,23 @@ start, so the same order can be started again from it.
 
 `snap.json`: `{"read_at": "2026-01-01T12:00:00Z", "switch": "on", "orders": [{"id": "ORD-1",
 "status": "Open", "agent": "Desktop coordinator", "machine": "Desktop", "urgent": false,
-"created": "2026-01-01T09:00:00Z", "url": "https://app.notion.com/p/<32 hex>"}]}`
+"created": "2026-01-01T09:00:00Z", "edited": "2026-01-01T09:30:00Z",
+"url": "https://app.notion.com/p/<32 hex>"}]}`
 
 `usage.json`: `{"read_at": "...", "week_pct": 12}`. `approved.txt`: one `ORD-N` a line.
 
 ## Not built, and not proven
 
 - No real worker has been started by `launch.py`. Every test uses a fake `orca`.
-  The shape of the real `worker-start` answer is assumed: `ok: true` and a
-  `dispatchId`. Anything else is kept as "unknown" and turns the loop off.
+  The flags the launcher sends (`--environment`, `--spec-file`, `--worktree`,
+  `--agent`, `--task-title`, `--json`) are all listed by
+  `orca orchestration worker-start --help` on this PC, and the unknown-flag
+  error was copied from the real command line (a call with no spec, which
+  starts nothing). The shape of a real successful answer is still assumed:
+  `ok: true` and a `dispatchId`. Anything else is kept as "unknown" and turns
+  the loop off. Whether `worker-start` returns at once is not known either; a
+  wait over 300 seconds is kept as "unknown".
+- No CI job runs these tests. They run by hand.
 - A start from a scheduled job outside Orca is untested.
 - The hourly session that runs the two queries and saves the results is not
   written. Nothing schedules any of this.
@@ -115,6 +183,9 @@ start, so the same order can be started again from it.
 - One gate runs at a time, by `gate.lock` in the state folder. A run that is
   killed leaves the lock, and every later run exits 2 until it is removed.
   After ten minutes `watch.py` turns the loop off and says why.
+- One launcher runs at a time, by `launch.lock`. A launcher that is killed
+  leaves the lock, and every later launcher exits 2 until it is removed by
+  hand. After fifteen minutes `watch.py` turns the loop off and says why.
 - The approved list is only safe if the run cannot write it. The gate never
   writes it, but a run under the same user account could. Set file permissions
   before anything is launched.
@@ -131,7 +202,7 @@ start, so the same order can be started again from it.
   goes to review as normal.
 - A run past its deadline is counted by `watch.py`. `launch.py` then refuses every
   later start and prints the one `worker-stop` command; it runs it only with
-  `--stop-overdue`. This check comes before the OFF check, so it still works
+  `--stop-overdue`. With no dispatch id, see "Clearing a start by hand". This check comes before the OFF check, so it still works
   after an unclear start turned the loop off. It never starts anything.
 - The launcher asks for 15 GB free on C and on D. The gate's own floor on C is
   25 GB, so 25 is what holds on C.

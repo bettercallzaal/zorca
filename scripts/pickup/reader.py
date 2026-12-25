@@ -14,6 +14,9 @@ Only the approved orders are read, so the list stays short. Titles and row text
 are never asked for, and nothing but ids and the listed fields is written or
 printed.
 
+The row's last edited time is read too. launch.py refuses an order whose row
+was edited after the approved list was last saved.
+
 It writes nothing and exits 2 on: a missing column, a bad or old read time, an
 unknown status, a duplicate id, a row that is not on the approved list, or a list
 cut short (the row count must equal the COUNT query, and has_more must be false).
@@ -30,7 +33,7 @@ from gate import ISO, MAX_AGE_S, parse, read_approved, read_json, write_json
 
 TABLE = "collection://41f074f5-adac-813b-98fe-000b6b8e7180"
 STATUSES = {"Open", "Claimed", "Doing", "Needs check", "Done", "Blocked", "Archived"}
-COLUMNS = ("Order ID", "Status", "Agent", "Machine", "Urgent", "Created", "url", "read_at")
+COLUMNS = ("Order ID", "Status", "Agent", "Machine", "Urgent", "Created", "Last edited time", "url", "read_at")
 URL = re.compile(r"https://app\.notion\.com/p/[0-9a-f]{32}", re.ASCII)
 CREATED = re.compile(r"(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.\d+)?Z", re.ASCII)
 URGENT = {"__YES__": True, "__NO__": False, None: False}
@@ -53,8 +56,8 @@ def queries(approved):
     nums = numbers(approved)
     marks = ", ".join("?" for _ in nums)
     where = 'FROM "%s" WHERE "Order ID" IN (%s)' % (TABLE, marks)
-    rows = 'SELECT "Order ID", "Status", "Agent", "Machine", "Urgent", "Created", url, %s %s ORDER BY "Order ID"' % (
-        READ_AT, where)
+    rows = ('SELECT "Order ID", "Status", "Agent", "Machine", "Urgent", "Created", "Last edited time", url, %s %s '
+            'ORDER BY "Order ID"' % (READ_AT, where))
     count = "SELECT COUNT(*) AS n, %s %s" % (READ_AT, where)
     return [{"save_as": name, "data": {"mode": "sql", "data_source_urls": [TABLE], "query": q, "params": nums}}
             for name, q in (("rows.json", rows), ("count.json", count))]
@@ -118,11 +121,15 @@ def build(rows_path, count_path, approved_path, switch_path, now):
         made = CREATED.fullmatch(r["Created"]) if isinstance(r["Created"], str) else None
         if not made:
             raise Refused("%s: created time unreadable" % oid)
+        edited = CREATED.fullmatch(r["Last edited time"]) if isinstance(r["Last edited time"], str) else None
+        if not edited:
+            raise Refused("%s: last edited time unreadable" % oid)
         if not isinstance(r["url"], str) or not URL.fullmatch(r["url"]):
             raise Refused("%s: link unreadable" % oid)
         times.append(read_time(r["read_at"], oid))
         orders.append({"id": oid, "status": r["Status"], "agent": r["Agent"] or "", "machine": r["Machine"] or "",
-                       "urgent": URGENT[r["Urgent"]], "created": "%sT%sZ" % made.groups(), "url": r["url"]})
+                       "urgent": URGENT[r["Urgent"]], "created": "%sT%sZ" % made.groups(), "edited": "%sT%sZ" % edited.groups(),
+                       "url": r["url"]})
     first, last = min(times), max(times)
     if (last - first).total_seconds() > MAX_GAP_S:
         raise Refused("rows and count were read more than %d s apart" % MAX_GAP_S)

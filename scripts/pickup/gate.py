@@ -66,6 +66,13 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
+def is_pct(value):
+    """A whole percent from 0 to 100. A fraction such as 0.42 is some other unit, so it is refused."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return float(value).is_integer() and 0 <= value <= 100
+
+
 def read_approved(path):
     """The set of approved order numbers, or None when the list is unreadable."""
     try:
@@ -134,7 +141,7 @@ def blockers(state_dir, usage_path, free_gb, now):
         out.append("no-fresh-sign")
     usage = read_json(usage_path) or {}
     pct = usage.get("week_pct")
-    if not isinstance(pct, (int, float)) or isinstance(pct, bool) or not 0 <= pct <= 100 or not fresh(usage.get("read_at"), now, "usage"):
+    if not is_pct(pct) or not fresh(usage.get("read_at"), now, "usage"):
         out.append("usage-unreadable")
     elif pct >= USAGE_STOP_PCT:
         out.append("usage-limit")
