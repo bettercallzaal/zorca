@@ -1,0 +1,785 @@
+#!/usr/bin/env python3
+"""session-tell: a finished Claude Code session tells someone.
+
+Zaal's order (Thu 24 Dec 2026, "A finished session must tell someone", on the
+ORD-2551 page): a chat finished its report and sat for 21 minutes, and no agent
+and no page knew. This is points 1 to 3 of that order. No AI call, no network.
+
+Four commands:
+
+  session-tell hook    run by Claude Code hooks. Reads the hook JSON on stdin and
+                       appends ONE line to one local file. Always exits 0, prints
+                       nothing, never blocks a session.
+  session-tell read    for the hourly check. Prints only what is new since the
+                       last hand-over, and a token. Prints nothing at all when
+                       nothing changed. It does NOT mark anything as told.
+  session-tell ack T   marks the items of read token T as told. Run it only
+                       after the message was really handed over. Without it the
+                       same items are printed again next hour.
+  session-tell entry   prints the exact hook entry for this machine and every
+                       settings file a session here can read. It only prints.
+
+The file: ~/.zao/session-tell/lines.jsonl (ZAO_SESSION_TELL_DIR moves the
+folder). One JSON object per line:
+  t      local time, ISO, with offset        ts    the same, epoch seconds
+  sid    Claude Code session_id              name  label (see below)
+  ev     start | busy | stop | waiting | failed | end
+  link   last link of the turn, or ""        pid, pname   the Claude process
+  q      1 when the last reply ended with a question mark (stop only)
+  bg     1 when background tasks or session crons were still set (stop only)
+  why    notification_type, StopFailure error, or SessionEnd reason
+
+Hook fields used (code.claude.com/docs/en/hooks, read Thu 24 Dec 2026, Claude
+Code 2.1.357), and nothing else is read from the input:
+  all events     hook_event_name, session_id, cwd, agent_id (present = a
+                 subagent, the line is skipped)
+  SessionStart   source, session_title                        -> start
+  UserPromptSubmit  session_title                             -> busy
+  Stop           last_assistant_message, background_tasks,
+                 session_crons                                -> stop
+  Notification   notification_type (permission_prompt,
+                 elicitation_dialog, agent_needs_input only)  -> waiting
+  StopFailure    error                                        -> failed
+  SessionEnd     reason                                       -> end
+
+What is kept from the session's text: the label and one link, nothing else.
+  label  session_title when the session has a custom one (--name or /rename),
+         else the last folder name of cwd. Letters, digits, space and . _ : -
+         only, 60 characters at most. A word that could be a key is cut out:
+         one that starts like a known key (sk-, ghp_, github_pat_, xox, AKIA,
+         eyJ), has 32 or more characters, or has 20 or more with 5 digits.
+  link   from the last http(s) link in last_assistant_message, only a short
+         known form is kept, built again from its parts:
+           https://github.com/OWNER/REPO/pull/N, /issues/N or /commit/HEX, and
+           only when OWNER/REPO is on the local list of public repos
+           (PUBLIC_REPOS below, plus one "owner/repo" per line in
+           public-repos.txt in the folder above). No network is used.
+           A Notion page: the host and the 32-character page id, no title.
+         Any other link, and a GitHub link to a repo not on the list, is kept
+         as the host name only (https://host, no port, no path). So no folder
+         or file name, no key in a path and nothing after ? ; & or # is kept.
+         A link with an @ anywhere (a user or password part) is dropped whole,
+         and so is one whose host has a part that could be a key.
+  From last_assistant_message one more bit is taken: does it end with "?".
+  The text itself is never written anywhere.
+
+The rule for finished, waiting and between turns (read side):
+  A session ends its turn many times. A stop line alone is NOT finished.
+  finished   a) an end line (SessionEnd, reason not clear or resume), or
+             b) the newest line is a stop with q=0 and bg=0 and it has been
+                quiet for QUIET minutes (default 10, --quiet-min), or
+             c) the newest line is such a stop and the process is gone.
+  waiting    the newest line is waiting (a permission prompt or a dialog), or
+             a stop whose last reply ended with a question mark. No quiet time.
+  stuck      the newest line is failed (the turn died on an API error) and it
+             has been quiet for QUIET minutes.
+  crashed    the newest line is start, busy, waiting, failed or a stop with
+             bg=1, and the recorded process is not running any more.
+  quiet      the newest line is a stop with bg=1 (a background task or a
+             wakeup was still set), the process is not known to be gone, and it has been
+             quiet for 6 times QUIET (one hour by default). Told once, to a
+             checker: a worker that left a server running, or a real wait.
+  between turns   anything else. Nothing is said.
+  Each (session, label, deciding line) is told once. A session that gets a new
+  prompt and stops again is a new item, once. Closing a session whose finished
+  stop was already told says nothing more, also when it was opened again and
+  closed with no new prompt in between.
+
+What a hook cannot know, said plainly:
+  - Whether the work is DONE. A stop means the turn ended. "Finished" here
+    means: turn ended, nothing left running, no question mark at the end, and
+    nobody typed for QUIET minutes. A report that ends by asking for the next
+    task in a sentence without a question mark reads as finished.
+  - Whether a question mark is a real question to Zaal.
+  - That a yes was given. After a permission prompt is answered no hook used
+    here fires until the turn ends, so a session can still read as waiting for
+    the rest of that turn. The line shows when the wait started.
+  - A crash. No hook fires. The reader notices it from the outside: a session
+    whose last line is not an end and whose recorded process is gone. If the
+    process could not be found when the line was written (pid 0), the reader
+    cannot tell and says nothing. A process number reused by another program
+    of the same name would hide a crash. A restart of the machine shows every
+    open session as crashed, which is true.
+  - A window that is closed may or may not fire SessionEnd. Without it the
+    session shows as crashed, or as finished if its last turn had ended clean.
+  - Cloud chats do not write this file. They write the Machine room line.
+
+Several sessions at once: each line is written under a short lock (a folder
+made with mkdir, which is atomic on Mac and Windows). If the lock cannot be had
+in 0.3 seconds the line is written anyway: a session is never held up. A lock
+older than 5 seconds is taken as dead. The file is trimmed under the same lock
+when it passes 300 KB, down to its newest 150 KB of whole lines, so it never
+grows without end. The reader skips any line it cannot parse.
+
+To switch it on (nothing is on until these lines are added by hand; merging
+this file changes nothing). Run "session-tell entry": it prints the entry with
+this file's real path and the settings files found on the machine, and changes
+nothing.
+  Which file: a session reads ONE user settings file, the settings.json in its
+  CLAUDE_CONFIG_DIR folder when that is set, else ~/.claude/settings.json.
+  Orca sets CLAUDE_CONFIG_DIR, one folder per profile. On the Desktop PC that
+  is four files (seen Thu 24 Dec 2026), and "entry" lists them by full path:
+    ~/.claude/settings.json                     sessions not started by Orca
+    %APPDATA%/orca/claude-profiles/<id>/home/settings.json   three of them
+  The entry has to be in every file a session really reads. Lines in the main
+  file alone leave the Orca sessions writing nothing.
+  The entry: the same one under SessionStart, UserPromptSubmit, Stop,
+  StopFailure and SessionEnd, and under Notification with the matcher
+  "permission_prompt|elicitation_dialog|agent_needs_input":
+    {"type": "command", "command": "python3",
+     "args": ["-S", "-c", WRAPPER, "/full/path/to/zorca/scripts/session-tell",
+              "hook"], "timeout": 5}
+  WRAPPER is the short program below (WRAPPER in this file). It runs this file
+  and can only exit 0. The plain form (python3 -S /path hook) must not be used:
+  when the path is wrong or the folder was moved, Python exits 2 before this
+  file is read, and Claude Code takes 2 as "block": every prompt is refused.
+  With the wrapper a wrong path blocks nothing and leaves one line, written
+  over each time, in ~/.zao/session-tell/hook-error.txt.
+  On Windows the command is "python". The args form runs without a shell, so
+  it does not depend on Git Bash being found. Point the path at a checkout
+  that stays on main and is never cleaned up, not at a lane workspace.
+  Check, once per file: start a session that reads that file, end one turn,
+  and see a new line in ~/.zao/session-tell/lines.jsonl.
+  Undo, per file: remove those six entries from that same file. Or, for all
+  files at once, set ZAO_SESSION_TELL=off; it holds only for sessions started
+  after it is set.
+  The hourly check then runs "session-tell read", hands the text over, and
+  only then runs the "session-tell ack TOKEN" line the text ends with.
+
+Exit codes: hook always 0. entry 0. read and ack: 0, or 2 on a wrong token, a
+bad --quiet-min or an unreadable state file (never taken as "nothing new").
+"""
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+
+MAX_BYTES = 300 * 1024
+KEEP_BYTES = 150 * 1024
+LOCK_WAIT = 0.3
+LOCK_STALE = 5.0
+QUIET_MIN = 10
+WAIT_TYPES = ("permission_prompt", "elicitation_dialog", "agent_needs_input")
+NOT_FINISHED_REASONS = ("clear", "resume")
+KEY_PREFIX_RE = re.compile(r"(sk-|ghp_|gho_|ghs_|github_pat_|xox[a-z]-|AKIA|eyJ)")
+URL_RE = re.compile(r"https?://\S+", re.I)
+LINK_HEAD_RE = re.compile(r"(https?)://([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)\.?(?::\d+)?(.*)", re.I | re.S)
+LINK_STOP = "/?#<>\"'`\\)]}|^,;!*"
+GITHUB_RE = re.compile(r"/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/(?:(pull|issues)/(\d+)|(commit)/([0-9a-f]{7,40}))(?![A-Za-z0-9])")
+NOTION_ID_RE = re.compile(r"(?:^|[/-])([0-9a-f]{32})$")
+NOTION_UUID_RE = re.compile(
+    r"(?:^|[/-])([0-9a-f]{8})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{12})$")
+NOTION_HOSTS = ("notion.so", "www.notion.so", "notion.com", "www.notion.com", "app.notion.com")
+# Repos known to be public, checked by hand. A repo that is not here, or in
+# public-repos.txt, is treated as private: only the host name is kept.
+PUBLIC_REPOS = ("bettercallzaal/zorca",)
+BG_QUIET_TIMES = 6
+HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "SessionEnd")
+# The program the hook entry runs. It runs this file and can only exit 0: a
+# missing or moved file, or an error in it, leaves one line and blocks nothing.
+WRAPPER = """import sys,runpy
+sys.argv=sys.argv[1:]
+try:
+    runpy.run_path(sys.argv[0],run_name="__main__")
+except SystemExit:
+    pass
+except BaseException as e:
+    try:
+        import os,time
+        d=os.environ.get("ZAO_SESSION_TELL_DIR") or os.path.join(os.path.expanduser("~"),".zao","session-tell")
+        os.makedirs(d,exist_ok=True)
+        with open(os.path.join(d,"hook-error.txt"),"w") as f:
+            f.write("%s session-tell hook could not run %s: %r. Nothing was blocked. Fix the path in the Claude Code settings or remove the entries.\\n"%(time.strftime("%Y-%m-%d %H:%M"),sys.argv[0],e))
+    except BaseException:
+        pass
+"""
+
+
+def base_dir():
+    d = os.environ.get("ZAO_SESSION_TELL_DIR")
+    return d if d else os.path.join(os.path.expanduser("~"), ".zao", "session-tell")
+
+
+def lines_path(d):
+    return os.path.join(d, "lines.jsonl")
+
+
+# ---------- what is kept from the session ----------
+
+def key_shaped(word):
+    """True for a word that could be a key: a known key prefix, 32 or more
+    characters, or 20 or more with 5 or more digits in it."""
+    if KEY_PREFIX_RE.match(word):
+        return True
+    return len(word) >= 32 or (len(word) >= 20 and sum(c.isdigit() for c in word) >= 5)
+
+
+def clean_label(text):
+    text = re.sub(r"[^A-Za-z0-9 ._:\-]", " ", str(text or ""))
+    words = [w for w in text.split() if not key_shaped(w)]
+    return " ".join(words)[:60].strip()
+
+
+def label_for(title, cwd):
+    lab = clean_label(title)
+    if lab:
+        return lab
+    tail = re.split(r"[\\/]+", str(cwd or "").rstrip("\\/"))[-1]
+    return clean_label(tail) or "session"
+
+
+def public_repos(d=None):
+    """Lower-case owner/repo names known to be public. Local only, no network."""
+    repos = {r.lower() for r in PUBLIC_REPOS}
+    try:
+        with open(os.path.join(d or base_dir(), "public-repos.txt"), "r", encoding="utf-8") as f:
+            for raw in f:
+                raw = raw.strip().lower()
+                if re.fullmatch(r"[a-z0-9-]+/[a-z0-9._-]+", raw):
+                    repos.add(raw)
+    except (OSError, ValueError):
+        pass
+    return repos
+
+
+def short_link(raw, repos):
+    """The kept form of one link, or '' when it is dropped whole."""
+    if "@" in raw:
+        return ""
+    m = LINK_HEAD_RE.match(raw)
+    if not m:
+        return ""
+    scheme, host, rest = m.group(1).lower(), m.group(2).lower(), m.group(3)
+    if rest and rest[0] not in LINK_STOP + ".:":
+        return ""
+    if len(host) > 100 or any(key_shaped(part) for part in m.group(2).split(".")):
+        return ""
+    path = re.split(r"[?#;&\s<>\"'`\\)\]}|^]", rest, maxsplit=1)[0] if rest[:1] == "/" else ""
+    if host in ("github.com", "www.github.com"):
+        g = GITHUB_RE.match(path)
+        if g and ("%s/%s" % (g.group(1), g.group(2))).lower() in repos:
+            return "https://github.com/%s/%s/%s/%s" % (g.group(1), g.group(2),
+                                                       g.group(3) or g.group(5),
+                                                       g.group(4) or g.group(6))
+    if host in NOTION_HOSTS:
+        tail = path.rstrip("/.,:!*_")
+        dashed = NOTION_UUID_RE.search(tail)
+        n = NOTION_ID_RE.search(tail)
+        page = "".join(dashed.groups()) if dashed else (n.group(1) if n else "")
+        if page:
+            return ("https://app.notion.com/p/%s" if host == "app.notion.com"
+                    else "https://www.notion.so/%s") % page
+    return "%s://%s" % (scheme, host)
+
+
+def last_link(text, repos=None):
+    """The last http(s) link in text, in its kept short form. '' when none."""
+    if not isinstance(text, str):
+        return ""
+    for raw in reversed(URL_RE.findall(text)):
+        url = short_link(raw, public_repos() if repos is None else repos)
+        if url:
+            return url
+    return ""
+
+
+def ends_with_question(text):
+    if not isinstance(text, str):
+        return 0
+    return 1 if text.rstrip().rstrip("*_`\"')] ").endswith("?") else 0
+
+
+# ---------- the Claude process (for the crash check) ----------
+
+def process_table():
+    """{pid: (ppid, name)} for every process, or {} when it cannot be read."""
+    try:
+        if os.name == "nt":
+            return _table_windows()
+        import subprocess
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True,
+                             text=True, timeout=3).stdout
+        table = {}
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                table[int(parts[0])] = (int(parts[1]), os.path.basename(parts[2].strip()))
+        return table
+    except Exception:
+        return {}
+
+
+def _table_windows():
+    import ctypes
+    from ctypes import wintypes
+
+    class PE32(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_char * 260)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.Process32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(PE32)]
+    k32.Process32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(PE32)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+    if snap in (None, wintypes.HANDLE(-1).value):
+        return {}
+    table = {}
+    try:
+        pe = PE32()
+        pe.dwSize = ctypes.sizeof(PE32)
+        ok = k32.Process32First(snap, ctypes.byref(pe))
+        while ok:
+            table[int(pe.th32ProcessID)] = (int(pe.th32ParentProcessID),
+                                            pe.szExeFile.decode("mbcs", "replace"))
+            ok = k32.Process32Next(snap, ctypes.byref(pe))
+    finally:
+        k32.CloseHandle(snap)
+    return table
+
+
+def _stem(name):
+    name = str(name or "").lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def claude_ancestor(table, pid):
+    """(pid, name) of the nearest ancestor that is Claude Code: a process named
+    claude, else the nearest named node. (0, '') when there is none."""
+    node = (0, "")
+    seen = set()
+    cur = pid
+    while cur in table and cur not in seen:
+        seen.add(cur)
+        cur = table[cur][0]
+        if cur not in table:
+            break
+        stem = _stem(table[cur][1])
+        if "claude" in stem:
+            return cur, stem
+        if stem == "node" and not node[0]:
+            node = (cur, stem)
+    return node
+
+
+def process_alive(table, pid, pname):
+    if not pid or pid not in table:
+        return False
+    return _stem(table[pid][1]) == _stem(pname)
+
+
+# ---------- hook: one line, under a short lock ----------
+
+def build_line(data, now=None, proc=None):
+    """The line for one hook input, or None when the event is not ours."""
+    if not isinstance(data, dict) or data.get("agent_id"):
+        return None
+    event = data.get("hook_event_name")
+    sid = str(data.get("session_id") or "")
+    if not sid:
+        return None
+    line = {"ev": "", "link": "", "why": ""}
+    title = ""
+    if event == "SessionStart":
+        line["ev"] = "start"
+        line["why"] = clean_label(data.get("source"))
+        title = data.get("session_title")
+    elif event == "UserPromptSubmit":
+        line["ev"] = "busy"
+        title = data.get("session_title")
+    elif event == "Stop":
+        msg = data.get("last_assistant_message")
+        line["ev"] = "stop"
+        line["link"] = last_link(msg)
+        line["q"] = ends_with_question(msg)
+        line["bg"] = 1 if (data.get("background_tasks") or data.get("session_crons")) else 0
+    elif event == "Notification":
+        kind = data.get("notification_type")
+        if kind not in WAIT_TYPES:
+            return None
+        line["ev"] = "waiting"
+        line["why"] = kind
+    elif event == "StopFailure":
+        line["ev"] = "failed"
+        line["why"] = clean_label(data.get("error"))
+    elif event == "SessionEnd":
+        line["ev"] = "end"
+        line["why"] = clean_label(data.get("reason"))
+    else:
+        return None
+    now = time.time() if now is None else now
+    pid, pname = proc if proc is not None else claude_ancestor(process_table(), os.getpid())
+    out = {"t": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), "ts": int(now),
+           "sid": re.sub(r"[^A-Za-z0-9\-]", "", sid)[:64],
+           "name": label_for(title, data.get("cwd")), "titled": 1 if clean_label(title) else 0,
+           "pid": pid, "pname": pname}
+    out.update(line)
+    return out
+
+
+class Lock:
+    """mkdir lock. Never waits past LOCK_WAIT; held is False when it gave up."""
+
+    def __init__(self, d, wait=LOCK_WAIT):
+        self.path = os.path.join(d, "lock.d")
+        self.wait = wait
+        self.held = False
+
+    def __enter__(self):
+        end = time.time() + self.wait
+        while True:
+            try:
+                os.mkdir(self.path)
+                self.held = True
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - os.stat(self.path).st_mtime > LOCK_STALE:
+                        os.rmdir(self.path)
+                        continue
+                except OSError:
+                    pass
+            except OSError:
+                return self
+            if time.time() >= end:
+                return self
+            time.sleep(0.01)
+
+    def __exit__(self, *exc):
+        if self.held:
+            try:
+                os.rmdir(self.path)
+            except OSError:
+                pass
+        return False
+
+
+def trim(path, max_bytes=MAX_BYTES, keep_bytes=KEEP_BYTES):
+    """Keep the newest keep_bytes of whole lines once the file passes max_bytes."""
+    try:
+        if os.stat(path).st_size <= max_bytes:
+            return False
+        with open(path, "rb") as f:
+            f.seek(-keep_bytes, os.SEEK_END)
+            tail = f.read()
+        tail = tail.split(b"\n", 1)[1] if b"\n" in tail else b""
+        tmp = path + ".trim"
+        with open(tmp, "wb") as f:
+            f.write(tail)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def append_line(d, line):
+    os.makedirs(d, exist_ok=True)
+    path = lines_path(d)
+    raw = (json.dumps(line, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    with Lock(d) as lock:
+        if lock.held:
+            trim(path)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, raw)
+        finally:
+            os.close(fd)
+
+
+def cmd_hook():
+    try:
+        if os.environ.get("ZAO_SESSION_TELL", "").lower() == "off":
+            return 0
+        raw = sys.stdin.buffer.read(4 * 1024 * 1024)
+        line = build_line(json.loads(raw.decode("utf-8", "replace")))
+        if line:
+            append_line(base_dir(), line)
+    except BaseException:
+        pass
+    return 0
+
+
+# ---------- read: what is new, without marking it ----------
+
+def load_lines(d):
+    out = []
+    try:
+        with open(lines_path(d), "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("sid") and obj.get("ev") and \
+                        isinstance(obj.get("ts"), int):
+                    out.append(obj)
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def fold(lines):
+    """Per session: its newest line, plus the best name and the newest link."""
+    sessions = {}
+    for ln in lines:
+        s = sessions.setdefault(ln["sid"], {"name": "", "titled": 0, "link": "", "last": None,
+                                            "done": None})
+        if ln.get("name") and (ln.get("titled") or not s["titled"]):
+            s["name"], s["titled"] = str(ln["name"]), 1 if ln.get("titled") else s["titled"]
+        if ln.get("ev") == "busy":
+            s["link"] = ""
+        if ln.get("link"):
+            s["link"] = str(ln["link"])
+        # done: the last clean stop, for as long as no new turn came after it.
+        if ln.get("ev") in ("busy", "stop", "failed"):
+            s["done"] = ln if clean_stop(ln) else None
+        s["last"] = ln
+    return sessions
+
+
+def clean_stop(ln):
+    return bool(ln) and ln.get("ev") == "stop" and not ln.get("bg") and not ln.get("q")
+
+
+def classify(last, now, alive, quiet_s):
+    """finished | waiting | stuck | crashed | quiet | None (between turns)."""
+    ev = last.get("ev")
+    age = now - last["ts"]
+    known = bool(last.get("pid"))
+    gone = known and not alive
+    if ev == "end":
+        return None if last.get("why") in NOT_FINISHED_REASONS else "finished"
+    if ev == "stop" and not last.get("bg"):
+        if last.get("q"):
+            return "waiting"
+        return "finished" if (gone or age >= quiet_s) else None
+    if gone:
+        return "crashed"
+    if ev == "stop" and age >= quiet_s * BG_QUIET_TIMES:
+        return "quiet"
+    if ev == "waiting":
+        return "waiting"
+    if ev == "failed" and age >= quiet_s:
+        return "stuck"
+    return None
+
+
+def load_told(d):
+    path = os.path.join(d, "told.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            told = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(told, dict) or not all(isinstance(v, list) for v in told.values()):
+        raise ValueError("told.json is not an object of lists")
+    return told
+
+
+def save_json(d, name, obj):
+    tmp = os.path.join(d, name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, sort_keys=True)
+    os.replace(tmp, os.path.join(d, name))
+
+
+def new_items(d, now, quiet_s, table=None):
+    sessions = fold(load_lines(d))
+    told = load_told(d)
+    table = process_table() if table is None else table
+    items = []
+    for sid, s in sorted(sessions.items(), key=lambda kv: kv[1]["last"]["ts"]):
+        last = s["last"]
+        label = classify(last, now, process_alive(table, last.get("pid"), last.get("pname")),
+                         quiet_s)
+        if not label:
+            continue
+        # A session closed after a clean stop is the same finished work as that
+        # stop, also when it was opened again in between with no new prompt:
+        # the key is the stop's, so it is not told a second time.
+        decided = s["done"] if (last.get("ev") == "end" and s["done"]) else last
+        key = "%s|%s|%d" % (sid, label, decided["ts"])
+        if key in told.get(sid, []):
+            continue
+        items.append({"key": key, "sid": sid, "label": label, "name": s["name"] or "session",
+                      "link": s["link"], "t": str(last.get("t", "")), "why": str(last.get("why", "")),
+                      "ev": last.get("ev")})
+    return items, sessions
+
+
+def token_for(items):
+    return hashlib.sha256("\n".join(sorted(i["key"] for i in items)).encode()).hexdigest()[:12]
+
+
+def item_text(i):
+    when = i["t"][11:16] if len(i["t"]) >= 16 else "?"
+    detail = {"finished": "session closed" if i["ev"] == "end" else "turn ended, nothing running",
+              "waiting": "asked a question" if i["ev"] == "stop" else "needs a yes (%s)" % i["why"],
+              "stuck": "turn died: %s" % (i["why"] or "error"),
+              "crashed": "no end line and its process is gone",
+              "quiet": "turn ended long ago, a background task or wakeup is still set"}[i["label"]]
+    return "- %s %s [%s]: %s. %s" % (when, i["name"], i["sid"][:8], detail,
+                                     i["link"] or "no link")
+
+
+def render(items, token):
+    checker = [i for i in items if i["label"] != "waiting"]
+    waiting = [i for i in items if i["label"] == "waiting"]
+    out = []
+    if checker:
+        out.append("TO A CHECKER (%d):" % len(checker))
+        for i in checker:
+            out.append(item_text(i).replace("- ", "- %s " % i["label"].upper(), 1))
+    if waiting:
+        out.append("WAITING FOR ZAAL, one message (%d):" % len(waiting))
+        out += [item_text(i) for i in waiting]
+    out.append("After this is handed over, run: session-tell ack %s" % token)
+    return "\n".join(out)
+
+
+def cmd_read(argv):
+    quiet_min = QUIET_MIN
+    if argv:
+        try:
+            if len(argv) != 2 or argv[0] != "--quiet-min":
+                raise ValueError("usage: read [--quiet-min N]")
+            quiet_min = float(argv[1])
+        except ValueError as e:
+            print("session-tell: nothing was read: %s" % e, file=sys.stderr)
+            return 2
+    d = base_dir()
+    try:
+        items, _ = new_items(d, time.time(), quiet_min * 60)
+    except (ValueError, OSError) as e:
+        print("session-tell: state unreadable, nothing was read: %s" % e, file=sys.stderr)
+        return 2
+    if not items:
+        return 0
+    token = token_for(items)
+    save_json(d, "pending.json", {"token": token, "keys": [i["key"] for i in items]})
+    print(render(items, token))
+    return 0
+
+
+def cmd_ack(argv):
+    d = base_dir()
+    try:
+        with open(os.path.join(d, "pending.json"), "r", encoding="utf-8") as f:
+            pending = json.load(f)
+        told = load_told(d)
+    except (ValueError, OSError) as e:
+        print("session-tell: nothing to ack: %s" % e, file=sys.stderr)
+        return 2
+    if not isinstance(pending, dict) or not argv or not argv[0] or \
+            pending.get("token") != argv[0]:
+        print("session-tell: token does not match the last read; nothing marked",
+              file=sys.stderr)
+        return 2
+    live = set(fold(load_lines(d)))
+    for key in pending.get("keys", []):
+        told.setdefault(key.split("|", 1)[0], []).append(key)
+    # told never grows without end: sessions trimmed out of the line file go.
+    acked = {k.split("|", 1)[0] for k in pending.get("keys", [])}
+    told = {sid: keys[-20:] for sid, keys in told.items() if sid in live or sid in acked}
+    save_json(d, "told.json", told)
+    save_json(d, "pending.json", {"token": "", "keys": []})
+    print("marked %d as told" % len(pending.get("keys", [])))
+    return 0
+
+
+# ---- entry: print how to switch it on. Changes nothing. ----
+
+def hook_entry(script, windows):
+    return {"type": "command", "command": "python" if windows else "python3",
+            "args": ["-S", "-c", WRAPPER, script, "hook"], "timeout": 5}
+
+
+def settings_files(home=None, env=None, windows=None):
+    """Every user settings.json a Claude Code session on this machine can read:
+    the one in ~/.claude, one per Orca profile folder, and the one in
+    CLAUDE_CONFIG_DIR when that is set. Only names are looked at."""
+    env = os.environ if env is None else env
+    home = os.path.expanduser("~") if home is None else home
+    windows = (os.name == "nt") if windows is None else windows
+    out = [os.path.join(home, ".claude", "settings.json")]
+    roots = [os.path.join(home, "Library", "Application Support", "orca", "claude-profiles"),
+             os.path.join(home, ".config", "orca", "claude-profiles")]
+    if windows:
+        roots = [os.path.join(env.get("APPDATA") or os.path.join(home, "AppData", "Roaming"),
+                              "orca", "claude-profiles")]
+    for root in roots:
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        out += [os.path.join(root, n, "home", "settings.json") for n in names
+                if os.path.isdir(os.path.join(root, n, "home"))]
+    if env.get("CLAUDE_CONFIG_DIR"):
+        out.append(os.path.join(env["CLAUDE_CONFIG_DIR"], "settings.json"))
+    seen, uniq = set(), []
+    for p in out:
+        k = os.path.normcase(os.path.normpath(p))
+        if k not in seen:
+            seen.add(k)
+            uniq.append(os.path.normpath(p))
+    return uniq
+
+
+def entry_text(script, files, windows, d):
+    entry = json.dumps(hook_entry(script, windows))
+    out = ["session-tell entry: this only prints. No file is changed and nothing is on.",
+           "",
+           "Settings files a Claude Code session on this machine can read (%d):" % len(files)]
+    out += ["  %s  [%s]" % (p, "there" if os.path.isfile(p) else "not there yet") for p in files]
+    out += ["A session reads ONE of them: the settings.json in its CLAUDE_CONFIG_DIR folder",
+            "when that is set (Orca sets it, one folder per profile), else the one in the",
+            "home .claude folder. Add the entry to every file listed, or the sessions that",
+            "read the others write nothing and the hourly check reads all quiet.",
+            "",
+            "In each file, under \"hooks\", the same entry under %s," % ", ".join(HOOK_EVENTS),
+            "and under Notification with the matcher \"%s\":" % "|".join(WAIT_TYPES),
+            "  " + entry,
+            "The path in it is this copy. Use a checkout that stays on main and is never",
+            "cleaned up, not a lane workspace. If the path is ever wrong, no session is",
+            "blocked: the entry exits 0 and writes one line, written over each time, to",
+            "  " + os.path.join(d, "hook-error.txt"),
+            "",
+            "Check, once per file: start a session that reads it, end one turn, and see a",
+            "new line in " + lines_path(d),
+            "",
+            "Undo, per file: remove those six entries from that same file.",
+            "Or for all files at once set ZAO_SESSION_TELL=off (only sessions started after)."]
+    return "\n".join(out)
+
+
+def cmd_entry():
+    script = os.path.abspath(__file__).replace("\\", "/")
+    print(entry_text(script, settings_files(), os.name == "nt", base_dir()))
+    return 0
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "hook":
+        return cmd_hook()
+    if cmd == "read":
+        return cmd_read(argv[2:])
+    if cmd == "ack":
+        return cmd_ack(argv[2:])
+    if cmd == "entry":
+        return cmd_entry()
+    print("usage: session-tell hook | read [--quiet-min N] | ack TOKEN | entry", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

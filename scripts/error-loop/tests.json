@@ -1,0 +1,169 @@
+{
+ "about": "The tests the hourly error loop runs (ORD-2234). One test is one plain question with a number for an answer. runner.py does all the counting and judging. The Notion session only runs the queries that `runner.py queries` prints and saves each raw answer.",
+ "orders_table": "collection://41f074f5-adac-813b-98fe-000b6b8e7180",
+ "errors_table": "collection://41e074f5-adac-81aa-b828-000be9ad25dc",
+ "row_limit": 50,
+ "tests": [
+  {
+   "id": "T1",
+   "error_rows": [
+    "440074f5adac81eabb77dcb95a504135",
+    "436074f5adac8104b9d6d8721dc36894"
+   ],
+   "owner_order": "ORD-2234",
+   "question": "How many Urgent orders have nobody on them: Open for over 1 hour, or Claimed or Doing with no edit for 24 hours?",
+   "meaning": "Nobody on them: the Status is Open, the row is over 1 hour old and the Result has no dated line from the last hour; or the Status is Claimed or Doing and the row was not edited for 24 hours. A dated line is a time written like 2026-12-24T16:14 or like 11:14 AM ET Thu Dec 24 (the first time of the second kind in the Result is read, also when it is the very first thing there; of the first kind, the first two in this clock hour and the first two in the hour before). A line the loop wrote itself, starting [error loop, is not counted as somebody being on it, and a person's line under it in the same hour is. Left out: rows marked standing and the lane rows that scripts/iman-lanes.sql lists. Marked standing means one of two marks: the Order starts with the word Standing (Standing lane: ..., Standing grader ...), or the words standing lane are in the Order or the Result. The letters alone are not a mark: standing rule, outstanding and understanding do not take a row out.",
+   "kind": "sql",
+   "rows": "SELECT \"Order ID\" AS id, COALESCE(\"Agent\", '') AS agent, \"Status\" AS status, \"Created\" AS created, \"Last edited time\" AS edited, COALESCE(\"Result\", '') AS txt FROM \"{orders}\" WHERE \"Urgent\" = '__YES__' AND \"Status\" IN ('Open', 'Claimed', 'Doing') AND NOT (COALESCE(\"Order\", '') LIKE '[IMan] OPEN LANE:%' OR COALESCE(\"Order\", '') LIKE '[IMan] CLOSE LANE:%') AND NOT (substr(lower(ltrim(COALESCE(\"Order\", ''))), 1, 9) IN ('standing ', 'standing:') OR instr(lower(COALESCE(\"Order\", '')), 'standing lane') > 0 OR instr(lower(COALESCE(\"Result\", '')), 'standing lane') > 0)",
+   "columns": [
+    {
+     "as": "said",
+     "stamp": "et",
+     "of": "txt"
+    }
+   ],
+   "where": "(status = 'Open' AND datetime(created) < datetime('now', '-1 hour') AND NOT (said IS NOT NULL AND said BETWEEN datetime('now', '-1 hour') AND datetime('now', '+5 minutes')) AND NOT EXISTS (SELECT 1 FROM (SELECT strftime('%Y-%m-%dT%H:', 'now') AS mark UNION ALL SELECT strftime('%Y-%m-%d %H:', 'now') UNION ALL SELECT strftime('%Y-%m-%dT%H:', 'now', '-1 hour') UNION ALL SELECT strftime('%Y-%m-%d %H:', 'now', '-1 hour')) AS m, (SELECT 1 AS k UNION ALL SELECT 2) AS o WHERE instr(txt, m.mark) > 0 AND (o.k = 1 OR instr(substr(txt, instr(txt, m.mark) + 1), m.mark) > 0) AND datetime(substr(txt, (instr(txt, m.mark) + CASE o.k WHEN 1 THEN 0 ELSE instr(substr(txt, instr(txt, m.mark) + 1), m.mark) END), 16)) BETWEEN datetime('now', '-1 hour') AND datetime('now') AND instr(substr(txt, MAX((instr(txt, m.mark) + CASE o.k WHEN 1 THEN 0 ELSE instr(substr(txt, instr(txt, m.mark) + 1), m.mark) END) - 30, 1), MIN(30, (instr(txt, m.mark) + CASE o.k WHEN 1 THEN 0 ELSE instr(substr(txt, instr(txt, m.mark) + 1), m.mark) END) - 1)), '[error loop') = 0)) OR (status IN ('Claimed', 'Doing') AND datetime(edited) < datetime('now', '-24 hours'))",
+   "pass_when": {
+    "max": 0
+   },
+   "row_limit": 5
+  },
+  {
+   "id": "T2",
+   "error_rows": [
+    "436074f5adac8158b1b9d0c485147d9c"
+   ],
+   "owner_order": "ORD-2394",
+   "question": "How many orders set to Done today have no proof link that the query can see?",
+   "meaning": "Today: Status is Done and the row was edited in the last 24 hours (the board keeps no time for a status change). One short SQL read judges it, so the answer is small enough for the hourly session to save. A row is not counted when its Result holds http:// or https:// with a letter or digit right after it (the bare word http, as in HTTP 200, is not taken for a link, and nor is a file or other address such as ftp://) or a Notion page id written out with its dashes. A run of 32 letters and digits with no dashes is not taken for a page id, because it can be any code: on 2026-12-24 that was the only link-like thing in the Result of 6 of 64 Done orders. SQL cannot see a link Notion shows as a mention, or a link shown under other words, so an order whose only proof is one of those is counted as having no link. The number can therefore be too high. It can also be too low in two ways: a web address clears a row whatever it leads to, also a file name written like http://NOTES.md, and any dashed id of that shape clears it, also one that is not a Notion page. So a pass means every Done order holds text shaped like a web address or a dashed page id. It does not mean every Done order has proof. The whole Result is not read again in rows mode: on 2026-12-24 that answer was 133,161 characters for 33 orders, too long for the session to save.",
+   "kind": "sql",
+   "hit": "SELECT \"Order ID\" AS id, COALESCE(\"Agent\", '') AS agent FROM \"{orders}\" WHERE \"Status\" = 'Done' AND datetime(\"Last edited time\") >= datetime('now', '-24 hours') AND NOT (COALESCE(\"Result\", '') GLOB '*http://[0-9A-Za-z]*' OR COALESCE(\"Result\", '') GLOB '*https://[0-9A-Za-z]*' OR (' ' || COALESCE(\"Result\", '') || ' ') GLOB '*[^0-9a-f/-][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][^0-9a-f-]*')",
+   "row_limit": 5,
+   "pass_when": {
+    "max": 0
+   }
+  },
+  {
+   "id": "T3",
+   "error_rows": [],
+   "error_rows_note": "No level 5 or higher row for this was found in the Error Log on 2026-12-24. The lead names one or files one.",
+   "owner_order": "ORD-2596",
+   "question": "How many pages called live has nobody updated for a day?",
+   "meaning": "The pages below are the ones with (live in the title on 2026-12-24. Updated: the last edit time Notion search shows for the page. A page missing from the answer makes the test NOT READ. A dated day page, one with a day such as Tue Dec 22 in its name, is left out: it is not meant to change after its day.",
+   "kind": "search",
+   "save_as": "T3.json",
+   "tool": "notion-search",
+   "arguments": {
+    "query": "(live)",
+    "page_size": 10,
+    "max_highlight_length": 0
+   },
+   "pages": [
+    {
+     "id": "434074f5adac8160a2a9cf76adf6d0e7",
+     "name": "Fleet status (live)"
+    },
+    {
+     "id": "c66074f5adac83da9be0015b84ffa8c8",
+     "name": "IMan Desk (live mirror)"
+    }
+   ],
+   "left_out": [
+    {
+     "id": "43e074f5adac81b6a878c79358b2524c",
+     "name": "Desktop watch, Tue Dec 22 (live)",
+     "why": "a dated day page"
+    }
+   ],
+   "max_age_hours": 24,
+   "pass_when": {
+    "max": 0
+   }
+  },
+  {
+   "id": "T4",
+   "error_rows": [
+    "43f074f5adac81109a64ee5be936245f"
+   ],
+   "owner_order": "ORD-2550",
+   "question": "How many tabs and lanes on this machine have a name that does not start with Mac or Desktop?",
+   "meaning": "Read from live Orca on this machine, read only. A tab is a terminal title. A lane is a workspace name. A name must start with this machine's own name as its first word, with or without a colon: Desktop: lead and Desktop coordinator both pass. A workspace name that starts with a number in brackets, like (9), is left as it is (roles/coordinator.md, naming rule 1). Tabs with the name Orca gives its own workers, worker-task_ and an id, are left out. The other machine's name at the front counts as wrong.",
+   "kind": "orca",
+   "pass_when": {
+    "max": 0
+   }
+  },
+  {
+   "id": "T5",
+   "error_rows": [
+    "440074f5adac81eabb77dcb95a504135"
+   ],
+   "owner_order": "ORD-2234",
+   "question": "How many orders sit at Needs check where a check already failed and nothing was written since?",
+   "meaning": "A failed check: one of the words below. Nothing written since: the word is in the newest dated line of the Result. Only the first and the last line are looked at (the newest entry goes on top, and some checkers add at the bottom); the one with the later time is the newest, and the first line when neither has a time. Reported as a number only: no order note and no message, until checkers write one fixed fail word.",
+   "kind": "sql",
+   "fail_words": [
+    "MISSING STEP",
+    "NEEDS_WORK",
+    "NEEDS WORK",
+    "UNVERIFIED",
+    "CHECK FAILED",
+    "SENT BACK"
+   ],
+   "number_only": true,
+   "rows": "SELECT id, agent, substr(r, 1, instr(r || char(10), char(10)) - 1) AS top, substr(r, length(rtrim(r, replace(r, char(10), ''))) + 1) AS bottom FROM (SELECT \"Order ID\" AS id, COALESCE(\"Agent\", '') AS agent, rtrim(COALESCE(\"Result\", ''), char(10) || char(13) || ' ') AS r FROM \"{orders}\" WHERE \"Status\" = 'Needs check') AS o",
+   "columns": [
+    {
+     "as": "top_et",
+     "stamp": "et",
+     "of": "top"
+    },
+    {
+     "as": "top_iso",
+     "stamp": "iso",
+     "of": "top"
+    },
+    {
+     "as": "bottom_et",
+     "stamp": "et",
+     "of": "bottom"
+    },
+    {
+     "as": "bottom_iso",
+     "stamp": "iso",
+     "of": "bottom"
+    },
+    {
+     "as": "line",
+     "sql": "CASE WHEN MAX(COALESCE(bottom_et, ''), COALESCE(bottom_iso, '')) > MAX(COALESCE(top_et, ''), COALESCE(top_iso, '')) THEN bottom ELSE top END"
+    }
+   ],
+   "where": "{fail_words}",
+   "pass_when": {
+    "max": 0
+   },
+   "row_limit": 5
+  },
+  {
+   "id": "CANARY",
+   "recurring_test": true,
+   "label": "RECURRING TEST: a made-up error that always fails. It is not a real error and it is never solved.",
+   "error_rows": [],
+   "owner_order": "ORD-2234",
+   "question": "RECURRING TEST, a made-up error: is order 2234 gone from the board? It never is, so this fails every hour.",
+   "meaning": "The number is how many orders carry number 2234, which is always 1, and the pass rule is 0. So this test must FAIL on every run. If it passes or cannot be read, the loop itself is broken and the runner prints \"the loop is down\".",
+   "kind": "sql",
+   "hit": "SELECT \"Order ID\" AS id, COALESCE(\"Agent\", '') AS agent FROM \"{orders}\" WHERE \"Order ID\" = 2234",
+   "pass_when": {
+    "max": 0
+   },
+   "row_limit": 1
+  }
+ ],
+ "errors_query": {
+  "about": "Every error at level 5 or higher that is not closed, retracted or Enforced. One with no test above shows as FAILING: no test.",
+  "save_as": "errors.json",
+  "hit": "SELECT substr(url, -32) AS id, \"Level\" AS agent FROM \"{errors}\" WHERE CAST(\"Level\" AS INTEGER) >= 5 AND COALESCE(\"Status\", '') NOT IN ('closed', 'retracted', 'Enforced')",
+  "row_limit": 200
+ }
+}
