@@ -1521,8 +1521,8 @@ class DefaultMode(Ready):
         write(os.path.join(nm, "x.js"))
         real = sr.remake_problems
 
-        def slow(cand, repos):
-            res = real(cand, repos)
+        def slow(*a):
+            res = real(*a)
             os.rename(nm, nm + "-moved")
             write(os.path.join(nm, "notes-only-here.md"))
             return res
@@ -2039,6 +2039,327 @@ class Round3(Ready):
         self.assertIn("SKIP", out)
         self.assertNotIn("REMOVED", out)
         self.assertTrue(os.path.isfile(fresh), out)
+
+
+class Round4(Ready):
+    """What the two round 4 reviews found at d9a5da4, default mode with --delete
+    unless a test says otherwise. Each test fails on that head, except the one
+    named as a control."""
+
+    kept = Round3.kept
+    mount_list = Round3.mount_list
+    other_disk = Round3.other_disk
+
+    def setUp(self):
+        if OLD:
+            self.skipTest("a copy from before the two modes has no default mode")
+        super().setUp()
+
+    def node_modules(self, under=None):
+        nm = os.path.join(under or self.repo, "node_modules")
+        write(os.path.join(nm, "pkg", "index.js"))
+        write(os.path.join(nm, "p", "precious.txt"), "only here\n")
+        return nm, os.path.join(nm, "p", "precious.txt")
+
+    # Linux 1: a mount between the job folder and the folder
+
+    def test_mount_between_the_job_folder_and_the_folder_by_the_list(self):  # m1, m2
+        nm, precious = self.node_modules()
+        for point in (self.repo, self.folder):
+            with mock.patch.object(sr, "MOUNT_LIST", self.mount_list(point), create=True):
+                self.kept("between the job folder and it", precious)
+
+    def test_mount_two_folders_above_the_folder_by_the_list(self):
+        nm, precious = self.node_modules(os.path.join(self.repo, "packages", "web"))
+        point = os.path.join(self.repo, "packages")
+        with mock.patch.object(sr, "MOUNT_LIST", self.mount_list(point), create=True):
+            self.kept("between the job folder and it", precious)
+
+    def test_mount_beside_the_way_to_the_folder_does_not_keep_it(self):  # a control
+        nm, precious = self.node_modules()
+        beside = os.path.join(self.folder, "other")
+        os.mkdir(beside)
+        with mock.patch.object(sr, "MOUNT_LIST", self.mount_list(beside, self.top),
+                               create=True):
+            code, out = self.end_default("job1", "--delete")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.lexists(nm), out)
+
+    def test_folder_between_is_on_another_disk_than_the_job_folder(self):  # m3
+        nm, precious = self.node_modules()
+        with self.other_disk(self.repo):
+            self.kept("on another disk than the job folder", precious)
+
+    def test_mount_between_that_comes_after_the_checks_is_not_crossed(self):
+        nm, precious = self.node_modules()
+        real = sr.remove_tree
+        for how in ("list", "disk"):
+            patches = []
+
+            def late(*a, **k):  # every check is done; only the remover's own look is left
+                p = (mock.patch.object(sr, "MOUNT_LIST", self.mount_list(self.repo),
+                                       create=True) if how == "list"
+                     else self.other_disk(self.repo))
+                p.start()
+                patches.append(p)
+                return real(*a, **k)
+
+            try:
+                with mock.patch.object(sr, "remove_tree", late):
+                    out = self.kept("BLOCKED", precious, code=2)
+            finally:
+                for p in patches:
+                    p.stop()
+            self.assertEqual(len(patches), 1, out)
+            # refused before anything in it was removed
+            self.assertTrue(os.path.isfile(os.path.join(nm, "pkg", "index.js")), out)
+
+    def test_real_mounts_between_on_linux(self):  # m1, m2, m3, as the Linux review ran them
+        if not sys.platform.startswith("linux"):
+            self.skipTest("needs Linux")
+        probe = subprocess.run(["unshare", "-Urm", "true"], capture_output=True)
+        if probe.returncode != 0:
+            self.skipTest("this system does not let me make a mount (unshare -Urm)")
+        app = os.path.join(self.folder, "app")
+        os.mkdir(app)
+        proj = os.path.join(self.outside, "proj")  # a repo that ignores node_modules
+        os.mkdir(proj)
+        g(proj, "init")
+        write(os.path.join(proj, ".gitignore"), "node_modules/\n")
+        g(proj, "add", "-A")
+        g(proj, "commit", "-m", "one")
+        plain = os.path.join(self.outside, "plain")  # no repo at all
+        lost = [os.path.join(proj, "node_modules", "p", "precious.txt"),
+                os.path.join(plain, "node_modules", "precious.txt")]
+        for p in lost:
+            write(p, "only here\n")
+        run_it = '"$3" "$4" end --root "$5" --job job1 --delete; echo "exit $?"'
+        cases = (('mount --bind "$1" "$2" && ' + run_it, proj),
+                 ('mount --bind "$1" "$2" && ' + run_it, plain),
+                 ('mount -t tmpfs tmpfs "$2" && mkdir "$2/node_modules" && '
+                  'echo x > "$2/node_modules/f" && ' + run_it +
+                  '; test -f "$2/node_modules/f" && echo still-there', plain))
+        for sh, source in cases:
+            r = subprocess.run(["unshare", "-Urm", "sh", "-c", sh, "sh", source, app,
+                                sys.executable, SCRIPT, self.root],
+                               capture_output=True, text=True)
+            out = r.stdout + r.stderr
+            self.assertIn("between the job folder and it", out)
+            self.assertIn("exit 1", out)
+            self.assertNotIn("REMOVED", out)
+            self.assertNotIn("BLOCKED", out)
+            for p in lost:
+                self.assertTrue(os.path.isfile(p), out)
+            if "tmpfs" in sh:
+                self.assertIn("still-there", out)
+
+    # Linux 2, Windows N1a and N1b: a git folder that nobody asked
+
+    def tracked_elsewhere(self, gitdir, how):
+        """A git folder at `gitdir` tracks co/node_modules/tracked.md, which is then
+        changed. how: 'setting' (core.worktree) or 'command' (--work-tree only)."""
+        co = os.path.join(self.folder, "co")
+        tracked = os.path.join(co, "node_modules", "tracked.md")
+        write(tracked, "first\n")
+        pre = ["--git-dir", gitdir]
+        if how == "setting":
+            g(co, "--git-dir", gitdir, "config", "core.bare", "false")
+            g(co, "--git-dir", gitdir, "config", "core.worktree", co)
+        else:
+            pre += ["--work-tree", co]
+        g(co, *pre, "add", "-f", "node_modules/tracked.md")
+        g(co, *pre, "commit", "-m", "tracked")
+        write(tracked, "changed, and only here\n")
+        return tracked
+
+    def check_text(self, tracked):
+        with open(tracked, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "changed, and only here\n")
+
+    def test_git_folder_inside_a_folder_with_one_of_the_names(self):  # c4, b6
+        cw = os.path.join(self.folder, "a", "node_modules", "cw")
+        os.makedirs(cw)
+        g(cw, "init")
+        tracked = self.tracked_elsewhere(os.path.join(cw, ".git"), "setting")
+        self.kept("does not take that folder as the top of a repo", tracked)
+        self.check_text(tracked)
+
+    def test_git_folder_under_a_folder_shaped_like_a_git_folder(self):  # c5
+        store = os.path.join(self.folder, "store")
+        cw = os.path.join(store, "cw")
+        for d in (os.path.join(store, "objects"), os.path.join(store, "refs"), cw):
+            os.makedirs(d)
+        g(cw, "init")
+        tracked = self.tracked_elsewhere(os.path.join(cw, ".git"), "setting")
+        self.kept("hold objects and refs", tracked)
+        self.check_text(tracked)
+
+    def test_git_folder_under_another_name_with_its_work_folder_set(self):  # b5
+        store = os.path.join(self.folder, "store.git")
+        g(self.folder, "init", "--bare", store)
+        tracked = self.tracked_elsewhere(store, "setting")
+        self.kept("hold objects and refs", tracked)
+        self.check_text(tracked)
+
+    def test_git_folder_used_only_on_the_command_line(self):  # c6, b5b
+        meta = os.path.join(self.folder, "meta")
+        g(self.folder, "init", "--bare", meta)
+        tracked = self.tracked_elsewhere(meta, "command")
+        self.kept("hold objects and refs", tracked)
+        self.check_text(tracked)
+
+    def test_plain_bare_repo_in_the_job_folder_keeps_every_folder(self):  # the strict rule
+        nm, precious = self.node_modules()
+        g(self.folder, "init", "--bare", os.path.join(self.folder, "mirror.git"))
+        self.kept("hold objects and refs", precious)
+
+    def test_folder_that_can_not_be_listed_keeps_every_folder(self):
+        nm, precious = self.node_modules()
+        locked = os.path.join(self.folder, "locked")
+        os.mkdir(locked)
+        real = os.scandir
+
+        def scandir(p="."):
+            if os.path.normcase(sr.show(os.fspath(p))) == os.path.normcase(locked):
+                raise PermissionError(13, "made up: access denied", locked)
+            return real(p)
+
+        with mock.patch.object(sr.os, "scandir", scandir):
+            out = self.kept("a .git entry may sit there unseen", precious)
+        self.assertIn("NOT-READ", out)
+        self.assertIn("NOT EVERYTHING WAS READ", out)
+
+    def test_whole_clone_in_one_folder_does_not_keep_the_others(self):  # a control
+        nm, precious = self.node_modules()
+        other = os.path.join(self.folder, "other", "node_modules")
+        clone = os.path.join(other, "clone")
+        os.makedirs(other)
+        g(self.repo, "clone", self.bare, clone)
+        code, out = self.end_default("job1", "--delete")
+        self.assertEqual(code, 1, out)
+        self.assertFalse(os.path.lexists(nm), out)  # git says it is ignored: it went
+        self.assertTrue(os.path.isfile(os.path.join(clone, "a.txt")), out)
+        self.assertTrue(os.path.isdir(os.path.join(clone, ".git")), out)
+
+    # Both reviews: a very deep folder tree
+
+    def deep_tree(self, nm, levels):
+        """nm/d/d/d... `levels` folders deep, with one file at the bottom. The
+        test removes it itself, bottom up, so that no remover has to go that deep."""
+        chain = [sr.lp(nm)]
+        for _ in range(levels):
+            chain.append(os.path.join(chain[-1], "d"))
+            os.mkdir(chain[-1])
+        bottom = os.path.join(chain[-1], "bottom.txt")
+        with open(bottom, "w", encoding="utf-8") as f:
+            f.write("deep\n")
+
+        def undo():
+            if os.path.lexists(bottom):
+                os.unlink(bottom)
+            for d in reversed(chain[1:]):
+                if os.path.isdir(d):
+                    os.rmdir(d)
+
+        self.addCleanup(undo)
+        return bottom
+
+    def test_folder_with_a_tree_deeper_than_the_limit_is_kept_whole(self):
+        nm, precious = self.node_modules()
+        bottom = self.deep_tree(nm, getattr(sr, "MAX_DEPTH", 200) + 5)
+        out = self.kept("levels deep", precious, bottom,
+                        os.path.join(nm, "pkg", "index.js"))
+        self.assertNotIn("BLOCKED", out)
+        self.assertNotIn("Traceback", out)
+        self.assertIn("SUMMARY", out)
+
+    def test_whole_folder_mode_keeps_a_tree_deeper_than_the_limit(self):
+        nm, precious = self.node_modules()
+        bottom = self.deep_tree(nm, getattr(sr, "MAX_DEPTH", 200) + 5)
+        code, out = self.delete()
+        self.assertEqual(code, 1, out)
+        self.assertIn("levels deep", out)
+        self.assertNotIn("REMOVED", out)
+        for p in (precious, bottom, os.path.join(self.repo, "a.txt")):
+            self.assertTrue(os.path.lexists(p), "lost %s\n%s" % (p, out))
+
+    def test_tree_that_got_deeper_after_the_checks_ends_with_blocked(self):
+        nm, precious = self.node_modules()
+        write(os.path.join(nm, "p", "q", "r", "deep.txt"))
+        real = sr.last_look
+        patches = []
+
+        def late(*a, **k):  # after every check: the remover's own count is all that is left
+            res = real(*a, **k)
+            patches.append(mock.patch.object(sr, "MAX_DEPTH", 1, create=True))
+            patches[-1].start()
+            return res
+
+        try:
+            with mock.patch.object(sr, "last_look", late):
+                code, out = self.end_default("job1", "--delete")
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(code, 2, out)
+        self.assertIn("BLOCKED", out)
+        self.assertIn("may already be gone", out)
+        self.assertIn("SUMMARY", out)
+        self.assertNotIn("REMOVED", out)
+        self.assertTrue(os.path.isfile(os.path.join(nm, "p", "q", "r", "deep.txt")), out)
+
+    def test_pythons_own_limit_ends_with_blocked_and_no_traceback(self):
+        """Made up: the remover raises what Python raises at its own limit. A real
+        tree of 1,000 levels is not built here."""
+        nm, precious = self.node_modules()
+        for runner, argv in ((run_default, ["end", "--root", self.root, "--job", "job1",
+                                            "--delete"]),
+                             (run_default, ["sweep", "--root", self.root, "--delete",
+                                            "--stale-hours", "0"])):
+            with mock.patch.object(sr, "remove_tree", side_effect=RecursionError("made up")):
+                code, out = runner(*argv)  # must not raise
+            self.assertEqual(code, 2, out)
+            self.assertIn("BLOCKED", out)
+            self.assertIn("may be gone", out)
+            self.assertNotIn("Traceback", out)
+            self.assertNotIn("REMOVED", out)
+
+    def test_sweep_goes_on_with_the_next_job_after_a_tree_too_deep(self):
+        self.node_modules()
+        folder2 = self.make("job2")
+        repo2 = self.clean_repo(folder2)
+        nm2, _ = self.node_modules(repo2)
+        real, calls = sr.remove_tree, []
+
+        def first_fails(*a, **k):
+            calls.append(a)
+            if len(calls) == 1:
+                raise RecursionError("made up")
+            return real(*a, **k)
+
+        with mock.patch.object(sr, "remove_tree", first_fails):
+            code, out = run_default("sweep", "--root", self.root, "--delete",
+                                    "--stale-hours", "0")
+        self.assertEqual(code, 2, out)
+        self.assertIn("BLOCKED", out)
+        self.assertIn("REMOVED", out)
+        self.assertFalse(os.path.lexists(nm2), out)
+
+    # Both reviews: --stale-hours
+
+    def test_stale_hours_nan_or_negative_is_a_usage_error(self):
+        nm, precious = self.node_modules()
+        for value in (["--stale-hours", "nan"], ["--stale-hours", "NaN"],
+                      ["--stale-hours", "-1"], ["--stale-hours=-0.5"],
+                      ["--stale-hours=-inf"]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                run_default("sweep", "--root", self.root, "--delete", *value)
+            self.assertEqual(stop.exception.code, 2, value)
+            self.assertTrue(os.path.isfile(precious), value)
+        code, out = run_default("sweep", "--root", self.root, "--delete", "--stale-hours", "24")
+        self.assertIn("SKIP", out)  # the job is fresh, so a good value leaves it
+        self.assertTrue(os.path.isfile(precious), out)
 
 
 def all_ids():
