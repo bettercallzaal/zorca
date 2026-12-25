@@ -292,6 +292,14 @@ def run_batch(
         if rc != 0 and late_state in ("MERGED", "MERGED-NO-OID"):
             emit(f"  [{idx}/{len(passing)}] NOTE           {e['repo']}#{e['number']} zao-merge exited {rc} but GitHub shows MERGED")
             results["exit_code"] = 1
+        elif rc != 0 and "MERGE STATE UNKNOWN" in out + "\n" + err:
+            # zao-merge's own gh call timed out (its exit 3) and GitHub does not show MERGED yet. That is not
+            # a failed merge: it is not counted either way and nothing after it is tried.
+            msg = f"zao-merge exited {rc} with MERGE STATE UNKNOWN, so whether it merged is unknown; the batch stopped here"
+            results["merged"].append({**e, "merged": False, "state": "UNKNOWN", "error": msg})
+            results["exit_code"] = 1
+            emit(f"  [{idx}/{len(passing)}] MERGE-UNKNOWN  {e['repo']}#{e['number']} -> {msg}")
+            break
         elif rc != 0:
             err_msg = (out + "\n" + err).strip()[:300]
             results["merged"].append({**e, "merged": False, "error": err_msg})

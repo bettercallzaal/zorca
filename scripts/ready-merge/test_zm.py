@@ -187,8 +187,42 @@ class Merging(Base):
         rc, out = self.zm(FakeGitHub([pr(), pr(number=2), pr(number=3)]), runner=Slow())
         self.assertEqual(rc, 1, out)
         self.assertEqual([c[2] for c in self.runner.merges()], ["1", "2"], out)  # 3 is never tried
-        self.assertIn("TOTAL: 1 merged, 2 not merged, 0 skipped. UNKNOWN: the merge of o/r#2 timed out", out)
+        self.assertIn("TOTAL: 1 merged, 0 not merged, 1 unknown, 1 not tried, 0 skipped. UNKNOWN: o/r#2, the merge command timed out", out)
         self.assertIn("MAIN-GREEN", out)  # the merge before it is still checked
+
+    def test_zao_merge_saying_merge_state_unknown_is_unknown_and_stops_the_batch(self):
+        """zao-merge's own gh call times out: exit 3, MERGE STATE UNKNOWN, GitHub still shows the PR open."""
+        class Unsure(Runner):
+            def __call__(self, cmd, timeout=360):
+                if cmd[0] == "zao-merge" and cmd[2] == "2" and "--dry-run" not in cmd and "--verify-main-only" not in cmd:
+                    self.calls.append(list(cmd))
+                    return 3, "merging...\n" + "x" * 400, "MERGE STATE UNKNOWN: gh pr merge timed out after 120s"
+                if cmd[:3] == ["gh", "pr", "view"] and "2" in cmd and "state" in " ".join(cmd):
+                    self.calls.append(list(cmd))
+                    return 0, '{"state": "OPEN", "mergedAt": null, "mergeCommit": null, "headRefOid": "%s"}' % H, ""
+                return super().__call__(cmd, timeout)
+
+        rc, out = self.zm(FakeGitHub([pr(), pr(number=2), pr(number=3)]), runner=Unsure())
+        self.assertEqual(rc, 1, out)
+        self.assertEqual([c[2] for c in self.runner.merges()], ["1", "2"], out)  # 3 is never tried
+        self.assertIn("TOTAL: 1 merged, 0 not merged, 1 unknown, 1 not tried, 0 skipped. UNKNOWN: o/r#2, zao-merge exited 3", out)
+        self.assertIn("MERGE-UNKNOWN  o/r#2", out)
+        self.assertNotIn("MERGE-FAILED", out)
+
+    def test_a_merge_zao_merge_refuses_is_counted_not_merged_and_the_batch_goes_on(self):
+        class Refuses(Runner):
+            def __call__(self, cmd, timeout=360):
+                if cmd[0] == "zao-merge" and cmd[2] == "2" and "--dry-run" not in cmd and "--verify-main-only" not in cmd:
+                    self.calls.append(list(cmd))
+                    return 2, "REFUSED: head moved", ""
+                if cmd[:3] == ["gh", "pr", "view"] and "2" in cmd and "state" in " ".join(cmd):
+                    return 0, '{"state": "OPEN", "mergedAt": null, "mergeCommit": null, "headRefOid": "%s"}' % H, ""
+                return super().__call__(cmd, timeout)
+
+        rc, out = self.zm(FakeGitHub([pr(), pr(number=2), pr(number=3)]), runner=Refuses())
+        self.assertEqual(rc, 1, out)
+        self.assertEqual([c[2] for c in self.runner.merges()], ["1", "2", "3"], out)
+        self.assertIn("TOTAL: 2 merged, 1 not merged, 0 unknown, 0 not tried, 0 skipped.", out)
 
     def test_unreadable_pr_list_refuses(self):
         gh = FakeGitHub([pr()])
@@ -459,7 +493,8 @@ class SecurityFindings(Base):
 
     def test_control_not_holds(self):
         old = (ME, "Seat evaluator verdict (Claude), head %s: **NEEDS_WORK**\n\nDo not merge until fixed." % H2)
-        for comments, title in (([old, verdict()], "Docs: x"), ([verdict()], "Fix: no merge conflicts left"),
+        # Round 3: Claude's old no is cleared by Claude's CLEAN, not by naming another head.
+        for comments, title in (([old, verdict(), CLAUDE], "Docs: x"), ([verdict()], "Fix: no merge conflicts left"),
                                 ([verdict(), ("x", "No merge conflicts.")], "Docs: x")):
             with self.subTest(title=title, n=len(comments)):
                 self.zm(FakeGitHub([pr(title=title)], {1: comments}))
@@ -576,11 +611,14 @@ class SaysNo(Base):
                 self.assertTrue(self.left_out(verdict(), CLAUDE, (ME, text)))
                 self.skipped(FakeGitHub([pr()], {1: [verdict(), CLAUDE, (ME, text)]}), "NEEDS_WORK at this head")
 
-    def test_control_a_no_that_names_another_head_in_words_is_history(self):
+    def test_a_no_that_names_another_head_in_words_still_needs_its_own_graders_clean(self):
+        """Round 3 turned this control round: it used to pass these as history on Claude's CLEAN alone. Naming
+        another head no longer clears a no (the words can be read wrong); the same grader's later CLEAN does."""
         for text in ("Codex: NEEDS_WORK at head %s" % H2, "Codex: NEEDS_WORK at %s" % H2[:8], "Codex: FAIL, head `%s`" % H2[:12],
                      "Codex re-grade, head %s: **NEEDS_WORK**" % H2):
             with self.subTest(text=text):
-                self.assertFalse(self.left_out((ME, text), CLAUDE))
+                self.assertTrue(self.left_out((ME, text), CLAUDE))
+                self.assertFalse(self.left_out((ME, text), CLAUDE, verdict()))
                 self.assertTrue(self.left_out((ME, text.replace(H2, H).replace(H2[:12], H[:12]).replace(H2[:8], H[:8])), CLAUDE))
         self.assertTrue(self.left_out((ME, "Codex: NEEDS_WORK, see run 12345678"), CLAUDE))
 
@@ -620,6 +658,133 @@ class SaysNo(Base):
                      ("stranger", verdict()[1])):
             with self.subTest(weak=weak[1][:60], login=weak[0]):
                 self.assertTrue(self.left_out(no, weak, CLAUDE))
+
+
+class Round3(Base):
+    """The Dec 24 review of 8d1c4452. One rule: the capital token on any line that is not a quote is a no, nothing
+    on its line makes it history, and only a later exact CLEAN from the same grader clears it."""
+    CODE = {"files": [{"path": "scripts/tool.py"}]}
+    OLD7 = H2[:7]
+    # Every wording the review tried after CLEAN from Codex and from Claude at the live head. All must skip.
+    AFTER_BOTH_CLEAN = (
+        "NEEDS_WORK", "NEEDS_WORK: regression since a6cd551, the parser drops rows", "NEEDS_WORK, see CI run 12345678",
+        "Claude: FAIL. The fix in 42885398 did not land here.", "This is NOT CLEAN, found on 20261224",
+        "NEEDS_WORK: the tests fail at a6cd551 and later", "NEEDS_WORK: worked at head a6cd551, fails at this one",
+        "NEEDS_WORK: unlike head d4e1524, fails on Windows", "NEEDS_WORK. CI blocked at 1a2b3c4 on the merge base",
+        "NEEDS_WORK: same bug as #73", "NEEDS_WORK: zm line 306 drops the row", "NEEDS_WORK at %s" % H[:7],
+        "Claude: NEEDS_WORK, head %s still drops rows" % H, "NEEDS_WORK\n\nChecked at %s." % H[:8],
+        "NEEDS_WORK, see run 12345678\n\nhead %s still broken" % H, "`NEEDS_WORK`", "Verdict: `NEEDS_WORK` (see `a6cd551`)",
+        "```\nNEEDS_WORK\n```", "**NEEDS_WORK**", "## NEEDS_WORK", "needs work: the parser drops rows",
+        "Needs-work, two tests missing", "Not clean. Two tests fail.", "CHANGES REQUESTED: add the timeout test", "FAIL",
+        "Fail. The parser drops rows.", "BLOCKED", "REJECTED", "Re-grade: BLOCKED", "Verdict: FAIL",
+        "Seat evaluator verdict (Claude Opus), head %s: **NEEDS_WORK**\n\nGrading lane: w2\n" % H,
+        "Seat evaluator verdict (Claude Opus), head %s: NEEDS_WORK" % H,
+        "Seat evaluator verdict (Claude Opus), head %s: **NEEDS_WORK**" % H[:10],
+        "Seat evaluator verdict (Claude Opus), head %s: **FAIL**" % H,
+        "Seat evaluator verdict (Claude Opus), head %s: NOT **CLEAN**" % H,
+        "Seat evaluator verdict (Codex), head %s: **CLEAN**\n\nGrading lane: codex-w1\n\n"
+        "Seat evaluator verdict (Claude Opus), head %s: **NEEDS_WORK**" % (H, H),
+        "Seat evaluator verdict (Codex), head %s: **CLEAN** and Claude: **NEEDS_WORK**" % H,
+        "Seat evaluator verdict (Codex), head %s: **CLEAN**\n\nGrading lane: codex-w1\n\nNEEDS_WORK on second thought." % H,
+        "Seat evaluator verdict (Codex), head %s: **CLEAN**\n\nGrading lane: codex-w1\n\nSorry, this is NOT CLEAN after all." % H,
+        "> NEEDS_WORK: the parser drops rows", "> NEEDS_WORK: the parser drops rows\n\nAgreed, still true.",
+        "| Claude | NEEDS_WORK | parser |", "| Grader | Verdict |\n|---|---|\n| Codex | CLEAN |\n| Claude | NEEDS_WORK |",
+        "| Check | Result |\n|---|---|\n| Verdict | NEEDS_WORK |",
+        "Second look after the fix.\nNEEDS_WORK: the timeout test is missing.",
+        "Second look after the fix.\nStill NEEDS_WORK: the timeout test is missing.",
+        "Second look after the fix.\nVerdict: still NEEDS_WORK.", "I read it again.\nThis is NEEDS_WORK, the parser drops rows.",
+        "I read it again.\nMy call stays **NEEDS_WORK**.", "Read at the live head.\nResult for this head is NEEDS_WORK.",
+        "Findings:\n- NEEDS_WORK: parser drops rows", "Findings:\n1. NEEDS_WORK: parser drops rows", "Claude says NEEDS_WORK.",
+        "Codex - FAIL", "_NEEDS_WORK_", "NEEDS WORK",
+        "\n\nSeat evaluator verdict (Claude Opus), head %s: **NEEDS_WORK**" % H, "Do not merge this yet.",
+        # the same class, not in the review: another head in words, in front of or behind the token
+        "It worked at head a6cd551, NEEDS_WORK here", "Old head a6cd551: NEEDS_WORK", "NEEDS_WORK at head %s" % H2,
+        "Codex re-grade, head %s: **NEEDS_WORK**" % H2, "The earlier NEEDS_WORK is fixed.", "Fixed, was NEEDS_WORK at a6cd551",
+        "Table:\n| a6cd551 | CLEAN |\n| this head | NOT CLEAN |")
+    # The stated limit: a no in small-letter prose is not read.
+    PROSE = ("This is not clean yet, the hold test fails.", "Fails the hold test.", "Blocker: the parser drops rows")
+    # An old no, then Codex and Claude CLEAN at the live head. All must be READY.
+    OLD_NO = (
+        "Seat evaluator verdict (Claude Opus), head %s: **NEEDS_WORK**\n\nGrading lane: w2\n" % H2,
+        "NEEDS_WORK: the parser drops rows", "Claude: NEEDS_WORK at head %s" % OLD7, "NEEDS_WORK at %s" % OLD7,
+        "head %s: FAIL" % OLD7, "Re-grade of %s: FAIL" % OLD7, "NEEDS_WORK (%s): parser drops rows" % OLD7,
+        "VERDICT: NEEDS_WORK at %s" % H2, "Claude: NEEDS_WORK, the neon migration is missing",
+        "NEEDS_WORK\n\nThe Gemini adapter test is missing.", "> NEEDS_WORK: the parser drops rows\n\nFixed in %s." % H[:7],
+        "> NEEDS_WORK: the parser drops rows\n\nFixed, please look again.",
+        "NEEDS_WORK from Claude is addressed at head %s." % H[:7], "NEEDS_WORK at 4288539",
+        # the blocker wordings are cleared the same way: by the later CLEANs, not by their words
+        "NEEDS_WORK: the tests fail at a6cd551 and later", "Still NEEDS_WORK: the timeout test is missing.",
+        "| Grader | Verdict |\n|---|---|\n| Codex | CLEAN |\n| Claude | NEEDS_WORK |")
+
+    def ready(self, comments, **kw):
+        _, out = self.zm(FakeGitHub([pr(**(kw or self.CODE))], {1: list(comments)}), "--dry-run")
+        self.assertEqual(self.runner.merges(), [])
+        return "READY  o/r#1" in out
+
+    def test_control_two_cleans_are_ready(self):
+        self.assertTrue(self.ready([verdict(), CLAUDE]))
+
+    def test_every_wording_of_the_review_blocks_after_both_cleans(self):
+        for login in (ME, "someone-else"):
+            for text in self.AFTER_BOTH_CLEAN:
+                with self.subTest(login=login, text=text):
+                    self.assertFalse(self.ready([verdict(), CLAUDE, (login, text)]))
+
+    def test_the_stated_limit_small_letter_prose_is_not_read(self):
+        for text in self.PROSE:
+            with self.subTest(text=text):
+                self.assertTrue(self.ready([verdict(), CLAUDE, (ME, text)]))
+
+    def test_an_old_no_is_cleared_by_the_later_cleans(self):
+        for login in (ME, "someone-else"):
+            for text in self.OLD_NO:
+                with self.subTest(login=login, text=text):
+                    self.assertTrue(self.ready([(login, text), verdict(), CLAUDE]))
+
+    def test_only_the_same_grader_clears_an_old_no_whatever_head_it_names(self):
+        old = [(ME, "Seat evaluator verdict (Claude Opus), head %s: **NEEDS_WORK**\n\nGrading lane: w2\n" % H2),
+               (ME, "Claude: NEEDS_WORK at head %s" % H2), (ME, "Claude: NEEDS_WORK, the neon migration is missing"),
+               (ME, "VERDICT: NEEDS_WORK at %s (Claude read-only, standing grader)" % H2[:8])]
+        docs = {"files": [{"path": "README.md"}]}
+        for no in old:
+            with self.subTest(no=no[1][:50]):
+                self.assertFalse(self.ready([no, verdict()], **docs))  # Codex cannot clear Claude's no
+                self.assertTrue(self.ready([no, CLAUDE], **docs))
+                self.assertFalse(self.ready([no, CLAUDE, no], **docs))  # said again after the CLEAN
+
+    def test_a_grader_named_only_in_the_reason_is_not_the_grader(self):
+        for text in ("NEEDS_WORK: the neon migration is missing", "NEEDS_WORK\n\nThe Gemini adapter test is missing.",
+                     "FAIL: antigravity config is wrong"):
+            with self.subTest(text=text):
+                self.assertFalse(self.ready([(ME, text), verdict()]))  # nobody named: both must clear
+                self.assertTrue(self.ready([(ME, text), verdict(), CLAUDE]))
+        signed = (ME, "Neon review: NEEDS_WORK, Claude missed this")  # Neon signs in front of its word
+        self.assertFalse(self.ready([signed, verdict(), CLAUDE]))
+
+    def test_a_clean_that_names_the_old_no_as_past_clears_it(self):
+        form = "Seat evaluator re-verdict (Claude Opus), head %s: **CLEAN**\n\nGrading lane: w2\n%%s\n" % H
+        no = (ME, "Claude: NEEDS_WORK, parser drops rows")
+        for line in ("The earlier NEEDS_WORK is fixed.", "Previous verdict: NEEDS_WORK at %s, now fixed." % self.OLD7,
+                     "Earlier grade: NEEDS_WORK (fixed now).", "Failed: 0\nBlocked users page looks right.",
+                     "Last round: **NEEDS_WORK**. Both points are closed.", "The old FAIL is gone."):
+            with self.subTest(line=line):
+                self.assertTrue(self.ready([no, verdict(), (ME, form % line)]))
+        named = "Seat evaluator verdict (Claude, re-check after NEEDS_WORK at %s), head %s: **CLEAN**\n\nGrading lane: w2\n"
+        self.assertTrue(self.ready([no, verdict(), (ME, named % (H2[:8], H))]))
+
+    def test_a_clean_whose_text_still_says_no_clears_nothing(self):
+        form = "Seat evaluator re-verdict (Claude Opus), head %s: **CLEAN**\n\nGrading lane: w2\n%%s\n" % H
+        for line in ("NEEDS_WORK on second thought.", "Sorry, this is NOT CLEAN after all.", "This was CLEAN, now NEEDS_WORK.",
+                     "Previous verdict: NEEDS_WORK. This one: NEEDS_WORK too.", "After review: NEEDS_WORK",
+                     "The last check says NEEDS_WORK", "Verdict: FAIL"):
+            with self.subTest(line=line):
+                self.assertFalse(self.ready([verdict(), (ME, form % line)]))
+
+    def test_a_quoted_no_blocks_only_until_the_next_cleans(self):
+        quote = (ME, "> NEEDS_WORK: the parser drops rows\n\nFixed in %s." % H[:7])
+        self.assertTrue(self.ready([quote, verdict(), CLAUDE]))
+        self.assertFalse(self.ready([verdict(), CLAUDE, quote]))  # the safer read: see the PR text
+        self.assertTrue(self.ready([verdict(), CLAUDE, (ME, "Thanks.\n> Still NEEDS_WORK said the last review\n\nAll fixed.")]))
 
 
 class Checks(Base):

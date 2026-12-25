@@ -21,10 +21,12 @@ skips it, and every reason is printed.
                review asking for changes
   hold list    not in ~/.zao/ready-hold.txt. A missing file or a line that is not OWNER/REPO#N
                stops the whole merge, so a hold is never silently dropped
-  verdict      newest verdict is the exact form, CLEAN, at the full current head, no grader has given
-               any other word at that head. NEEDS_WORK, NOT CLEAN, FAIL, BLOCK or REJECTED blocks until a
-               newer CLEAN from the same grader, or from Codex and Claude when it names none. It is history
-               only when its verdict word names another head ("head <sha>: FAIL", "FAIL at <sha>")
+  verdict      newest verdict is the exact form, CLEAN, at the full current head, and no grader has given
+               any other word at that head. The capital token NEEDS_WORK or NOT CLEAN on any line of any
+               comment that is not a quote (>) is a no, and so is FAIL, BLOCK or REJECTED written as a verdict.
+               No wording and no number on its line makes a no history: it blocks until a later exact CLEAN
+               at the live head from the same grader, or from Codex and Claude when it names none. A no in
+               small-letter prose ("this is not clean yet") is not read
   independent  the PR names "Author lane:", the verdict names "Grading lane:", and they differ
   two grades   a code change needs CLEAN from Codex and from Claude; docs-only and tests-only (.md, docs/,
                *-test) need one, from Codex or from Claude, unless they touch auth, money, onchain or Respect
@@ -37,7 +39,8 @@ A real run is refused when it looks like an agent session, when there is no real
 typed after the question (keys waiting before it are thrown away). The agent check stops accidents, not
 intent: a session that clears its markers, fakes a terminal and leaves the process tree gets past it. Right
 before each merge the PR is read and judged again, so a moved head, a new hold or a new NEEDS_WORK stops it.
-A merge command that times out is reported as unknown in the TOTAL line and the batch stops there.
+A merge that times out, or that zao-merge itself calls MERGE STATE UNKNOWN, is counted as unknown in the
+TOTAL line, never as not merged, and the batch stops there.
 
 It cannot prove who wrote a comment: all lanes post from one GitHub account, so lane and checker
 names are what the comment says. A verdict that was never posted on the PR cannot be seen.
@@ -114,14 +117,14 @@ _NEG_LINE = re.compile(
     + _WHO + r"(?:[^\n:]{0,40}?(?::|\s-|\s(?:says?|said|still|is))|(?=\s+(?-i:[A-Z]{3})))\W*)?_*"
     r"(?:" + _NO + _JOINED + r"|" + _BAD_CAPS + _JOINED + r"(?!:\s*(?:0|none)\W*$)"
     r"|" + _BAD + _JOINED + r"(?!:\s*(?:0|none)\W*$)(?!\s+(?!" + _REASON + r")\w))", re.I)
-_HEX = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
-# A no is about another head only when it says so in words, right at its verdict word: "head <sha>: NEEDS_WORK",
-# "NEEDS_WORK at head <sha>" or "NEEDS_WORK at <sha>". Any other number on the line (a CI run, a date, another
-# commit, "the fix at <sha>") leaves the no standing.
-_SHA7 = r"[`*]*([0-9a-f]{7,40})\b"
+# The one rule that needs no reading of the words around it: the capital token, anywhere on a line.
+_TOKEN = re.compile(r"(?<![A-Za-z])(?:NEEDS[_ -]WORK|" + _NOT_CLEAN + r")(?![A-Za-z])")
 _NOWORD = r"(?:" + _NO + r"|" + _BAD + r")"
-_NAMED_HEAD = re.compile(r"\b(head\s+)" + _SHA7 + r"[`*)\]]*\s*[:,-]?\s*[*_`]*" + _NOWORD + r"\b"
-                         r"|\b" + _NOWORD + r"[*_`]*\s*[,:(-]?\s*(at\s+)?(head\s+)?" + _SHA7, re.I)
+_NO_AT = re.compile(r"\b" + _NOWORD + _JOINED, re.I)
+# Only inside an exact-form CLEAN: an earlier no it names as past ("Previous verdict: NEEDS_WORK at <sha>, now
+# fixed", "The earlier NEEDS_WORK is fixed", "re-check after NEEDS_WORK"). The past word must sit right at the no.
+_PAST_NO = re.compile(r"\b(?:(?:earlier|previous|prior|old|older|former|last)\s+(?:(?:verdict|grade|re-?grade|review|"
+                      r"result|round|call|one)\b\W{0,4})?|after\s+)[*_`]*" + _NOWORD + r"\b", re.I)
 # The model is the first word in the verdict's parenthesis (laws.md, two grades).
 _FIRST_WORD = re.compile(r"^Seat evaluator (?:re-)?verdict \(\W*([A-Za-z]+)")
 _GRADERS = {"codex": "codex", "claude": "claude", "sonnet": "claude", "opus": "claude", "haiku": "claude"}
@@ -248,22 +251,32 @@ def models_in(text):
     return {name for name, rx in _MODELS if rx.search(text)}
 
 
-def who_said_no(line, body):
-    """The models whose newer CLEAN clears a no that names no head: those its line, the comment's first line or its
-    "Grading lane:" line name, else those named anywhere in it. When nobody is named, it may be either
+def who_said_no(lines, body):
+    """The models whose later CLEAN clears a no: those named in front of its no word, on the comment's first
+    line or on its "Grading lane:" line. A model named only after the no word is part of the reason ("the neon
+    migration is missing"), so there only Codex and Claude count. When nobody is named it may be either
     standing grader, so both must clear it."""
-    signed = [ln for ln in body.splitlines() if "grading lane" in ln.lower()]
-    return models_in("\n".join([line, first_line(body)] + signed)) or models_in(body) or {"codex", "claude"}
+    front, back = [ln for ln in body.splitlines() if "grading lane" in ln.lower()], []
+    for ln in lines:
+        m = _NO_AT.search(ln)
+        front.append(ln[:m.start()] if m else ln)
+        back.append(ln[m.end():] if m else "")
+    if first_line(body) not in lines:
+        front.append(first_line(body))
+    return models_in("\n".join(front)) or models_in("\n".join(back)) & {"codex", "claude"} or {"codex", "claude"}
 
 
-def names_a_head(line):
-    """True when a no's line names the head it is about in words. After a bare "at" the sha needs a letter and
-    a digit, so "at 20261224" (a date) is not a head. When unsure this is False, and the no blocks."""
-    for m in _NAMED_HEAD.finditer(line):
-        sha = m.group(5) or ""
-        if m.group(1) or m.group(4) or (m.group(3) and re.search(r"[a-f]", sha, re.I) and re.search(r"\d", sha)):
-            return True
-    return False
+def no_lines(body, clean_form=False):
+    """Every line of a comment that says no: the capital token on a line that is not a quote, a no in the first
+    line, or a line that is a no by its form. In an exact-form CLEAN an earlier no named as past is not one."""
+    first, found = first_line(body), []
+    for raw in body.splitlines():
+        ln = _PAST_NO.sub("", raw) if clean_form else raw
+        text = ln.strip()
+        if (_NEG_LINE.match(ln) or (not clean_form and text == first and _NEG.search(text))
+                or (not text.startswith(">") and _TOKEN.search(text))):
+            found.append(raw.strip())
+    return found
 
 
 def clean_from(gate, head, login, body, author):
@@ -279,33 +292,25 @@ def clean_from(gate, head, login, body, author):
 
 
 def needs_work_at(gate, head, comments, author=None):
-    """The line of any comment that says no at this head, in any form and from anyone, or that is a verdict
-    naming this head with any other word than CLEAN (FAIL, BLOCK, unknown). Any other no blocks until the
-    same grader posts a newer CLEAN, unless its line names another head in words at its verdict word.
-    A loose read is safe here: it can only block."""
-    unnamed = []  # [line, the models that still have to clear it]
+    """The line of a comment that still says no. A verdict naming this head with any other word than CLEAN
+    (NEEDS_WORK, FAIL, BLOCK, unknown) blocks for as long as the head stands. Every other no, from anyone and
+    whatever head, number or reason its line names, blocks until the same grader posts a later exact CLEAN at
+    this head: the order of the comments decides, never the words around the no. A loose read is safe here:
+    it can only block."""
+    standing = []  # [line, the models that still have to clear it]
     for _login, body in comments:
         body = body or ""
         word, sha, bare = verdict_line(body)
         if word and word != "CLEAN" and head.startswith(sha):
             return bare
-        m = gate.VERDICT_LINE.match(body.lstrip()[:400])
-        if m and _CLEAN.match(first_line(body)) and not any(_NEG_LINE.match(ln) for ln in body.splitlines()):
-            # a CLEAN re-verdict may name the earlier NEEDS_WORK
+        clean = bool(gate.VERDICT_LINE.match(body.lstrip()[:400]) and _CLEAN.match(first_line(body)))
+        lines = no_lines(body, clean)
+        if clean and not lines:
             model = clean_from(gate, head, _login, body, author)
-            unnamed = [(ln, left - {model}) for ln, left in unnamed if left - {model}]
-            continue
-        line = first_line(body)
-        if not _NEG.search(line):
-            line = next((ln.strip() for ln in body.splitlines() if _NEG_LINE.match(ln)), None)
-        if not line:
-            continue
-        shas = _HEX.findall(line)
-        if any(head.startswith(h.lower()) for h in shas or _HEX.findall(body)):
-            return line
-        if not names_a_head(line):  # a run number, a date or another commit on the line is not a head
-            unnamed.append((line, who_said_no(line, body)))
-    return unnamed[-1][0] if unnamed else None
+            standing = [(ln, left - {model}) for ln, left in standing if left - {model}]
+        elif lines:
+            standing.append((lines[0], who_said_no(lines, body)))
+    return standing[-1][0] if standing else None
 
 
 def held_by_comment(head, comments):
@@ -638,9 +643,11 @@ def merge(args, deps=None):
     entries = [{"repo": r["repo"], "number": r["number"], "head": r["head"], "extra_args": []} for r in passed]
     res = go.run_batch(entries, execute=True, skip_failed=True, max_workers=5, runner=guarded, on_progress=say)
     done = sum(1 for m in res["merged"] if m.get("merged"))
-    unknown = ["%s#%d" % (m["repo"], m["number"]) for m in res["merged"] if m.get("state") == "UNKNOWN"]
-    say("TOTAL: %d merged, %d not merged, %d skipped.%s" % (done, len(passed) - done, len(skipped), "".join(
-        " UNKNOWN: the merge of %s timed out, so look at it on GitHub. The batch stopped there." % u for u in unknown)))
+    unknown = [m for m in res["merged"] if m.get("state") == "UNKNOWN"]
+    untried = max(0, sum(1 for p in res["preflight"] if p["status"] == "PASS") - len(res["merged"]))
+    say("TOTAL: %d merged, %d not merged, %d unknown, %d not tried, %d skipped.%s"
+        % (done, len(passed) - done - len(unknown) - untried, len(unknown), untried, len(skipped), "".join(
+            " UNKNOWN: %s#%d, %s. Look at it on GitHub." % (m["repo"], m["number"], m["error"]) for m in unknown)))
     return 0 if res["exit_code"] == 0 and done == len(passed) else 1
 
 

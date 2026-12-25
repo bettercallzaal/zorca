@@ -163,6 +163,59 @@ class ZaoMergeGoTests(unittest.TestCase):
         self.assertIn("=== Done: 1/3 merged", "\n".join(said))
         self.assertIn("MERGE-UNKNOWN  o/r#2", zmg.format_report(res, True))
 
+    def test_zao_merge_saying_merge_state_unknown_is_unknown_not_failed_and_stops_the_batch(self):
+        merges = []
+
+        def fake_runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                merges.append(cmd[2])
+                if cmd[2] == "2":  # more than 300 characters in front, so a cut error text would lose the line
+                    return 3, "merging\n" + "x" * 400 + "\nMERGE STATE UNKNOWN: gh pr merge timed out after 120s", ""
+                return 0, "merged", ""
+            if "--verify-main-only" in cmd:
+                return 0, "MAIN-GREEN: main at %s" % M1[:8], ""
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return 0, json.dumps({"state": "OPEN", "mergedAt": None, "mergeCommit": None}), ""
+            return 1, "", ""
+
+        said = []
+        res = zmg.run_batch(
+            [{"repo": "o/r", "number": n, "head": H1, "extra_args": []} for n in (1, 2, 3)],
+            execute=True,
+            skip_failed=True,
+            runner=fake_runner,
+            meta_fn=lambda r, n, runner=None: (M1, ""),
+            on_progress=said.append,
+            retry_delay=0,
+        )
+        self.assertEqual(merges, ["1", "2"])  # 3 is never tried
+        self.assertEqual([(m["number"], m["merged"], m.get("state")) for m in res["merged"]],
+                         [(1, True, None), (2, False, "UNKNOWN")])
+        self.assertEqual(res["exit_code"], 1)
+        self.assertIn("MERGE-UNKNOWN  o/r#2", "\n".join(said))
+        self.assertNotIn("MERGE-FAILED", "\n".join(said) + zmg.format_report(res, True))
+        self.assertIn("MERGE-UNKNOWN  o/r#2", zmg.format_report(res, True))
+
+    def test_merge_state_unknown_but_github_merged_at_the_pinned_head_counts_as_merged(self):
+        def fake_runner(cmd, timeout=180):
+            if "--dry-run" in cmd:
+                return 0, "DRY RUN: every pre-merge gate passed", ""
+            if "--no-wait-main" in cmd:
+                return 3, "", "MERGE STATE UNKNOWN: gh pr merge timed out after 120s"
+            if "--verify-main-only" in cmd:
+                return 0, "MAIN-GREEN: main at %s" % M1[:8], ""
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return 0, json.dumps({"state": "MERGED", "mergedAt": "2026-12-24T00:00:00Z", "headRefOid": H1,
+                                      "mergeCommit": {"oid": M1}}), ""
+            return 1, "", ""
+
+        res = zmg.run_batch([{"repo": "o/r", "number": 1, "head": H1, "extra_args": []}], execute=True, runner=fake_runner,
+                            meta_fn=lambda r, n, runner=None: (M1, ""), retry_delay=0)
+        self.assertEqual([(m["merged"], m.get("state")) for m in res["merged"]], [(True, None)])
+        self.assertEqual(res["exit_code"], 1)
+
     def test_nonzero_zao_merge_and_github_open_stays_merge_failed(self):
         def fake_runner(cmd, timeout=180):
             if "--dry-run" in cmd:
