@@ -1014,6 +1014,113 @@ class Round5(Base):
             self.assertIn(words, ZM.__doc__)
 
 
+class Round6(Base):
+    """The Dec 24 read of 6b4150ac: whose no it is, a timeout after a merge, and what the lines say."""
+    CODE, ready, out = Round3.CODE, Round3.ready, Round5.out
+    QUOTED = ("Second look at this head.\n\n> Seat evaluator verdict (Codex, fresh context), head %s: **CLEAN**\n>\n"
+              "> Grading lane: codex-w1\n\nI do not agree. NEEDS_WORK: the parser drops rows." % H)
+    SENTENCE = "NEEDS_WORK: the parser drops rows.\n\nThe Codex grading lane has not looked yet."
+    OTHER_MODEL = "NEEDS_WORK: the parser drops rows.\n\nGrading lane: review-2 (second look after Codex)"
+    QUOTED_FIRST = ("> Seat evaluator verdict (Codex, fresh context), head %s: **CLEAN**\n\n"
+                    "I do not agree. NEEDS_WORK: the parser drops rows." % H)
+
+    def owed_by_both(self, text):
+        """Claude's no, with a Codex name near it, is not cleared by Codex posting its CLEAN again."""
+        no = (ME, text)
+        comments = [CLAUDE, verdict(), no, verdict()]
+        self.assertFalse(self.ready(comments))
+        self.assertIn(STANDS + "Claude: ", self.out(comments))
+        self.assertFalse(self.ready([no, verdict()], files=[{"path": "README.md"}]))  # the docs PR: one Codex CLEAN
+        self.assertEqual(ZM.who_said_no(text), {"codex", "claude"})
+        self.assertTrue(self.ready(comments + [CLAUDE]))
+
+    def test_a_quoted_grading_lane_line_does_not_hand_the_no_to_that_grader(self):
+        self.owed_by_both(self.QUOTED)
+
+    def test_a_sentence_about_a_grading_lane_does_not_hand_the_no_to_that_grader(self):
+        self.owed_by_both(self.SENTENCE)
+
+    def test_a_lane_line_that_only_names_the_other_model_after_the_lane_name_does_not_hand_the_no_over(self):
+        self.owed_by_both(self.OTHER_MODEL)
+
+    def test_a_quoted_verdict_as_the_first_line_does_not_hand_the_no_to_that_grader(self):
+        self.owed_by_both(self.QUOTED_FIRST)
+
+    def test_control_a_no_signed_by_its_own_lane_line_is_still_that_graders(self):
+        self.assertEqual(ZM.who_said_no("NEEDS_WORK\n\nGrading lane: codex-w1"), {"codex"})
+        self.assertEqual(ZM.who_said_no("NEEDS_WORK\n\nGrading lane: mac-codex-grader\n"), {"codex"})
+        self.assertEqual(ZM.who_said_no(verdict("NEEDS_WORK", head=H2, who="Claude Opus", lane="w2")[1]), {"claude"})
+
+    def test_a_mac_clean_is_named_only_by_its_first_line_or_a_line_that_starts_with_grading_lane(self):
+        bare = "VERDICT: CLEAN at %s" % H[:8]
+        for tail in ("> Grading lane: mac-codex-grader", "The Codex grading lane agrees.",
+                     "Grading lane: review-2 (second look after Codex)"):
+            with self.subTest(tail=tail):
+                self.assertIsNotNone(ZM.needs_work_at(GATE, H, [Round5.MAC_NO, (ME, bare + "\n\n" + tail)]))
+        self.assertIsNone(ZM.needs_work_at(GATE, H, [Round5.MAC_NO, (ME, bare + "\n\nGrading lane: mac-codex-grader")]))
+
+    def test_a_timeout_after_a_merge_ends_in_a_total_line_not_a_traceback(self):
+        class Hangs(Runner):  # the read after PR 2's merge never answers
+            def __call__(self, cmd, timeout=360):
+                if cmd[:4] == ["gh", "pr", "view", "2"] and "mergeCommit,body" in cmd:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                return super().__call__(cmd, timeout)
+
+        rc, out = self.zm(FakeGitHub([pr(), pr(number=2), pr(number=3)]), runner=Hangs())
+        self.assertEqual(rc, 1, out)
+        self.assertEqual([c[2] for c in self.runner.merges()], ["1", "2"], out)
+        total = [ln for ln in out.splitlines() if ln.startswith("TOTAL:")]
+        self.assertEqual(len(total), 1, out)
+        self.assertIn("TIMED OUT", total[0])
+        self.assertIn("Merged: o/r#1, o/r#2. Not tried: o/r#3.", total[0])
+        self.assertIn("Main was not checked to the end, so main is not known to be green", total[0])
+        self.assertNotIn("MAIN-GREEN", out)
+
+    def test_a_pr_merged_by_another_hand_after_the_y_is_named_in_the_total_line(self):
+        class Gone(Runner):  # PR 2 passes the check before the question and is already merged at the one after it
+            def __call__(self, cmd, timeout=360):
+                if cmd[0] == "zao-merge" and cmd[2] == "2" and "--dry-run" in cmd:
+                    self.calls.append(list(cmd))
+                    if sum(1 for c in self.calls if c[0] == "zao-merge" and c[2] == "2") > 1:
+                        return 0, "ALREADY MERGED: o/r#2", ""
+                return super().__call__(cmd, timeout)
+
+        rc, out = self.zm(FakeGitHub([pr(), pr(number=2)]), runner=Gone())
+        self.assertEqual(rc, 1, out)
+        self.assertEqual([c[2] for c in self.runner.merges()], ["1"], out)
+        self.assertIn("TOTAL: 1 merged, 1 not merged, 0 unknown, 0 not tried, 0 skipped. ALREADY_MERGED, by another hand "
+                      "after your y, not by this run (counted under not merged): o/r#2.", out)
+
+    def test_the_skip_line_for_a_no_shows_which_login_wrote_it(self):
+        for login in (ME, "a-stranger"):
+            with self.subTest(login=login):
+                out = self.out([verdict(), CLAUDE, (login, "NEEDS_WORK: the parser drops rows")])
+                self.assertIn(STANDS + "Claude and Codex: NEEDS_WORK: the parser drops rows (written by %s)" % login, out)
+                out = self.out([verdict(), CLAUDE, (login, verdict("NEEDS_WORK")[1])])
+                self.assertRegex(out, r"NEEDS_WORK at this head: Seat evaluator verdict [^\n]* \(written by %s\)" % login)
+        out = self.zm(FakeGitHub([pr(reviews=[{"author": {"login": "a-stranger"}, "body": "NEEDS_WORK here",
+                                               "submittedAt": "2026-12-24T10:00:00Z"}])]), "--dry-run")[1]
+        self.assertIn("review: NEEDS_WORK here (written by a-stranger)", out)
+
+    def test_the_off_form_line_after_a_mac_clean_says_what_frees_the_pr(self):
+        for mac in Round5.MAC_CLEANS:
+            with self.subTest(mac=mac[1][:40]):
+                out = self.out([verdict(), CLAUDE, Round5.MAC_NO, mac])
+                self.assertIn("OFF-FORM", out)
+                self.assertIn("a seat grader posting its CLEAN again at this head", out)
+                self.assertTrue(self.ready([verdict(), CLAUDE, Round5.MAC_NO, mac, verdict()]))
+        out = self.out([verdict(), CLAUDE, (ME, "Seat verdict at %s: CLEAN" % H)])  # another off-form comment
+        self.assertNotIn("a seat grader posting", out)
+
+    def test_help_states_the_two_limits(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            ZM.main(["--help"])
+        text = " ".join(out.getvalue().split())
+        self.assertIn("An inline code comment (a comment on a line of the diff) is not read", text)
+        self.assertIn("A Fable CLEAN clears a Claude no and is not a grade", text)
+
+
 class Checks(Base):
     def test_anything_not_passed(self):
         for rows, reason in (([check(), check("lint", "FAILURE")], "lint failure"),
