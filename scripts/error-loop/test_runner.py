@@ -752,19 +752,23 @@ class Sql(unittest.TestCase):
                     seen = bool(bare.search(text)) or bool(reader.NOTION_ID.search(text))
                     self.assertEqual(self.t2(text), 0 if seen else 1, repr(text))
 
-    def test_t2_can_fail_when_it_should_pass_and_never_the_other_way(self):
+    def test_t2_where_it_differs_from_the_link_reader(self):
         reader = load_done_proof_check()
         bare = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", re.ASCII)
         # What SQL shows of a mention or a named link is its words only: counted, though the rows read saw a link.
         for words in ("Proof: the made-up page", "see made-up laws.md on main"):
             self.assertEqual(self.t2(words), 1)
-        # Whatever the query clears, the link reader clears too.
+        # A page id written out and a web address: the query and the link reader both clear these.
         for text in ("page 0123456789abcdef0123456789abcdef", "01234567-89ab-cdef-0123-456789abcdef", "at https://made-up.example/x"):
             self.assertEqual(self.t2(text), 0)
             self.assertTrue(reader.links_in(text) or bare.search(text))
         # A file name Notion links by itself is no proof for the reader. SQL shows its words only, so it is counted.
         self.assertEqual(reader.links_in("[NOTES.md](http://NOTES.md)"), [])
         self.assertEqual(self.t2("NOTES.md"), 1)
+        # The known gap: the query clears these, though none of them is a proof link.
+        self.assertEqual(self.t2("done ://"), 0)
+        self.assertEqual(self.t2("ftp://made-up.example/x"), 0)
+        self.assertEqual(self.t2("md5 d41d8cd98f00b204e9800998ecf8427e"), 0)
 
     def t5(self, result):
         return self.ask("T5", [self.open_row(1, result, status="Needs check", urgent="__NO__")])[0]
