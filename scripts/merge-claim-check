@@ -8,7 +8,8 @@ logged basic check done by hand (158 titles on Dec 14): "PR N merged" written
 before it merged, merged at a different head than the graded one, or never
 merged at all. Round 1 (done-proof-check, zorca PR 68) showed that most Done
 proofs are GitHub links; this reads the ones that claim a merge and asks GitHub.
-Its row reader and fail-closed rules are copied from done-proof-check.
+Its row reader is done-proof-check's own load_rows, loaded from the file beside
+this one, so the two tools read rows by one rule. Keep both files in one folder.
 
 INPUT. Every page of a ROWS-MODE Agent orders query ({"results": [...],
 "has_more", "next_cursor"}), in order. Page 1 has no start_cursor; every later
@@ -53,12 +54,16 @@ ROW VERDICT. The worst of its claims, in the order NOT-MERGED, BRANCH-MISMATCH,
 SHA-MISMATCH, AMBIGUOUS, UNKNOWN, CONFIRMED. A row with no merge claim is NO-CLAIM and is not flagged.
 
 EXIT. 0 every claim CONFIRMED (or no claims). 1 at least one claim is NOT-MERGED,
-BRANCH-MISMATCH, SHA-MISMATCH, AMBIGUOUS or UNKNOWN. 2 could not run: bad input, no rows, a partial row set.
+BRANCH-MISMATCH, SHA-MISMATCH, AMBIGUOUS or UNKNOWN. 2 could not run: bad input, no rows, a partial row set,
+or done-proof-check (the row reader) missing or unloadable.
 Report only: it changes no row and posts nothing.
 """
 import argparse
 import concurrent.futures
+import importlib.machinery
+import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -235,63 +240,24 @@ def judge(sha, state, branch=None):
     return "CONFIRMED"
 
 
-PAGE_HINT = "pass every page of the query, in order, ending with the page that has no next_cursor"
+def _row_reader():
+    """done-proof-check's load_rows, from the file beside this one. If it cannot be
+    loaded for any reason that is a ValueError, so the run exits 2 and reads no row."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "done-proof-check")
+    try:
+        loader = importlib.machinery.SourceFileLoader("done_proof_check", path)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("done_proof_check", loader))
+        loader.exec_module(mod)
+        return mod.load_rows
+    except Exception as e:
+        raise ValueError(f"the row reader {path} could not be loaded: {e.__class__.__name__}: {e}") from e
 
 
 def load_rows(pages):
-    """Rows from one or more query pages, checked before anything is read (copied from
-    done-proof-check). Refuses a partial, out-of-order or overlapping page set and any
-    malformed row (ValueError)."""
-    if not pages:
-        raise ValueError("no pages")
-    rows, keys, cursors, prev = [], set(), set(), None
-    last = len(pages) - 1
-    for i, data in enumerate(pages):
-        if isinstance(data, list):
-            if last:
-                raise ValueError("a bare list of rows can only be the one page")
-            part, more, cur, start = data, False, None, None
-        elif isinstance(data, dict):
-            part = data.get("results")
-            more, cur, start = data.get("has_more"), data.get("next_cursor"), data.get("start_cursor")
-        else:
-            raise ValueError(f"page {i + 1} is not a JSON object")
-        if not isinstance(part, list):
-            raise ValueError(f"page {i + 1} has no 'results' list")
-        if i < last:
-            if more is not True or not isinstance(cur, str) or not cur:
-                raise ValueError(f"partial input: page {i + 1} of {len(pages)} does not say has_more "
-                                 f"with a next_cursor; {PAGE_HINT}")
-            if cur in cursors:
-                raise ValueError(f"partial input: page {i + 1} repeats cursor {cur!r}; {PAGE_HINT}")
-            cursors.add(cur)
-        elif more or cur:
-            raise ValueError(f"partial input: the last page says has_more or next_cursor; {PAGE_HINT}")
-        if i == 0 and start is not None:
-            raise ValueError(f"partial input: page 1 starts at {start!r}, so the first page is missing; {PAGE_HINT}")
-        if i > 0 and not isinstance(start, str):
-            raise ValueError(f"partial input: page {i + 1} has no start_cursor, so it cannot be shown to follow "
-                             f"page {i}; save each later page with the start_cursor it was asked with")
-        if start is not None and start != prev:
-            raise ValueError(f"partial input: page {i + 1} starts at {start!r}, "
-                             f"but the page before it stopped at {prev!r}; {PAGE_HINT}")
-        prev = cur
-        for j, r in enumerate(part):
-            where = f"page {i + 1} row {j + 1}"
-            if not isinstance(r, dict):
-                raise ValueError(f"{where} is not a row object")
-            if r.get("Result") is not None and not isinstance(r.get("Result"), str):
-                raise ValueError(f"{where}: Result is not text")
-            key = r.get("Order ID")
-            key = r.get("url") if key in (None, "") else key
-            if key in (None, "") or isinstance(key, (dict, list)):
-                raise ValueError(f"{where} has no Order ID or url")
-            key = str(key)
-            if key in keys:
-                raise ValueError(f"{where}: row {key} appears twice, so the pages overlap or repeat")
-            keys.add(key)
-            rows.append(r)
-    return rows
+    """Rows from one or more query pages, checked before anything is read. This is
+    done-proof-check's reader, not a copy: it refuses a partial, out-of-order or
+    overlapping page set and any malformed row (ValueError)."""
+    return _row_reader()(pages)
 
 
 def check(rows, reader=None, workers=4, timeout=30):

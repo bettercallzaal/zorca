@@ -8,7 +8,9 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
@@ -402,6 +404,37 @@ class Main(unittest.TestCase):
     def test_empty_and_bad_input(self):
         self.assertEqual(self.run_main([{"results": []}], {})[0], 2)
         self.assertEqual(self.run_main(["not json"], {})[0], 2)
+
+    def test_row_reader_is_done_proof_checks_own(self):
+        # One reader for both tools: the function that runs lives in done-proof-check.
+        reader = mcc._row_reader()
+        self.assertEqual(os.path.basename(reader.__code__.co_filename), "done-proof-check")
+        with open(os.path.join(HERE, "merge-claim-check"), encoding="utf-8") as fh:
+            self.assertFalse("appears twice" in fh.read())  # no second copy of the rules
+
+    def test_missing_row_reader_exits_2_and_reads_no_row(self):
+        # merge-claim-check alone in a folder cannot read rows: exit 2, never a pass.
+        with tempfile.TemporaryDirectory() as d:
+            alone = os.path.join(d, "merge-claim-check")
+            shutil.copy(os.path.join(HERE, "merge-claim-check"), alone)
+            loader = importlib.machinery.SourceFileLoader("mcc_alone", alone)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("mcc_alone", loader))
+            sys.dont_write_bytecode, before = True, sys.dont_write_bytecode
+            try:
+                loader.exec_module(mod)
+            finally:
+                sys.dont_write_bytecode = before
+            page = os.path.join(d, "page.json")
+            with open(page, "w", encoding="utf-8") as fh:
+                json.dump({"results": [{"Order ID": "1", "Result": f"{PR} merged"}], "has_more": False}, fh)
+            subprocess.run = gh_says({"o/r#68": MERGED_OK})
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = mod.main([page])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("row reader", err.getvalue())
+        self.assertIn("could not be loaded", err.getvalue())
 
 
 if __name__ == "__main__":
