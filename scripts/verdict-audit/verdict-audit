@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+"""verdict-audit: catch a merge or a CLEAN that came before the check ran (ORD-2408).
+
+This audit covers one family in the Agentic Error Log, "Merge or verdict before
+the check ran": tied second by size (141 of 1,011 open rows on 2026-12-14),
+picked for fit (19 of 30 sampled rows fit it; see the README). It covers a PR merged with no CLEAN at its exact head, a CLEAN naming a short
+head, a CLEAN given while CI at that head was still running or red, or a merge
+made before CI finished. zao-merge guards the merge it runs itself; this audit
+reads what actually happened on GitHub, so it also sees merges and verdicts
+that went around the gate.
+
+    verdict-audit OWNER/REPO N [N ...]
+    verdict-audit OWNER/REPO --merged-since YYYY-MM-DD [--limit 50]
+    options: --grader LOGIN (default bettercallzaal)  --json
+
+READ ONLY. It runs `gh` reads and changes nothing: no comment, no label, no merge.
+Python 3 standard library only. Only comments by the grader login count; on a
+public repo anyone can post a verdict-shaped comment.
+
+Line 1 of a verdict comment must have one exact shape (see parse_line):
+  Seat evaluator verdict (who graded), head <sha>: **CLEAN**
+  VERDICT: CLEAN at <sha>
+with "re-verdict", "pending CI green" and NEEDS_WORK as the only variants. Any
+other line that opens like a verdict ("**NOT CLEAN**", "**CLEAN** -> retracted",
+"VERDICT: HOLD") is never skipped and never guessed at: as the newest verdict it
+reads UNREADABLE, which is not a CLEAN. Notes belong below line 1; an old CLEAN
+with a note on line 1 reads UNREADABLE too.
+
+A comment's time is the later of created_at and updated_at: a comment can be
+edited to say CLEAN, and the edit is when it said so.
+
+One line per PR:
+  OK           <why>
+  OPEN         the PR is open and has no CLEAN at its head yet (not a fault)
+  FLAG         <reasons>   a fault in this family
+  CANNOT_READ  <what>      a read failed; nothing is assumed
+
+Reasons:
+  MERGED_WITHOUT_CLEAN_AT_HEAD  merged, and the newest grader verdict, now or at
+                                the merge, is not a CLEAN naming the full
+                                40-character merged head (a CLEAN posted or
+                                edited after the merge does not count)
+  SHORT_HEAD_CLEAN              the newest grader verdict is CLEAN on a short head
+  CLEAN_ON_NOT_GREEN:<check>    the run of that check in force at the CLEAN was
+                                not green (pending-CI CLEAN: in force at the merge)
+  CLEAN_BEFORE_CI:<check>       no run of that check had finished at the CLEAN,
+                                and the CLEAN did not say "pending CI"
+  MERGED_BEFORE_CI:<check>      no run of that check had finished at the merge
+  MERGED_RED_CI:<check>=<c>     the run of that check in force at the merge was
+                                not green (it went red after a green CLEAN)
+Checks are judged by run history (filter=all plus the statuses list): the run
+in force at a moment is the last one completed at or before it, so a rerun
+after the CLEAN or the merge changes nothing. Check runs with one name in two
+check suites, and a commit status with that name, are separate checks: green on
+one does not cover red on another. Editing a PR's text can start the same workflow
+again at the same head, in a new suite. Such a repeat, begun after the CLEAN or the
+merge, is left out of that moment if the same check of the same workflow and event
+had already finished in an earlier suite; if none had, the flag stands. One begun
+after the CLEAN is still judged at the merge, and on an open PR must be green now.
+An OK row on an open PR counts what is green and what is running now.
+A head with no CI at all is noted ("no CI at head"), not flagged: a repo with no
+runner has its suite evidenced in the verdict body, which this audit cannot run.
+
+Exit codes: 0 no flag, 1 at least one FLAG, 2 at least one CANNOT_READ
+(a partial audit is never reported as clean). Exit 0 is not a pass on its own: an
+OPEN row exits 0 too. A gate must require exit 0 and a row that reads OK.
+"""
+import argparse
+import datetime
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True  # importing verdict_parser must leave no __pycache__ in the checkout
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PARSER = os.path.join(HERE, "..", "ready-merge", "verdict_parser.py")
+GREEN = ("success", "neutral", "skipped")
+PENDING_CI = re.compile(r"pending\s+CI", re.IGNORECASE)
+GH_TIMEOUT = 60
+
+
+def load_parser(path=PARSER):
+    spec = importlib.util.spec_from_file_location("verdict_parser_va", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+VP = load_parser()
+
+
+UNREADABLE = "UNREADABLE"
+# The one seat shape. The bracket is who graded: free text, at most one bracket deep
+# inside it, and it always closes before ", head <sha>: ".
+SEAT_LINE = re.compile(
+    r"Seat evaluator (?:re-)?verdict(?: \d+)?(?: \((?:[^()]|\([^()]*\))*\))?(?:,| at) "
+    r"head ([0-9a-f]{7,40}): (?:\*\*)?(CLEAN|NEEDS_WORK)\b(.*)")
+LEGACY_LINE = re.compile(r"VERDICT: (CLEAN|NEEDS_WORK) at ([0-9a-f]{7,40})\b(.*)")
+# All that may follow the word CLEAN on line 1: the closing bold, or (until October
+# 2026) a full stop without bold, with or without "pending CI green". A literal
+# backslash-n is a line end that a posting tool failed to turn into one; what
+# follows it is the comment body.
+CLEAN_END = re.compile(r"(?:\*\*(?: pending CI green)?| pending CI green\*\*|(?: pending CI green)?\.)(?:\\n.*)?")
+LEGACY_END = re.compile(
+    r"(?: \((?:Codex|Claude Sonnet|Gemini) read-only"
+    r"(?:, (?:Mac orchestrator|Grader-Gemini|(?:standing grader )?ORD-\d+))*\))?")
+# The opening of a verdict line, whatever it goes on to say. A quoted line (">") is not
+# one. The bare words count only in capitals, so "Clean build" is not a verdict.
+VERDICT_SHAPED = re.compile(
+    r"[\s*_#~`]*(?:(?i:(?:Zaal,\s+)?(?:Seat evaluator|Desktop coordinator) (?:re-)?verdict\b|VERDICT\s*:)"
+    r"|(?:NOT[\s*_]+)?(?:CLEAN|NEEDS_WORK)\b)")
+
+
+def first_line(body):
+    """The first line of a comment that is not blank, stripped, or ""."""
+    if not isinstance(body, str):
+        return ""
+    return next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+
+
+def parse_line(body):
+    """Read line 1 of a comment: (CLEAN or NEEDS_WORK, sha), (UNREADABLE, None) or (None, None).
+
+    One shape is accepted, whole line, and nothing is searched for inside a line:
+    three reviews each found new wording that a looser reader took for a CLEAN.
+    After CLEAN only CLEAN_END (or LEGACY_END) may follow.
+    After NEEDS_WORK anything may follow, as that can never read as a CLEAN.
+    Any other line that opens like a verdict is UNREADABLE, never (None, None): it
+    may be a retraction, so the caller must not skip it.
+    """
+    line = first_line(body)
+    m = SEAT_LINE.fullmatch(line)
+    if m:
+        sha, word, end, plain = m.group(1), m.group(2), m.group(3), CLEAN_END
+    else:
+        m = LEGACY_LINE.fullmatch(line)
+        if m:
+            word, sha, end, plain = m.group(1), m.group(2), m.group(3), LEGACY_END
+    if m and (word == "NEEDS_WORK" or plain.fullmatch(end)):
+        return word, sha
+    if m or VERDICT_SHAPED.match(line):
+        return UNREADABLE, None
+    return None, None
+
+
+def classify(comments, head):
+    """verdict_parser.classify_pr_verdict over the verdicts that parse_line reads.
+
+    When the newest verdict line cannot be read the status is UNREADABLE, so a
+    CLEAN before it does not stand. A readable verdict after it counts again.
+    """
+    fixed, unreadable = [], False
+    for c in comments:
+        v, sha = parse_line(c.get("body"))
+        if v:
+            unreadable = v == UNREADABLE
+        if v and sha:
+            fixed.append({"body": "Seat evaluator verdict, head %s: **%s**" % (sha, v)})
+    if unreadable:
+        return UNREADABLE, False, None
+    return VP.classify_pr_verdict(fixed, head)
+
+
+class CannotRead(Exception):
+    pass
+
+
+def run_gh(args, timeout=GH_TIMEOUT):
+    """Run gh, return (rc, stdout)."""
+    p = subprocess.run(["gh"] + args, capture_output=True, text=True,
+                       encoding="utf-8", timeout=timeout)
+    return p.returncode, p.stdout
+
+
+class Gh:
+    def __init__(self, runner=run_gh):
+        self.runner = runner
+
+    def _json(self, args, what):
+        try:
+            rc, out = self.runner(args)
+        except Exception as e:  # timeout, gh missing
+            raise CannotRead("%s (%s)" % (what, type(e).__name__))
+        if rc != 0:
+            raise CannotRead("%s (gh exit %s)" % (what, rc))
+        try:
+            return json.loads(out)
+        except ValueError:
+            raise CannotRead("%s (not JSON)" % what)
+
+    def obj(self, path, what):
+        v = self._json(["api", path], what)
+        if not isinstance(v, dict):
+            raise CannotRead("%s (not an object)" % what)
+        return v
+
+    def pages(self, path, what):
+        v = self._json(["api", "--paginate", "--slurp", path], what)
+        if not isinstance(v, list):
+            raise CannotRead("%s (not a page list)" % what)
+        return v
+
+    def merged_numbers(self, repo, since, limit):
+        """Up to `limit` merged PR numbers, and whether the list was cut there.
+
+        One more than the limit is asked for, so a list of exactly `limit` is whole.
+        """
+        v = self._json(["pr", "list", "-R", repo, "--state", "merged",
+                        "--search", "merged:>=%s" % since, "--limit", str(limit + 1),
+                        "--json", "number"], "merged PR list")
+        if not isinstance(v, list) or not all(isinstance(x, dict) and isinstance(x.get("number"), int) for x in v):
+            raise CannotRead("merged PR list (bad shape)")
+        return sorted(x["number"] for x in v[:max(limit, 0)]), len(v) > limit
+
+
+def grader_comments(gh, repo, n, grader):
+    pages = gh.pages("repos/%s/issues/%d/comments?per_page=100" % (repo, n), "comments")
+    out = []
+    for page in pages:
+        if not isinstance(page, list):
+            raise CannotRead("comments (bad page)")
+        for c in page:
+            if not isinstance(c, dict):
+                raise CannotRead("comments (bad item)")
+            if (c.get("user") or {}).get("login") == grader:
+                out.append(c)
+    return out
+
+
+def comment_time(c):
+    """When a comment came to say what it says now: the later of created_at and updated_at.
+
+    None when either is missing, so the time is never guessed.
+    """
+    made, edited = c.get("created_at"), c.get("updated_at")
+    return max(made, edited) if made and edited else None
+
+
+def comments_at(comments, when):
+    """The comments as they can be shown to have stood at `when`.
+
+    One created later is left out. A verdict edited later (or with no time) stands
+    as UNREADABLE: what it said then is not known, and dropping it could let an
+    older CLEAN stand in its place.
+    """
+    out = []
+    for c in comments:
+        if c.get("created_at") and c["created_at"] > when:
+            continue
+        t = comment_time(c)
+        if t and t <= when:
+            out.append(c)
+        elif parse_line(c.get("body"))[0]:
+            out.append({"body": "VERDICT: not known at that time"})
+    return out
+
+
+def checks_at(gh, repo, sha):
+    """Return {(name, source): [(completed_at or None, conclusion or None), ...]}: every run, not only the latest.
+
+    The source is the check suite id, or "status" for a commit status, so two
+    different checks that share a name never cover each other.
+
+    Check runs are read with filter=all and commit statuses from the full
+    statuses list, both paginated, so a rerun after the CLEAN or the merge does
+    not hide the earlier run that was green in time (Codex, zorca 73 grade 3).
+    """
+    res = {}
+    for page in gh.pages("repos/%s/commits/%s/check-runs?per_page=100&filter=all" % (repo, sha), "check-runs"):
+        if not isinstance(page, dict) or not isinstance(page.get("check_runs"), list):
+            raise CannotRead("check-runs (bad page)")
+        for r in page["check_runs"]:
+            if not isinstance(r, dict):
+                raise CannotRead("check-runs (bad item)")
+            done = r.get("status") == "completed" and r.get("completed_at")
+            suite = (r.get("check_suite") or {}).get("id")
+            if suite is None:
+                raise CannotRead("check-runs (no check suite id)")
+            res.setdefault((r.get("name") or "?", "suite %s" % suite), []).append(
+                (r.get("completed_at") if done else None, r.get("conclusion") if done else None))
+    for page in gh.pages("repos/%s/commits/%s/statuses?per_page=100" % (repo, sha), "commit statuses"):
+        if not isinstance(page, list):
+            raise CannotRead("commit statuses (bad page)")
+        for st in page:
+            if not isinstance(st, dict):
+                raise CannotRead("commit statuses (bad item)")
+            state = st.get("state")
+            done = state in ("success", "failure", "error") and st.get("updated_at")
+            res.setdefault((st.get("context") or "?", "status"), []).append(
+                (st.get("updated_at") if done else None, state if done else None))
+    return res
+
+
+def state_at(runs, when):
+    """Conclusion of the run in force at `when`: the last one completed at or before it, or None."""
+    best = None
+    for done_at, concl in runs:
+        if done_at is not None and done_at <= when and (best is None or done_at >= best[0]):
+            best = (done_at, concl)
+    return best[1] if best else None
+
+
+def state_now(key, runs):
+    """Conclusion now, or None while the check is running, even if an older run was green.
+
+    Any unfinished check run counts as running. For a commit status only the newest
+    entry counts (GitHub lists newest first), as old pending entries stay in the list.
+    """
+    if key[1] == "status":
+        return runs[0][1]
+    if any(done_at is None for done_at, _ in runs):
+        return None
+    return state_at(runs, "9999")
+
+
+class Suites:
+    """Which workflow, event and start time each check suite at a head belongs to.
+
+    Read only when a check had not finished in time, so most PRs need no extra read.
+    """
+
+    def __init__(self, gh, repo, sha):
+        self.gh, self.repo, self.sha, self.known = gh, repo, sha, None
+
+    def _read(self):
+        self.known = {}
+        for page in self.gh.pages("repos/%s/actions/runs?head_sha=%s&per_page=100" % (self.repo, self.sha),
+                                  "workflow runs"):
+            if not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list):
+                raise CannotRead("workflow runs (bad page)")
+            for r in page["workflow_runs"]:
+                if not isinstance(r, dict):
+                    raise CannotRead("workflow runs (bad item)")
+                if r.get("check_suite_id") and r.get("workflow_id") and r.get("event") and r.get("created_at"):
+                    self.known["suite %s" % r["check_suite_id"]] = (
+                        (r["workflow_id"], r["event"]), r["created_at"])
+
+    def repeats(self, key, checks, when):
+        """True if this check began after `when` as a repeat of one already finished by then.
+
+        A repeat has the same check name, workflow and event (editing the PR text
+        starts one). Anything not shown to be a repeat is not one, so its flag stands.
+        """
+        earlier = [k for k in checks if k != key and k[0] == key[0] and k[1] != "status"
+                   and state_at(checks[k], when) is not None]
+        if key[1] == "status" or not earlier:
+            return False
+        if self.known is None:
+            self._read()
+        mine = self.known.get(key[1])
+        return bool(mine) and mine[1] > when and any(
+            self.known.get(k[1], (None,))[0] == mine[0] for k in earlier)
+
+
+def newest_clean_at(comments, head):
+    """The newest grader comment whose line 1 is CLEAN at exactly head, or None."""
+    found = None
+    for c in comments:
+        v, sha = parse_line(c.get("body"))
+        if v == "CLEAN" and sha == head:
+            found = c
+    return found
+
+
+def audit_pr(gh, repo, n, grader):
+    pr = gh.obj("repos/%s/pulls/%d" % (repo, n), "pull")
+    head = ((pr.get("head") or {}).get("sha") or "").lower()
+    merged_at = pr.get("merged_at")
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise CannotRead("pull head")
+    comments = grader_comments(gh, repo, n, grader)
+    status, pinned, sha = classify(comments, head)
+    reasons, notes = [], []
+    if status == "SHORT_SHA_CLEAN":
+        reasons.append("SHORT_HEAD_CLEAN")
+    pinned_clean = status == "CLEAN" and pinned
+    if pinned_clean and merged_at:
+        # Only what was said by the merge can have cleared it.
+        comments = comments_at(comments, merged_at)
+        then, then_pinned, _ = classify(comments, head)
+        if not (then == "CLEAN" and then_pinned):
+            pinned_clean = False
+            status = "%s at the merge, CLEAN only after it" % then
+    if not pinned_clean:
+        if not merged_at:
+            if not reasons:
+                return "OPEN", ["newest verdict %s" % status], head
+            return "FLAG", reasons + ["newest verdict %s" % status], head
+        reasons.append("MERGED_WITHOUT_CLEAN_AT_HEAD")
+        notes.append("newest verdict %s" % status)
+    # CI timing is read on every merged PR, and on every pinned CLEAN, so a merge
+    # with no CLEAN is still checked for MERGED_BEFORE_CI.
+    checks = checks_at(gh, repo, head)
+    if not checks:
+        notes.append("no CI at head")
+    clean_at, pending_ok = "", False
+    if pinned_clean:
+        clean = newest_clean_at(comments, head)
+        clean_at = comment_time(clean) or ""
+        pending_ok = bool(PENDING_CI.search(first_line(clean.get("body"))))
+    # Each check is judged by the run in force at the moment that matters: at
+    # the CLEAN, and at the merge. A rerun after either does not change it, and
+    # a repeat of the whole workflow begun after it is left out of that moment.
+    suites = Suites(gh, repo, head)
+    before_clean, green_at_merge, green_now, running_now = 0, 0, 0, 0
+    at_clean_total = at_merge_total = len(checks)
+    for key in sorted(checks):
+        name, runs = key[0], checks[key]
+        now = state_now(key, runs)
+        if pinned_clean:
+            at_clean = state_at(runs, clean_at)
+            # A repeat begun after the CLEAN is judged at the merge instead. On an
+            # open PR nothing judges it later, so it must be green now.
+            if at_clean is None and (merged_at or now in GREEN) and suites.repeats(key, checks, clean_at):
+                at_clean_total -= 1
+            elif at_clean is None:
+                if not pending_ok:
+                    reasons.append("CLEAN_BEFORE_CI:%s" % name)
+                else:
+                    # A pending-CI CLEAN rests on CI going green: judge the run
+                    # in force at the merge, or now while the PR is open.
+                    later = state_at(runs, merged_at or "9999")
+                    if later is not None and later not in GREEN:
+                        reasons.append("CLEAN_ON_NOT_GREEN:%s=%s" % (name, later))
+            elif at_clean not in GREEN:
+                reasons.append("CLEAN_ON_NOT_GREEN:%s=%s" % (name, at_clean))
+            else:
+                before_clean += 1
+        if not merged_at:
+            green_now += now in GREEN
+            running_now += now is None
+        if merged_at:
+            # The run in force at the merge decides, whatever ran before or after
+            # it: red at the merge then green again later is still flagged.
+            at_merge = state_at(runs, merged_at)
+            green_at_merge += at_merge in GREEN
+            if at_merge is None and suites.repeats(key, checks, merged_at):
+                at_merge_total -= 1
+            elif at_merge is None:
+                reasons.append("MERGED_BEFORE_CI:%s" % name)
+            elif at_merge not in GREEN:
+                reasons.append("MERGED_RED_CI:%s=%s" % (name, at_merge))
+    if reasons:
+        return "FLAG", reasons + notes, head
+    # Every count is measured, never assumed: green at the merge, or green and
+    # still running now on an open PR, whatever kind of CLEAN it has.
+    if pending_ok and before_clean < at_clean_total:
+        why = "CLEAN pending CI at head, %d of %d check(s) green before it" % (before_clean, at_clean_total)
+        if merged_at:
+            why += ", %d of %d green at the merge" % (green_at_merge, at_merge_total)
+    else:
+        why = "CLEAN at head, %d check(s) green before it" % before_clean
+    if not merged_at:
+        why += ", %d of %d green now, %d still running" % (green_now, len(checks), running_now)
+    return "OK", [why] + notes, head
+
+
+def bad_since(text):
+    """Why --merged-since cannot be used, or None. GitHub may answer a bad date with an empty list."""
+    try:
+        day = datetime.datetime.strptime(text, "%Y-%m-%d").date()
+    except ValueError:
+        day = None
+    if day is None or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        return "--merged-since must be a real date, YYYY-MM-DD"
+    if day > datetime.datetime.now(datetime.timezone.utc).date():
+        return "--merged-since is in the future"
+    return None
+
+
+def main(argv=None, gh=None):
+    ap = argparse.ArgumentParser(description="Audit merges and CLEAN verdicts against CI at the exact head (ORD-2408).")
+    ap.add_argument("repo")
+    ap.add_argument("prs", nargs="*", type=int)
+    ap.add_argument("--merged-since")
+    ap.add_argument("--limit", type=int, default=50)
+    ap.add_argument("--grader", default="bettercallzaal")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", a.repo):
+        print("CANNOT_READ args: repo must be OWNER/REPO")
+        return 2
+    if bool(a.prs) == bool(a.merged_since):
+        print("CANNOT_READ args: give PR numbers or --merged-since, not both or neither")
+        return 2
+    why_not = bad_since(a.merged_since) if a.merged_since else None
+    if why_not:
+        print("CANNOT_READ args: %s" % why_not)
+        return 2
+    gh = gh or Gh()
+    cut = False
+    try:
+        if a.prs:
+            prs = a.prs
+        else:
+            prs, cut = gh.merged_numbers(a.repo, a.merged_since, a.limit)
+    except CannotRead as e:
+        print("CANNOT_READ %s %s" % (a.repo, e))
+        return 2
+    rows, rc = [], 0
+    for n in prs:
+        try:
+            word, why, head = audit_pr(gh, a.repo, n, a.grader)
+        except CannotRead as e:
+            word, why, head = "CANNOT_READ", [str(e)], None
+        except Exception as e:  # never let one PR hide the rest
+            word, why, head = "CANNOT_READ", ["unexpected %s" % type(e).__name__], None
+        rows.append({"repo": a.repo, "pr": n, "result": word, "why": why, "head": head})
+        if word == "CANNOT_READ":
+            rc = 2
+        elif word == "FLAG" and rc == 0:
+            rc = 1
+    cut_why = None
+    if cut:
+        # The PRs past the limit were never read, so this is not a whole audit.
+        rc = 2
+        cut_why = "merged PR list cut at --limit %d: more merged PRs were not read" % a.limit
+    if a.json:
+        out = {"rows": rows, "exit": rc}
+        if cut_why:
+            out["cannot_read"] = cut_why
+        print(json.dumps(out, indent=1))
+    else:
+        for r in rows:
+            print("%s#%d %s %s" % (r["repo"], r["pr"], r["result"], "; ".join(r["why"])))
+        if cut_why:
+            print("CANNOT_READ %s %s" % (a.repo, cut_why))
+        print("checked %d: %d flag, %d cannot read" % (
+            len(rows), sum(r["result"] == "FLAG" for r in rows), sum(r["result"] == "CANNOT_READ" for r in rows)))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
