@@ -11,10 +11,13 @@ One job gets one folder under a scratch root, for example D:/zao-scratch/JOB.
 The folder is made by `make`, which writes two things at the same moment:
   - a line in the root's own list, ROOT/.zao-jobs/ledger.jsonl
   - a marker file inside the new folder, JOB/.zao-job.json
-Both hold the same random token and the folder's file id.
+Both hold the same random token. The list line also holds the folder's file
+id; the marker does not.
 
-Dry run is the default. Nothing is removed without --delete, and a dry run
-writes nothing anywhere. --delete without --online is refused: a delete always
+Dry run is the default. Nothing is removed without --delete, and in a dry run
+this script writes nothing anywhere. (The git it calls reads the repo's own
+settings, so a repo that sets a file-watch hook, core.fsmonitor, can still have
+git run that hook.) --delete without --online is refused: a delete always
 needs a fresh answer from the remote, never only the local notes about it.
 
 A folder is removed only when ALL of these hold:
@@ -26,8 +29,9 @@ A folder is removed only when ALL of these hold:
   3. Saved. Every git repo and git worktree inside, at any depth, also one
      nested in another repo or in an ignored or throwaway folder, has no
      changed, staged or untracked file, no stash, no file hidden from git
-     status (skip-worktree, assume-unchanged), and is not in the middle of a
-     merge or rebase.
+     status (skip-worktree, assume-unchanged), is not in the middle of a
+     merge or rebase, and has no file of a person's in its git folder (a hook,
+     or any name git does not make there itself).
   4. Nothing ignored that could be work. A file git ignores is not on GitHub.
      It passes only when it is plain build output: one of its path parts is a
      known build name (BUILD_OUTPUT below: node_modules, .next, dist, caches)
@@ -35,18 +39,36 @@ A folder is removed only when ALL of these hold:
      check. Anything else (.env, recordings, notes) keeps the folder. It is
      named by path only; no file content is ever read or printed.
   5. Pushed. Every local ref (branches, tags, HEAD, any other ref) is on a
-     remote. A repo with no remote fails. With --online the remote itself is
-     asked (git ls-remote) and every local ref must be on it right now.
+     remote, and so is every commit that no ref points at any more: one left
+     on a detached head, on a deleted branch, undone with reset, amended or
+     rebased away, or in a dropped stash (the reflog and `git fsck` show
+     them). The same holds for the git folder of every submodule, also one
+     that was switched off. A repo with no remote fails. With --online the
+     remote itself is asked (git ls-remote) and every ref must be among its
+     tips right now.
+     Which remotes count: only an https, ssh or git address on another
+     machine. A remote that is the repo itself, a folder inside the job
+     folder, a relative path or this machine by name never counts. Any other
+     folder on this disk does not count either, unless the test switch is on
+     (SCRATCH_REAP_TEST_LOCAL_REMOTES=1, for the test suite only; every run
+     with it says so).
   6. Nothing loose. No file sits outside a git repo, except in folders named
      as throwaway (node_modules, a package store, or --scratch NAME).
   7. Not marked to keep. No file named KEEP at the top of the folder.
-  8. A receipt is written at ROOT/.zao-jobs/receipts/JOB.md: a real file with
-     some text in it. The script can not tell a true receipt from a made-up
-     one; what must be in it is a choice for the owner.
+  8. A receipt is written at ROOT/.zao-jobs/receipts/JOB.md: a real file,
+     under exactly that name, with at least one letter or digit in it, and not
+     older than the job. `make` refuses a job name whose receipt is already
+     there. The script can not tell a true receipt from a made-up one; what
+     must be in it is a choice for the owner.
 
 If any check fails the folder is kept untouched and every reason is printed.
 With --delete one line also goes to ROOT/.zao-jobs/kept.jsonl. Any git command
-that fails counts as a failed check, so a broken read is never taken for clean.
+that fails counts as a failed check, and so does any warning git prints while
+it reads the repo (only the call that asks the remote may print one), so a
+broken or partial read is not taken for clean. Every git call is run without
+the caller's GIT_ variables (GIT_DIR and the rest), so they can not point the
+checks at another repo. That also drops GIT_SSH_COMMAND and GIT_ASKPASS: a
+sign-in that needs one of them fails, and the folder is kept.
 
 Right before the first delete it looks again: is the folder still mine, and
 is there still no KEEP file. The online checks can take a while and the folder
@@ -64,7 +86,17 @@ removes its marker last, so a removal that was stopped half way is still
 provably mine. The next `end` or `sweep` runs EVERY check again on what is
 left, because a person or a live process may have written into it since. A
 repo left half removed can not pass, so it is kept and listed for a person.
-Windows paths longer than 260 characters (pnpm makes them) are handled.
+Windows paths longer than 260 characters (pnpm makes them) are handled by
+the script's own walk and remover, and git is run with core.longpaths on so
+it sees them too.
+
+Limits. With --online a clone is kept whenever its remote moved ahead after
+the clone or the last fetch: the remote's new tip is not in the clone, so
+nothing can be matched, and the reason says to fetch and run again. This
+script does not fetch. A commit that was amended or rebased before the push
+keeps the folder, because the old commit is still in the reflog. A hook file
+in a repo's git folder keeps the folder (Git LFS writes such hooks). Files
+that were only ever staged, never committed, and then unstaged are not seen.
 
 `end`, `sweep` and `list` refuse a root that has no list of mine
 (ROOT/.zao-jobs/ledger.jsonl): it is not a scratch root, and nothing is
@@ -108,6 +140,25 @@ BUILD_OUTPUT = THROWAWAY | {".next", "dist", ".turbo", ".cache", "__pycache__",
                             ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: links, junctions, cloud stubs
 GIT_TIMEOUT = 30
+FSCK_TIMEOUT = 120
+# For the test suite only: lets a folder on this disk outside the job folder
+# count as a remote. Read from the environment on every run, and every run says
+# so. A remote inside the job folder never counts, with or without it.
+TEST_SWITCH = "SCRATCH_REAP_TEST_LOCAL_REMOTES"
+REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+NET_URL = re.compile(r"^(?:https?|ssh|git)://(?:[^/@]*@)?(\[[^\]]*\]|[^/:]+)", re.I)
+SCP_URL = re.compile(r"^(?:[^/\\:@]+@)?([^/\\:@]{2,}):(?!:)")
+THIS_MACHINE = {"localhost", "127.0.0.1", "[::1]", "::1"}
+# Names git itself makes in a git folder. Any other name there was put by a
+# person or a tool, and it is nowhere else.
+GIT_OWN = {"HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE",
+           "MERGE_RR", "MERGE_AUTOSTASH", "AUTO_MERGE", "SQUASH_MSG", "CHERRY_PICK_HEAD",
+           "REVERT_HEAD", "REBASE_HEAD", "BISECT_LOG", "BISECT_START", "BISECT_TERMS",
+           "BISECT_NAMES", "BISECT_EXPECTED_REV", "BISECT_ANCESTORS_OK", "COMMIT_EDITMSG",
+           "TAG_EDITMSG", "config", "config.worktree", "description", "index", "packed-refs",
+           "shallow", "commondir", "gitdir", "locked", "hooks", "info", "objects", "refs",
+           "logs", "modules", "worktrees", "branches", "remotes", "lfs", "rr-cache",
+           "sequencer", "rebase-merge", "rebase-apply", "gc.log", "gc.pid"}
 MAX_LISTED = 10
 MAX_REFS_NAMED = 200  # refs looked at one by one, only to name what failed
 
@@ -235,6 +286,9 @@ def cmd_make(root, job, scratch):
         raise ValueError("folder is already there, so it is not mine to make: %s" % folder)
     if job in read_ledger(root):
         raise ValueError("job name was used before: %s" % job)
+    if os.path.lexists(receipt_path(root, job)):
+        raise ValueError("a receipt for this job name is already there, so it can not be "
+                         "this job's: %s" % receipt_path(root, job))
     os.makedirs(state_dir(root), exist_ok=True)
     os.mkdir(folder)
     st = os.stat(folder)
@@ -248,16 +302,29 @@ def cmd_make(root, job, scratch):
     return 0
 
 
-def git(repo, *args, stdin=None):
-    """Run git in repo. Returns (ok, stdout). Any failure or timeout is ok=False."""
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+def git(repo, *args, stdin=None, strict=True, timeout=GIT_TIMEOUT):
+    """Run git in repo. Returns (ok, stdout); when not ok the second value says why.
+
+    Any failure or timeout is ok=False. strict: any text on git's error channel
+    is ok=False too, because git can print a warning (a folder it could not
+    open), answer with less than the truth and still exit 0.
+    The caller's GIT_ variables are not passed on: GIT_DIR, GIT_WORK_TREE,
+    GIT_INDEX_FILE and the like would point every check at one other repo.
+    core.longpaths lets Git for Windows open paths over 260 characters.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
     try:
-        r = subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=True,
-                           timeout=GIT_TIMEOUT, env=env, encoding="utf-8", errors="replace",
-                           input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL)
+        r = subprocess.run(["git", "-c", "core.longpaths=true", "-C", repo] + list(args),
+                           capture_output=True, text=True, timeout=timeout, env=env,
+                           encoding="utf-8", errors="replace", input=stdin,
+                           stdin=None if stdin is not None else subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as e:
         return False, str(e)
-    return r.returncode == 0, r.stdout
+    err = (r.stderr or "").strip()
+    if r.returncode != 0 or (strict and err):
+        return False, (err.splitlines() or ["exit %d" % r.returncode])[0][:200]
+    return True, r.stdout
 
 
 def owned(root, job, entry):
@@ -362,34 +429,220 @@ def plain_build_output(path, build, nested):
     return any(key == n or key.startswith(n + os.sep) for n in nested)
 
 
-def not_reached(repo, tips, neg):
-    """(ok, count): commits on tips that the remote side does not have.
+def remote_kind(repo, url, top_real):
+    """Where a remote's address points: 'net', 'disk', 'inside' or 'odd'.
 
-    neg None: the remote side is the local notes about it (refs/remotes).
-    neg a string of ^sha lines: the remote side is what ls-remote just returned.
+    net: an https, ssh or git address on another machine. disk: a full path to
+    a folder on this disk outside the job folder. inside: the repo itself or a
+    folder inside the job folder. odd: anything I can not place for sure.
     """
-    if neg is None:
-        ok, out = git(repo, "rev-list", "--count", *tips, "--not", "--remotes")
+    low = url.lower()
+    if low.startswith("file://"):
+        path = url[7:]
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:", path):
+            path = path[1:]
     else:
-        ok, out = git(repo, "rev-list", "--count", *tips, "--stdin", stdin=neg)
+        m = NET_URL.match(url)
+        if m:
+            return "odd" if m.group(1).lower() in THIS_MACHINE else "net"
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:[:/]/?", url) and not re.match(r"^[A-Za-z]:[\\/]", url):
+            return "odd"  # another kind of address (ext::, ftp://, a bundle helper)
+        m = SCP_URL.match(url)
+        if m:
+            return "odd" if m.group(1).lower() in THIS_MACHINE else "net"
+        path = url
+    if not os.path.isabs(path):
+        return "inside"  # a relative path: `.` is the repo itself; never counted
+    try:
+        return "inside" if inside(norm(lp(path)), top_real) else "disk"
+    except (OSError, ValueError):
+        return "odd"
+
+
+def counted_remotes(repo, pre, top_real):
+    """(names of remotes that count as pushed, a note for each that does not).
+
+    names is None when the remotes could not be listed.
+    """
+    ok, out = git(repo, *pre, "remote")
+    if not ok:
+        return None, ["could not list remotes"]
+    local_ok = os.environ.get(TEST_SWITCH) == "1"
+    good, notes = [], []
+    for r in out.split():
+        if not REMOTE_RE.match(r):
+            notes.append("remote %r has a name that is not plain, so it is not counted" % r)
+            continue
+        ok, out = git(repo, *pre, "remote", "get-url", "--all", "--", r)
+        urls = [u.strip() for u in out.splitlines() if u.strip()] if ok else []
+        if not urls:
+            notes.append("could not read the address of remote %s, so it is not counted" % r)
+            continue
+        kinds = {remote_kind(repo, u, top_real) for u in urls}
+        if kinds == {"net"} or (local_ok and kinds <= {"net", "disk"}):
+            good.append(r)
+        elif "inside" in kinds:
+            notes.append("remote %s is this repo itself, a relative path or a folder inside "
+                         "the job folder, so it never counts as pushed" % r)
+        elif "odd" in kinds:
+            notes.append("remote %s has an address that is not an https, ssh or git address "
+                         "on another machine, so it is not counted as pushed" % r)
+        else:
+            notes.append("remote %s is a folder on this disk, not GitHub, so it does not "
+                         "count as pushed" % r)
+    return good, notes
+
+
+def lost_commits(repo, pre):
+    """Commits no ref and no reflog points at (a dropped stash, a pruned reflog).
+
+    Returns (ok, [sha]). Unreachable files and trees that were never in a commit
+    are not looked at.
+    """
+    ok, out = git(repo, *pre, "fsck", "--unreachable", "--no-reflogs", "--connectivity-only",
+                  "--no-progress", timeout=FSCK_TIMEOUT)
+    if not ok:
+        return False, []
+    return True, [l.split()[2] for l in out.splitlines()
+                  if l.split()[:2] in (["unreachable", "commit"], ["dangling", "commit"])]
+
+
+def not_reached(repo, pre, tips, lost, side, minus=()):
+    """(ok, count): commits on tips or in lost that the remote side does not have.
+
+    side a list of remote names: the remote side is the local notes about those
+    remotes (refs/remotes/NAME). side a string of ^sha lines: the remote side is
+    what ls-remote just returned. minus: more tips to leave out of the count.
+    """
+    feed = "".join("%s\n" % sha for sha in lost)
+    if isinstance(side, str):
+        tail, feed = [], feed + side
+    else:
+        tail = ["--remotes=%s" % r for r in side]
+    if minus or tail:
+        tail = ["--not"] + list(minus) + tail
+    ok, out = git(repo, *pre, "rev-list", "--count", *tips, "--stdin", *tail, stdin=feed)
     return ok, out.strip()
 
 
-def push_problems(repo, refs, neg, text):
-    """Reasons, when some local ref holds a commit the remote side lacks."""
-    ok, n = not_reached(repo, ["--all", "HEAD"], neg)
+LEFT_BEHIND = ("%s: %s commit(s) that no branch or tag points at any more are %s (left on a "
+               "detached head, a deleted branch, a reset, an amend or rebase, or a dropped "
+               "stash; `git reflog` and `git fsck --unreachable` show them)")
+
+
+def push_problems(repo, label, pre, refs, lost, side, text, short):
+    """Reasons, when a local ref or a left-behind commit is not on the remote side."""
+    ok, n = not_reached(repo, pre, ["--all", "--reflog", "HEAD"], lost, side)
     if ok and n == "0":
         return []
     why = []
     for ref in ["HEAD"] + refs[:MAX_REFS_NAMED]:
-        ok2, n2 = not_reached(repo, [ref], neg)
+        ok2, n2 = not_reached(repo, pre, [ref], [], side)
         if not ok2:
-            why.append("%s: could not read %s" % (repo, ref))
+            why.append("%s: could not read %s" % (label, ref))
         elif n2 != "0":
-            why.append(text % (repo, ref, n2))
+            why.append(text % (label, ref, n2))
         if len(why) >= MAX_LISTED:
             break
-    return why or ["%s: could not prove that every commit is pushed" % repo]
+    ok3, n3 = not_reached(repo, pre, ["--reflog"], lost, side, minus=["--all", "HEAD"])
+    if not ok3:
+        why.append("%s: could not read the reflog" % label)
+    elif n3 != "0":
+        why.append(LEFT_BEHIND % (label, n3, short))
+    return why or ["%s: could not prove that every commit is pushed" % label]
+
+
+def pushed_problems(repo, label, key, top_real, online, seen, pre=()):
+    """Reasons the commits in this git folder are not all on a remote that counts.
+
+    repo: where git is run. label: the name used in reasons. key: one name per
+    git folder, so one remote is asked once a run. pre: git options put first
+    (--git-dir=. for a submodule's git folder, which has no work folder).
+    """
+    good, notes = counted_remotes(repo, pre, top_real)
+    if good is None:
+        return ["%s: could not list remotes" % label]
+    if not good and not notes:
+        return ["%s: has no remote, so nothing is pushed" % label]
+    if not good:
+        return ["%s: %s" % (label, n) for n in notes]
+    ok, out = git(repo, *pre, "for-each-ref", "--format=%(refname)")
+    if not ok:
+        return ["%s: could not list branches" % label]
+    refs = out.split()
+    if ("lost", key) not in seen:
+        seen[("lost", key)] = lost_commits(repo, pre)
+    ok, lost = seen[("lost", key)]
+    if not ok:
+        return ["%s: could not list the commits that no branch points at (git fsck "
+                "failed or gave a warning)" % label]
+    mine = tuple("refs/remotes/%s/" % r for r in good)
+    local = [r for r in refs if not r.startswith(mine)]
+    bad = push_problems(repo, label, pre, local, lost, good,
+                        "%s: %s has %s commit(s) not pushed", "not pushed")
+    if bad or not online:
+        return bad
+    shas = set()
+    for r in good:
+        if (key, r) not in seen:
+            ok, out = git(repo, *pre, "ls-remote", "--heads", "--tags", "--", r, strict=False)
+            if not ok:
+                return ["%s: could not reach remote %s to prove the push" % (label, r)]
+            seen[(key, r)] = {l.split()[0] for l in out.splitlines() if l.strip()}
+        shas |= seen[(key, r)]
+    neg = ""
+    if shas:
+        ok, out = git(repo, *pre, "cat-file", "--batch-check",
+                      stdin="\n".join(sorted(shas)) + "\n")
+        if not ok:
+            return ["%s: could not compare with the remote" % label]
+        neg = "".join("^%s\n" % l.split()[0] for l in out.splitlines()
+                      if l.split()[1:2] == ["commit"])
+    # Online every ref counts, also the local notes about the remote (refs/remotes):
+    # a commit that only such a note still holds is not on the remote any more.
+    # Only tips the clone already has can be matched. If the remote moved ahead,
+    # its new tip is unknown here and nothing matches; this script does not fetch.
+    return push_problems(repo, label, pre, refs, lost, neg,
+                         "%s: %s has %s commit(s) not found among the remote's tips right "
+                         "now; if the remote moved ahead, fetch and run again",
+                         "not found among the remote's tips right now")
+
+
+def module_dirs(common):
+    """Git folders of submodules under GITDIR/modules, at any depth.
+
+    A submodule that was switched off (git submodule deinit) has an empty work
+    folder, so the walk finds no repo there; its commits live only here.
+    """
+    found, todo = [], [os.path.join(common, "modules")]
+    while todo:
+        d = todo.pop()
+        try:
+            entries = list(os.scandir(d))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            found.append(d)  # unreadable: git will fail on it, and that keeps the folder
+            continue
+        if any(e.name == "HEAD" for e in entries):
+            found.append(d)
+            todo.append(os.path.join(d, "modules"))
+        else:
+            todo.extend(e.path for e in entries if e.is_dir(follow_symlinks=False))
+    return found
+
+
+def strays_in_git(gitdir):
+    """Names in a git folder that git did not make: a notes file, a hook. Top level and hooks."""
+    try:
+        out = [n for n in os.listdir(gitdir)
+               if n not in GIT_OWN and not n.startswith("sharedindex.")]
+        hooks = os.path.join(gitdir, "hooks")
+        if os.path.isdir(hooks):
+            out += ["hooks/" + n for n in os.listdir(hooks) if not n.endswith(".sample")]
+    except OSError as e:
+        return ["(unreadable: %s)" % e]
+    return sorted(out)
 
 
 def repo_problems(repo, top_real, online, build=frozenset(), others=(), seen=None):
@@ -418,7 +671,8 @@ def repo_problems(repo, top_real, online, build=frozenset(), others=(), seen=Non
     ok, out = git(repo, "status", "--porcelain", "-z", "--untracked-files=all",
                   "--ignored=traditional")
     if not ok:
-        return why + ["%s: git status failed" % repo]
+        return why + ["%s: git status failed or gave a warning, so it is not taken "
+                      "for clean (%s)" % (repo, out)]
     here = norm(lp(repo))
     nested = []
     for o in others:
@@ -455,45 +709,47 @@ def repo_problems(repo, top_real, online, build=frozenset(), others=(), seen=Non
         why.append("%s: could not find its git folder, so a merge or rebase in "
                    "progress can not be ruled out" % repo)
     else:
+        gitdir = gitdir.strip()
         for name in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD",
                      "REVERT_HEAD", "BISECT_LOG"):
-            if os.path.lexists(os.path.join(gitdir.strip(), name)):
+            if os.path.lexists(os.path.join(gitdir, name)):
                 why.append("%s: is in the middle of a merge or rebase" % repo)
                 break
-    ok, out = git(repo, "remote")
-    if not ok:
-        return why + ["%s: could not list remotes" % repo]
-    remotes = out.split()
-    if not remotes:
-        return why + ["%s: has no remote, so nothing is pushed" % repo]
-    ok, out = git(repo, "for-each-ref", "--format=%(refname)")
-    if not ok:
-        return why + ["%s: could not list branches" % repo]
-    refs = out.split()
-    local = [r for r in refs if not r.startswith("refs/remotes/")]
-    bad = push_problems(repo, local, None, "%s: %s has %s commit(s) not pushed")
-    if bad or not online:
-        return why + bad
-    shas = set()
-    for r in remotes:
-        key = (common, r)
-        if key not in seen:
-            ok, out = git(repo, "ls-remote", "--heads", "--tags", r)
-            if not ok:
-                return why + ["%s: could not reach remote %s to prove the push" % (repo, r)]
-            seen[key] = {l.split()[0] for l in out.splitlines() if l.strip()}
-        shas |= seen[key]
-    neg = ""
-    if shas:
-        ok, out = git(repo, "cat-file", "--batch-check", stdin="\n".join(sorted(shas)) + "\n")
-        if not ok:
-            return why + ["%s: could not compare with the remote" % repo]
-        neg = "".join("^%s\n" % l.split()[0] for l in out.splitlines()
-                      if l.split()[1:2] == ["commit"])
-    # Online every ref counts, also the local notes about the remote (refs/remotes):
-    # a commit that only such a note still holds is not on the remote any more.
-    return why + push_problems(repo, refs, neg,
-                               "%s: %s is not on the remote right now (%s commit(s))")
+        strays = strays_in_git(gitdir)
+        if strays:
+            why.append("%s: %d file(s) in its git folder that git did not make, so not on "
+                       "GitHub: %s" % (repo, len(strays), "; ".join(strays[:MAX_LISTED])))
+        if norm(lp(gitdir)) == common and ("modules", common) not in seen:
+            seen[("modules", common)] = True  # once per repo, not once per worktree
+            for m in module_dirs(common):
+                why.extend(pushed_problems(show(m), "%s (git folder of a submodule, maybe "
+                                           "one that was switched off)" % show(m),
+                                           norm(m), top_real, online, seen, ("--git-dir=.",)))
+    return why + pushed_problems(repo, repo, common, top_real, online, seen)
+
+
+def receipt_problems(root, job, made_at):
+    """Reasons the receipt does not count. It is never printed, only looked at."""
+    rec = receipt_path(root, job)
+    if not os.path.lexists(rec):
+        return ["no receipt at %s" % rec]
+    if is_link(rec) or not os.path.isfile(rec):
+        return ["receipt is not a plain file (a folder or a link): %s" % rec]
+    try:
+        names = os.listdir(os.path.dirname(rec))
+        mtime = os.stat(rec).st_mtime
+        with open(rec, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return ["receipt is empty or unreadable: %s" % rec]
+    if os.path.basename(rec) not in names:
+        return ["receipt name differs from the job name in letter case, so it may be "
+                "another job's: %s" % rec]
+    if not any(ch.isalnum() for ch in head.decode("utf-8", "ignore")):
+        return ["receipt is empty or has no real text in it (no letter or digit): %s" % rec]
+    if not isinstance(made_at, (int, float)) or isinstance(made_at, bool) or mtime < made_at:
+        return ["receipt is older than the job, so it was not written by it: %s" % rec]
+    return []
 
 
 def reasons_to_keep(root, job, entry, online, extra_scratch):
@@ -518,19 +774,7 @@ def reasons_to_keep(root, job, entry, online, extra_scratch):
     seen = {}
     for repo in repos:
         why.extend(repo_problems(repo, top_real, online, BUILD_OUTPUT | named, repos, seen))
-    rec = receipt_path(root, job)
-    if not os.path.lexists(rec):
-        why.append("no receipt at %s" % rec)
-    elif is_link(rec) or not os.path.isfile(rec):
-        why.append("receipt is not a plain file (a folder or a link): %s" % rec)
-    else:
-        try:
-            with open(rec, "rb") as f:
-                blank = not f.read(4096).strip()
-        except OSError:
-            blank = True
-        if blank:
-            why.append("receipt is empty or unreadable: %s" % rec)
+    why.extend(receipt_problems(root, job, entry["made"].get("at")))
     if why and entry.get("removing"):
         why.insert(0, "a removal was started before and stopped; every check ran again "
                       "on what is left, and it is kept for a person to look at")
@@ -726,7 +970,8 @@ def main(argv=None):
         if name in ("make", "end"):
             p.add_argument("--job", required=True)
             p.add_argument("--scratch", action="append", default=[],
-                           help="folder name that is throwaway when outside a git repo")
+                           help="folder name that is throwaway: its files may go when they are "
+                                "outside any git repo, or ignored by git inside one")
         if name in ("end", "sweep"):
             p.add_argument("--delete", action="store_true",
                            help="really remove (default: dry run); needs --online")
@@ -737,6 +982,9 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):  # an odd file name must not crash the print
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
+    if os.environ.get(TEST_SWITCH) == "1":
+        print("TEST-SWITCH %s is on: a folder on this disk counts as a remote. "
+              "For the test suite only." % TEST_SWITCH, file=sys.stderr)
     try:
         if a.cmd == "make":
             return cmd_make(a.root, a.job, a.scratch)

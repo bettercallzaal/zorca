@@ -7,6 +7,20 @@ in that same temp folder, so --online here asks a local folder, not the network.
 
 Run from the repo root:  python3 scripts/test_scratch_reap.py -v
 
+The suite starts git a few thousand times, which is slow on Windows. To run it
+in parts at the same time (3 at most; each test makes its own temp folder, so
+the parts share nothing):
+  python3 scripts/test_scratch_reap.py --parts 3
+One part alone, here the second of three:
+  python3 scripts/test_scratch_reap.py --part 2/3
+One class or one test, the plain unittest way:
+  python3 scripts/test_scratch_reap.py Remotes
+  python3 scripts/test_scratch_reap.py Remotes.test_remote_that_is_the_repo_itself
+
+The remotes here are folders on this disk, which the script does not count as
+pushed. So every test switches on SCRATCH_REAP_TEST_LOCAL_REMOTES=1, the
+script's test switch, except the tests about that rule.
+
 Red control: set SCRATCH_REAP_SCRIPT to another copy of the script, for example
 the one from an older commit, and the same tests run against that copy. A test
 written for a fix must fail there.
@@ -34,6 +48,7 @@ _spec = importlib.util.spec_from_loader("scratch_reap", _loader)
 sr = importlib.util.module_from_spec(_spec)
 _loader.exec_module(sr)
 
+SWITCH = "SCRATCH_REAP_TEST_LOCAL_REMOTES"
 GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
@@ -67,6 +82,9 @@ def run(*argv):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        switch = mock.patch.dict(os.environ, {SWITCH: "1"})
+        switch.start()
+        self.addCleanup(switch.stop)
         self.top = tempfile.mkdtemp(dir=os.environ.get("SCRATCH_REAP_TEST_DIR"))
         self.addCleanup(sr.remove_tree, self.top)  # the tested remover: never follows a link
         self.root = os.path.join(self.top, "scratch")
@@ -255,7 +273,7 @@ class Unpushed(Base):
         code, out = self.end("job1")  # offline: local record still says pushed
         self.assertEqual(code, 0, out)
         self.assertKept(self.folder, *self.end("job1", "--delete", "--online"),
-                        "not on the remote right now")
+                        "not found among the remote's tips")
         self.assertTrue(os.path.isdir(repo))
 
     def test_online_remote_unreachable(self):
@@ -708,7 +726,7 @@ class OnlineOnly(Base):
         g(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")  # says pushed; is not
         self.assertEqual(self.end("job1", "--delete")[0], 2)
         self.assertTrue(os.path.isfile(os.path.join(self.repo, "b.txt")))
-        self.assertKept(self.folder, *self.delete(), "not on the remote right now")
+        self.assertKept(self.folder, *self.delete(), "not found among the remote's tips")
 
     def test_remote_unreachable_never_deletes(self):
         g(self.repo, "remote", "set-url", "origin", os.path.join(self.top, "nowhere.git"))
@@ -874,7 +892,7 @@ class Lower(Base):
             return real(*a, **k)
 
         with mock.patch.object(sr, "git", counted):
-            self.assertKept(folder, *self.end("job1", "--online"), "not on the remote right now")
+            self.assertKept(folder, *self.end("job1", "--online"), "not found among the remote's tips")
         self.assertLess(len(calls), 80, "one git start per ref at most, to name what failed")
 
     def test_receipt_that_is_a_folder(self):  # the receipt must be a real file
@@ -890,5 +908,367 @@ class Lower(Base):
         self.assertKept(folder, *self.delete(), "receipt is empty")
 
 
+class Ready(Base):
+    """A job folder with one clean, pushed repo and a receipt."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.make()
+        self.repo = self.clean_repo(self.folder)
+        self.receipt()
+
+    def assertWouldGo(self):
+        code, out = self.end()
+        self.assertEqual(code, 0, out)
+        self.assertIn("WOULD-REMOVE", out)
+
+
+class LongPath(Ready):
+    """Fix 1: git status must see a file in a folder over 260 characters deep."""
+
+    def test_untracked_file_in_a_folder_over_260_characters(self):
+        deep = sr.lp(os.path.join(self.repo, *["d" * 50] * 6))
+        os.makedirs(deep)
+        with open(os.path.join(deep, "untracked-notes.md"), "w", encoding="utf-8") as f:
+            f.write("only here\n")
+        self.assertGreater(len(deep), 300)
+        self.assertKept(self.folder, *self.end(), "unsaved file")
+        self.assertKept(self.folder, *self.delete(), "unsaved file")
+        self.assertTrue(os.path.isfile(os.path.join(deep, "untracked-notes.md")))
+
+    def test_a_git_warning_on_status_is_not_taken_for_clean(self):
+        real = subprocess.run
+
+        def warn(cmd, *a, **k):
+            r = real(cmd, *a, **k)
+            if "status" in cmd:  # what Git for Windows does on a folder it can not open
+                r.stderr = "warning: could not open directory 'deep/': Filename too long\n"
+            return r
+
+        with mock.patch.object(sr.subprocess, "run", warn):
+            self.assertKept(self.folder, *self.delete(), "git status failed or gave a warning")
+        self.assertTrue(os.path.isdir(self.repo))
+
+
+class LeftBehind(Ready):
+    """Fix 2: a commit that no branch points at any more is still work."""
+
+    NEEDLE = "no branch or tag points at any more"
+
+    def test_commit_left_on_a_detached_head(self):
+        g(self.repo, "checkout", "--detach")
+        self.commit(self.repo)
+        g(self.repo, "checkout", "main")
+        self.assertKept(self.folder, *self.end(), self.NEEDLE)
+        self.assertKept(self.folder, *self.delete(), self.NEEDLE)
+
+    def test_commit_on_a_branch_that_was_deleted(self):
+        g(self.repo, "checkout", "-b", "side")
+        self.commit(self.repo)
+        g(self.repo, "checkout", "main")
+        g(self.repo, "branch", "-D", "side")
+        self.assertKept(self.folder, *self.delete(), self.NEEDLE)
+
+    def test_commit_undone_with_reset(self):
+        self.commit(self.repo)
+        g(self.repo, "reset", "--hard", "origin/main")
+        self.assertKept(self.folder, *self.delete(), self.NEEDLE)
+
+    def test_stash_that_was_dropped(self):
+        write(os.path.join(self.repo, "a.txt"), "edited\n")
+        g(self.repo, "stash")
+        g(self.repo, "stash", "drop")
+        self.assertKept(self.folder, *self.end(), self.NEEDLE)
+        self.assertKept(self.folder, *self.delete(), self.NEEDLE)
+
+    def test_failed_fsck_is_a_failed_check(self):
+        real = sr.git
+
+        def no_fsck(repo, *args, **kw):
+            return (False, "") if "fsck" in args else real(repo, *args, **kw)
+
+        with mock.patch.object(sr, "git", no_fsck):
+            self.assertKept(self.folder, *self.delete(), "could not list the commits")
+
+
+class CallerGitVariables(Base):
+    """Fix 3: GIT_ variables of the caller must not reach git."""
+
+    def test_git_dir_pointing_at_a_clean_repo_in_the_folder(self):
+        folder = self.make()
+        clean = self.clean_repo(folder, "clean")
+        work = os.path.join(folder, "work")
+        g(folder, "clone", self.bare, work)
+        g(work, "checkout", "-b", "feat")
+        self.commit(work)
+        g(work, "checkout", "main")
+        self.receipt()
+        with mock.patch.dict(os.environ, {"GIT_DIR": os.path.join(clean, ".git")}):
+            self.assertKept(folder, *self.end(), "refs/heads/feat has 1 commit")
+            self.assertKept(folder, *self.delete(), "refs/heads/feat has 1 commit")
+        self.assertTrue(os.path.isfile(os.path.join(work, ".git", "HEAD")))
+
+    def test_no_git_variable_of_the_caller_is_passed_on(self):
+        folder = self.make()
+        self.clean_repo(folder)
+        self.receipt()
+        real, envs = subprocess.run, []
+
+        def spy(cmd, *a, **k):
+            envs.append(k.get("env"))
+            return real(cmd, *a, **k)
+
+        mine = {"GIT_DIR": "x", "GIT_WORK_TREE": "x", "GIT_INDEX_FILE": "x", "git_config": "x"}
+        with mock.patch.object(sr.subprocess, "run", spy):
+            sr.git(os.path.join(folder, "repo"), "rev-parse", "HEAD")
+            with mock.patch.dict(os.environ, mine):
+                sr.git(os.path.join(folder, "repo"), "rev-parse", "HEAD")
+        self.assertEqual(len(envs), 2)
+        for env in envs:
+            self.assertIsNotNone(env)
+            for name in env:
+                if name.upper().startswith("GIT_"):
+                    self.assertIn(name, ("GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT"))
+
+
+class Remotes(Base):
+    """Fix 4: which remotes count as pushed."""
+
+    def lonely(self, folder):
+        """A repo with one commit that is on no remote at all."""
+        repo = os.path.join(folder, "repo")
+        os.mkdir(repo)
+        g(repo, "init")
+        write(os.path.join(repo, "a.txt"))
+        g(repo, "add", "-A")
+        g(repo, "commit", "-m", "only here")
+        return repo
+
+    def test_remote_that_is_the_repo_itself(self):
+        folder = self.make()
+        repo = self.lonely(folder)
+        self.receipt()
+        g(repo, "remote", "add", "origin", repo)
+        g(repo, "fetch", "origin")
+        self.assertKept(folder, *self.end(), "never counts as pushed")
+        self.assertKept(folder, *self.delete(), "never counts as pushed")
+        self.assertTrue(os.path.isfile(os.path.join(repo, "a.txt")))
+
+    def test_remote_that_is_a_dot(self):
+        folder = self.make()
+        repo = self.lonely(folder)
+        self.receipt()
+        g(repo, "remote", "add", "origin", ".")
+        g(repo, "fetch", "origin")
+        self.assertKept(folder, *self.delete(), "never counts as pushed")
+
+    def test_two_repos_in_the_folder_that_point_at_each_other(self):
+        folder = self.make()
+        one = self.lonely(folder)
+        two = os.path.join(folder, "two")
+        g(folder, "clone", one, two)
+        g(one, "remote", "add", "origin", "file:///" + two.replace(os.sep, "/").lstrip("/"))
+        g(one, "fetch", "origin")
+        self.receipt()
+        code, out = self.delete()
+        self.assertKept(folder, code, out, "never counts as pushed")
+        self.assertEqual(out.count("never counts as pushed"), 2, out)
+
+    def test_folder_on_this_disk_does_not_count_without_the_test_switch(self):
+        folder = self.make()
+        repo = self.clean_repo(folder)
+        self.receipt()
+        code, out = self.end()
+        self.assertEqual(code, 0, out)  # with the switch, as in every other test
+        self.assertIn("TEST-SWITCH", out)
+        with mock.patch.dict(os.environ):
+            del os.environ[SWITCH]
+            self.assertKept(folder, *self.end(), "is a folder on this disk")
+            code, out = self.delete()
+            self.assertKept(folder, code, out, "is a folder on this disk")
+            self.assertNotIn("TEST-SWITCH", out)
+        self.assertTrue(os.path.isfile(os.path.join(repo, "a.txt")))
+
+    def test_how_an_address_is_placed(self):
+        folder = self.make()
+        repo = self.clean_repo(folder)
+        top = sr.norm(sr.lp(folder))
+        for url, kind in (("https://github.com/o/r.git", "net"),
+                          ("https://user@github.com/o/r.git", "net"),
+                          ("ssh://git@github.com:22/o/r.git", "net"),
+                          ("git@github.com:o/r.git", "net"),
+                          ("gh-alias:o/r.git", "net"),
+                          ("https://localhost/o/r.git", "odd"),
+                          ("git@localhost:o/r.git", "odd"),
+                          ("ext::sh -c x", "odd"),
+                          ("ftp://host/r.git", "odd"),
+                          (".", "inside"),
+                          ("../other", "inside"),
+                          (repo, "inside"),
+                          (os.path.join(folder, "elsewhere"), "inside"),
+                          ("file:///" + repo.replace(os.sep, "/").lstrip("/"), "inside"),
+                          (self.bare, "disk"),
+                          ("file:///" + self.bare.replace(os.sep, "/").lstrip("/"), "disk")):
+            self.assertEqual(sr.remote_kind(repo, url, top), kind, url)
+
+    def test_remote_moved_ahead_gets_a_true_reason(self):  # S2: words only, no fetch
+        folder = self.make()
+        self.clean_repo(folder)
+        self.receipt()
+        other = os.path.join(self.top, "other-clone")
+        g(self.top, "clone", self.bare, other)
+        self.commit(other)
+        g(other, "push", "origin", "main")
+        code, out = self.end("job1", "--online")
+        self.assertKept(folder, code, out, "if the remote moved ahead, fetch and run again")
+        self.assertNotIn("is not on the remote right now", out)
+
+    def test_remote_name_is_passed_to_git_after_two_dashes(self):  # L4
+        folder = self.make()
+        self.clean_repo(folder)
+        self.receipt()
+        real, calls = sr.git, []
+
+        def spy(repo, *args, **kw):
+            calls.append(args)
+            return real(repo, *args, **kw)
+
+        with mock.patch.object(sr, "git", spy):
+            self.assertEqual(self.end("job1", "--online")[0], 0)
+        asked = [a for a in calls if "ls-remote" in a]
+        self.assertTrue(asked)
+        for a in asked:
+            self.assertEqual(a[-2:], ("--", "origin"))
+
+    def test_remote_with_a_name_that_is_not_plain_is_not_counted(self):  # L4
+        folder = self.make()
+        repo = self.clean_repo(folder)
+        self.receipt()
+        cfg = os.path.join(repo, ".git", "config")
+        with open(cfg, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('[remote "origin"]', text)
+        with open(cfg, "w", encoding="utf-8") as f:
+            f.write(text.replace('[remote "origin"]', '[remote "--upload-pack=x"]'))
+        self.assertKept(folder, *self.delete(), "name that is not plain")
+
+
+class Submodule(Base):
+    """Fix 5 (S3): commits of a submodule that was switched off."""
+
+    def test_unpushed_commit_of_a_submodule_that_was_switched_off(self):
+        folder = self.make()
+        repo = self.clean_repo(folder)
+        lib = os.path.join(self.top, "lib-src")
+        os.mkdir(lib)
+        g(lib, "init")
+        self.commit(lib, "lib.txt", "lib one")
+        lib_bare = tempfile.mkdtemp(dir=self.top, suffix=".git")
+        g(self.top, "clone", "--bare", lib, lib_bare)
+        g(repo, "-c", "protocol.file.allow=always", "submodule", "add", lib_bare, "sub")
+        g(repo, "commit", "-m", "add sub")
+        g(repo, "push", "origin", "main")
+        self.receipt()
+        code, out = self.end()
+        self.assertEqual(code, 0, out)  # all pushed, submodule on
+
+        self.commit(os.path.join(repo, "sub"), "work.txt", "never pushed")
+        self.assertKept(folder, *self.end(), "not pushed")  # submodule on: seen before too
+        g(repo, "submodule", "deinit", "-f", "sub")
+        self.assertEqual(os.listdir(os.path.join(repo, "sub")), [])
+        code, out = self.end()
+        self.assertKept(folder, code, out, "git folder of a submodule")
+        self.assertIn("not pushed", out)
+        self.assertKept(folder, *self.delete(), "git folder of a submodule")
+        self.assertTrue(os.path.isfile(os.path.join(repo, ".git", "modules", "sub", "HEAD")))
+
+
+class Receipt(Ready):
+    """Fix 6 (S4): the receipt must be this job's and say something."""
+
+    def rec(self):
+        return sr.receipt_path(self.root, "job1")
+
+    def test_receipt_older_than_the_job(self):
+        with open(sr.ledger_path(self.root), encoding="utf-8") as f:
+            made = json.loads(f.readline())["at"]
+        os.utime(self.rec(), (made - 3600, made - 3600))
+        self.assertKept(self.folder, *self.end(), "receipt is older than the job")
+        self.assertKept(self.folder, *self.delete(), "receipt is older than the job")
+
+    def test_make_refuses_a_job_whose_receipt_is_already_there(self):
+        self.receipt("job2")
+        code, out = run("make", "--root", self.root, "--job", "job2")
+        self.assertEqual(code, 2, out)
+        self.assertIn("receipt for this job name is already there", out)
+        self.assertFalse(os.path.lexists(os.path.join(self.root, "job2")))
+
+    def test_receipt_with_no_real_text(self):
+        for junk in (b"\x00", b"\x00\x00\n", b"...\n", b"\xff\xfe\n"):
+            with open(self.rec(), "wb") as f:
+                f.write(junk)
+            self.assertKept(self.folder, *self.delete(), "no real text")
+
+    def test_receipt_under_another_letter_case(self):
+        os.rename(self.rec(), os.path.join(os.path.dirname(self.rec()), "JOB1.md"))
+        code, out = self.delete()
+        self.assertEqual(code, 1, out)  # "no receipt" where the file system tells case apart
+        self.assertTrue("letter case" in out or "no receipt" in out, out)
+        self.assertTrue(os.path.isdir(self.folder))
+
+    def test_good_receipt_still_passes(self):
+        self.assertWouldGo()
+
+
+class InsideGit(Ready):
+    """L1: a file a person put inside the git folder is nowhere else."""
+
+    def test_notes_file_in_the_git_folder(self):
+        write(os.path.join(self.repo, ".git", "my-notes.md"), "only here\n")
+        self.assertKept(self.folder, *self.delete(), "my-notes.md")
+
+    def test_hook_in_the_git_folder(self):
+        write(os.path.join(self.repo, ".git", "hooks", "pre-push"), "#!/bin/sh\n")
+        self.assertKept(self.folder, *self.delete(), "hooks/pre-push")
+
+
+def all_ids():
+    ids = []
+
+    def walk(suite):
+        for t in suite:
+            if isinstance(t, unittest.TestSuite):
+                walk(t)
+            else:
+                ids.append(t.id().split(".", 1)[1])
+
+    walk(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]))
+    return sorted(ids)
+
+
+def main():
+    """--parts N: run N parts at once (3 at most). --part K/N: run one part. Else: unittest."""
+    args = sys.argv[1:]
+    if args[:1] == ["--parts"]:
+        n = max(1, min(3, int(args[1])))
+        procs = [subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "--part",
+                                   "%d/%d" % (k, n)] + args[2:], stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True) for k in range(1, n + 1)]
+        worst = 0
+        for k, p in enumerate(procs, 1):
+            out = p.communicate()[0]
+            print("===== part %d/%d: exit %d =====\n%s" % (k, n, p.returncode, out))
+            worst = max(worst, abs(p.returncode))
+        print("ALL PARTS OK" if worst == 0 else "SOME PART FAILED")
+        return worst
+    if args[:1] == ["--part"]:
+        k, n = (int(x) for x in args[1].split("/"))
+        ids = all_ids()[k - 1::n]  # every n-th test, so slow classes are spread out
+        prog = unittest.main(argv=[sys.argv[0]] + args[2:] + ids, exit=False)
+        return 0 if prog.result.wasSuccessful() else 1
+    prog = unittest.main(exit=False)
+    return 0 if prog.result.wasSuccessful() else 1
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(main())
