@@ -87,14 +87,16 @@ Windows PowerShell does not expand `~`.
   marks: the Order starts with the word Standing, or the words "standing lane"
   are in the Order or the Result. The letters alone are not a mark, so "standing
   rule", "outstanding" and "understanding" leave the row in the count.
-- Test 2: a link needs `://`. The bare word http, as in "HTTP 200", is not one.
-  The count reads the last 24 hours. The second read asks Notion for "the past
-  1 day", which Notion reads back to yesterday, so it may hold more orders than
-  the count found. Only the orders the count found are judged. Each of them
-  must be in the second read: one missing is NOT READ. The second read is
-  sorted highest order number first, as the count is, and holds up to 100 rows.
-  Only for this second read is `has_more` true accepted, when every counted
-  order is in it.
+- Test 2: one short SQL read, so the answer is small enough for the hourly
+  session to save. A link needs `://`. The bare word http, as in "HTTP 200", is
+  not one. A Notion page id written out in the Result also counts: 32 letters
+  and digits in a row, or the same with dashes, with no more on either side (a
+  40 character commit id is not one). SQL cannot see a link Notion shows as a
+  mention, or a link shown under other words, so an order whose only proof is
+  one of those is counted as having no link. The number can be too high and is
+  never too low: the test can fail when it should pass, never the other way.
+  The whole Result is not read again in rows mode: that answer was 133,161
+  characters for 33 orders on 2026-12-24, too long for the session to save.
 - Test 5: only the newest dated line of the Result, taken from its first and
   last line. A number only.
 

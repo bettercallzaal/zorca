@@ -34,70 +34,11 @@
     "436074f5adac8158b1b9d0c485147d9c"
    ],
    "owner_order": "ORD-2394",
-   "question": "How many orders set to Done today have no proof link?",
-   "meaning": "Today: Status is Done and the row was edited in the last 24 hours (the board keeps no time for a status change). The SQL finds rows with no :// in the Result, so the bare word http, as in HTTP 200, is not taken for a link. SQL hides the links that Notion shows as mentions, so the same rows are read again in rows mode, and a row with a mention, a link or a Notion page id is not counted. The second read asks Notion for the past 1 day, which Notion reads back to yesterday, not 24 hours, so it may hold more orders than the count found. Only the orders the count found are judged, and each of them must be in the second read: one missing is NOT READ. The second read is sorted highest order number first, as the count is, and holds up to 100 rows; cut at 100 it is still read when every counted order is in it.",
+   "question": "How many orders set to Done today have no proof link that the query can see?",
+   "meaning": "Today: Status is Done and the row was edited in the last 24 hours (the board keeps no time for a status change). One short SQL read judges it, so the answer is small enough for the hourly session to save. A row is not counted when its Result holds :// (the bare word http, as in HTTP 200, is not taken for a link) or a Notion page id written out: 32 letters and digits in a row, or the same with dashes, with no more of them on either side, so a 40 character commit id is not a page id. SQL cannot see a link Notion shows as a mention, or a link shown under other words, so an order whose only proof is one of those is counted as having no link. The number can therefore be too high and is never too low: this test can fail when it should pass, and cannot pass when it should fail. The whole Result is not read again in rows mode: on 2026-12-24 that answer was 133,161 characters for 33 orders, too long for the session to save.",
    "kind": "sql",
-   "hit": "SELECT \"Order ID\" AS id, COALESCE(\"Agent\", '') AS agent FROM \"{orders}\" WHERE \"Status\" = 'Done' AND datetime(\"Last edited time\") >= datetime('now', '-24 hours') AND instr(COALESCE(\"Result\", ''), '://') = 0",
-   "recheck": {
-    "save_as": "T2-rows.json",
-    "tool": "notion-query-data-sources",
-    "arguments": {
-     "data": {
-      "mode": "rows",
-      "data_source_url": "{orders}",
-      "filter": {
-       "type": "group",
-       "operator": "and",
-       "filters": [
-        {
-         "type": "property",
-         "property": "Status",
-         "propertyType": "select",
-         "operator": "enum_is",
-         "value": {
-          "type": "exact",
-          "value": "Done"
-         }
-        },
-        {
-         "type": "property",
-         "property": "Last edited time",
-         "propertyType": "last_edited_time",
-         "operator": "date_is_within",
-         "value": {
-          "type": "relative",
-          "value": "custom",
-          "direction": "past",
-          "unit": "day",
-          "count": 1
-         }
-        },
-        {
-         "type": "property",
-         "property": "Result",
-         "propertyType": "text",
-         "operator": "string_does_not_contain",
-         "value": {
-          "type": "exact",
-          "value": "://"
-         }
-        }
-       ]
-      },
-      "filter_properties": [
-       "Order ID",
-       "Result"
-      ],
-      "sort": [
-       {
-        "property": "Order ID",
-        "direction": "descending"
-       }
-      ],
-      "limit": 100
-     }
-    }
-   },
+   "hit": "SELECT \"Order ID\" AS id, COALESCE(\"Agent\", '') AS agent FROM \"{orders}\" WHERE \"Status\" = 'Done' AND datetime(\"Last edited time\") >= datetime('now', '-24 hours') AND instr(COALESCE(\"Result\", ''), '://') = 0 AND NOT ((' ' || COALESCE(\"Result\", '') || ' ') GLOB '*[^0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][^0-9a-f]*' OR (' ' || COALESCE(\"Result\", '') || ' ') GLOB '*[^0-9a-f/-][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][^0-9a-f-]*')",
+   "row_limit": 5,
    "pass_when": {
     "max": 0
    }

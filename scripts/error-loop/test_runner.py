@@ -26,6 +26,17 @@ ROW_B = "b" * 32
 H = dt.timedelta(hours=1)
 
 
+def load_done_proof_check():
+    """The link reader in scripts/done-proof-check (ORD-2394), to compare test 2's query with."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("done_proof_check", os.path.join(HERE, os.pardir, "done-proof-check"))
+    spec = importlib.util.spec_from_loader("done_proof_check", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
 def counted(name, n, rows=None, at=NOW, limit=50):
     """A made-up answer in the shape the wrapped query returns."""
     at = runner.stamp(at)
@@ -72,9 +83,7 @@ class Base(unittest.TestCase):
         files = self.orca(tabs=tabs)
         made = {
             "T1.json": counted("T1", t1, at=now, limit=5),
-            "T2.json": counted("T2", t2, at=now),
-            "T2-rows.json": {"results": [{"Order ID": str(9000 - i), "Result": "made-up text, no link"}
-                                         for i in range(t2)], "has_more": False},
+            "T2.json": counted("T2", t2, at=now, limit=5),
             "T5.json": counted("T5", t5, at=now, limit=5),
             "CANARY.json": counted("CANARY", canary, at=now, limit=1),
             "errors.json": counted("errors", len(errors), rows=list(errors), at=now),
@@ -110,7 +119,7 @@ class Queries(Base):
     def test_every_query_is_one_read_only_select_with_no_placeholder_left(self):
         qs = runner.queries(SPEC, NOW)
         self.assertEqual(sorted(q["save_as"] for q in qs), sorted(
-            ["T1.json", "T2.json", "T2-rows.json", "T3.json", "T5.json", "CANARY.json", "errors.json", "owners.json"]))
+            ["T1.json", "T2.json", "T3.json", "T5.json", "CANARY.json", "errors.json", "owners.json"]))
         for q in qs:
             text = json.dumps(q)
             self.assertNotIn("{orders}", text)
@@ -224,87 +233,40 @@ class Verdicts(Base):
 
 
 class TestTwoLinks(Base):
-    def run_t2(self, results):
-        rows = [(9000 - i, "") for i in range(len(results))]
-        self.put("T2.json", counted("T2", len(results), rows=rows))
-        self.put("T2-rows.json", {"results": [{"Order ID": str(9000 - i), "Result": r}
-                                              for i, r in enumerate(results)], "has_more": False})
-        return runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)
+    """Test 2 is one short SQL read. What the query counts is in the class Sql below."""
 
-    def test_a_link_notion_shows_as_a_mention_is_a_link(self):
-        mention = 'Done, see <mention-page url="https://www.notion.so/' + "c" * 32 + '">the page</mention-page>'
-        self.assertEqual(self.run_t2([mention])[:2], (runner.PASS, 0))
-
-    def test_markdown_link_and_notion_page_id_are_links(self):
-        self.assertEqual(self.run_t2(["Proof: [the page](https://notion.example/x)", "proof is page " + "d" * 32])[0], runner.PASS)
-        self.assertEqual(self.run_t2(["Proof: <mention url=\"notion://page/1\"/>"])[0], runner.PASS)
-
-    def test_no_link_at_all_is_flagged_and_counted(self):
-        verdict, n, why = self.run_t2(["all done, trust me", "Done, see <mention-page url=\"https://x.example/a\"/>", None])
-        self.assertEqual((verdict, n), (runner.FAIL, 2))
-        self.assertIn("2 of 3", why)
-
-    def test_second_read_missing_or_different_is_not_read(self):
-        self.put("T2.json", counted("T2", 1, rows=[(9000, "")]))
-        self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[0], runner.NOT_READ)
-        self.put("T2-rows.json", {"results": [{"Order ID": "8999", "Result": "x"}], "has_more": False})
-        self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[0], runner.NOT_READ)
-        self.put("T2-rows.json", {"results": [{"Order ID": "9000", "Result": "x"}]})
-        self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[0], runner.NOT_READ)
-        self.put("T2-rows.json", {"results": [{"Order ID": "9000", "Result": "x"}] * 2, "has_more": False})
-        self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[0], runner.NOT_READ)
-
-    def second(self, found, rows, has_more=False):
-        """`found` orders in the count (the highest 50 ids come back), `rows` of (id, Result) in the second read."""
-        self.put("T2.json", counted("T2", found, rows=[(9000 - i, "") for i in range(min(found, 50))]))
-        self.put("T2-rows.json", {"results": [{"Order ID": str(i), "Result": r} for i, r in rows], "has_more": has_more})
-        return runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)
-
-    def test_second_read_may_hold_more_orders_and_only_the_counted_ones_are_judged(self):
-        # Notion reads "the past 1 day" back to yesterday; the count reads 24 hours.
-        link = "see https://x.example/a"
-        verdict, n, why = self.second(2, [(9000, "no link"), (8999, link), (8998, "yesterday, no link"), (8997, "yesterday")])
-        self.assertEqual((verdict, n), (runner.FAIL, 1))
-        self.assertIn("1 of 2", why)
-        self.assertEqual(self.second(2, [(9000, link), (8999, link), (8998, "yesterday, no link")])[:2], (runner.PASS, 0))
-
-    def test_an_order_the_count_found_missing_from_a_longer_second_read_is_not_read(self):
-        verdict, n, why = self.second(2, [(9000, "x"), (8998, "x"), (8997, "x")])
-        self.assertEqual((verdict, n), (runner.NOT_READ, None))
-        self.assertIn("every order the count found", why)
-
-    def test_second_read_cut_at_100_is_read_when_it_holds_every_counted_order(self):
-        rows = [(9000 - i, "no link") for i in range(100)]
-        verdict, n, why = self.second(60, rows, has_more=True)
-        self.assertEqual((verdict, n), (runner.FAIL, 50))
-        self.assertIn("10 more not read", why)
-        # All 50 that were read have a link and 10 were not read: that is no pass.
-        linked = [(i, "see https://x.example/a") for i, _ in rows]
-        self.assertEqual(self.second(60, linked, has_more=True)[0], runner.NOT_READ)
-        # Cut, and a counted order is not among the rows that came back.
-        self.assertEqual(self.second(60, rows[1:], has_more=True)[0], runner.NOT_READ)
-
-    def test_the_second_read_asks_for_the_highest_ids_first_like_the_count(self):
-        data = BY_ID["T2"]["recheck"]["arguments"]["data"]
-        self.assertEqual(data["sort"], [{"property": "Order ID", "direction": "descending"}])
-        self.assertEqual(data["limit"], 100)
-        self.assertIn("ORDER BY id DESC LIMIT 50", runner.wrap("T2", "SELECT 1", runner.limit_of(BY_ID["T2"], SPEC)))
-
-    def test_more_orders_in_the_second_read_two_runs_in_a_row_is_not_the_loop_down(self):
-        for hour in (0, 1):
-            now = NOW + hour * H
-            files = self.world(now, t2=2)
-            self.put("T2-rows.json", {"results": [{"Order ID": str(9000 - i), "Result": "made-up text, no link"}
-                                                  for i in range(5)], "has_more": False}, now)
-            lines = []
-            self.assertEqual(runner.run(SPEC, self.answers, self.state, now, files, lines.append, first_run=not hour), 0)
-            self.assertEqual(self.results(lines)["T2"], "FAIL")
-            self.assertTrue(any(l.startswith("RESULT | T2 | FAIL | 2 | 2 of 2 ") for l in lines))
-            self.assertFalse(any("the loop is down" in l for l in lines))
-
-    def test_no_candidates_passes_without_the_second_read(self):
-        self.put("T2.json", counted("T2", 0))
+    def test_the_count_is_the_verdict(self):
+        self.put("T2.json", counted("T2", 27, limit=5))
+        self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW), (runner.FAIL, 27, "27 found"))
+        self.put("T2.json", counted("T2", 0, limit=5))
         self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[:2], (runner.PASS, 0))
+
+    def test_no_whole_result_is_asked_for_so_the_answer_stays_short(self):
+        # The rows read of every Result was 133,161 characters for 33 orders on 2026-12-24.
+        self.assertNotIn("recheck", BY_ID["T2"])
+        qs = runner.queries(SPEC, NOW)
+        self.assertNotIn("T2-rows.json", [q["save_as"] for q in qs])
+        self.assertEqual([q["arguments"]["data"]["mode"] for q in qs if q["tool"] == "notion-query-data-sources"], ["sql"] * 6)
+        self.assertEqual(runner.limit_of(BY_ID["T2"], SPEC), 5)
+        # Each wrapped answer line holds a test name, a count or one id and a short agent or level: no row text.
+        for q in qs:
+            if q["tool"] == "notion-query-data-sources":
+                self.assertIn("SELECT '%s' AS test, 'count' AS kind" % q["save_as"][:-5], q["arguments"]["data"]["query"])
+
+    def test_a_leftover_second_read_file_changes_nothing(self):
+        self.put("T2.json", counted("T2", 2, limit=5))
+        self.put("T2-rows.json", {"results": [], "has_more": False})
+        self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[:2], (runner.FAIL, 2))
+
+    def test_a_cut_or_short_answer_is_not_read(self):
+        data = counted("T2", 9, limit=5)
+        data["results"].pop()
+        self.put("T2.json", data)
+        self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[0], runner.NOT_READ)
+        data = counted("T2", 9, limit=5)
+        data["has_more"] = True
+        self.put("T2.json", data)
+        self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[0], runner.NOT_READ)
 
 
 class TestThreeLivePages(Base):
@@ -760,8 +722,49 @@ class Sql(unittest.TestCase):
         self.assertEqual(self.t2("no address at all"), 1)
         self.assertEqual(self.t2("proof https://made-up.example/x"), 0)
         self.assertNotIn("'http'", BY_ID["T2"]["hit"])
-        rows_filter = BY_ID["T2"]["recheck"]["arguments"]["data"]["filter"]["filters"]
-        self.assertEqual([f["value"]["value"] for f in rows_filter if f["property"] == "Result"], ["://"])
+        self.assertEqual(self.t2(None), 1)
+
+    def test_t2_a_page_id_the_query_can_see_is_a_link(self):
+        page = "0123456789abcdef0123456789abcdef"
+        dashed = "01234567-89ab-cdef-0123-456789abcdef"
+        for text in ("proof is page " + page, page, page + ".", "(" + page + ")", "line one\n" + page + "\nline three",
+                     "page " + dashed + ".", dashed, "id=" + dashed):
+            self.assertEqual(self.t2(text), 0, text)
+
+    def test_t2_a_commit_id_or_other_long_run_is_not_a_page_id(self):
+        page = "0123456789abcdef0123456789abcdef"
+        dashed = "01234567-89ab-cdef-0123-456789abcdef"
+        for text in ("commit " + page + "01234567", "a" + page, page + "f", page[:31], page.upper(),
+                     "x/" + dashed, "x-" + dashed, dashed + "-1", dashed + "a", dashed[:35], dashed.upper()):
+            self.assertEqual(self.t2(text), 1, text)
+
+    def test_t2_the_query_and_the_link_reader_agree_on_page_ids(self):
+        # The patterns the rows read used: the reader in scripts/done-proof-check and a bare 32 character id.
+        reader = load_done_proof_check()
+        bare = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", re.ASCII)
+        page = "0123456789abcdef0123456789abcdef"
+        dashed = "01234567-89ab-cdef-0123-456789abcdef"
+        seps = ["", " ", "\n", ".", "/", "-", "a", "f", "0", "g", "A", "_", "(", ")", "[", "]", "*", "?", "%", "'"]
+        for core in (page, dashed, page[:31], dashed[:35], page + "0123", dashed + "-" + page):
+            for before in seps:
+                for after in seps:
+                    text = before + core + after
+                    seen = bool(bare.search(text)) or bool(reader.NOTION_ID.search(text))
+                    self.assertEqual(self.t2(text), 0 if seen else 1, repr(text))
+
+    def test_t2_can_fail_when_it_should_pass_and_never_the_other_way(self):
+        reader = load_done_proof_check()
+        bare = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", re.ASCII)
+        # What SQL shows of a mention or a named link is its words only: counted, though the rows read saw a link.
+        for words in ("Proof: the made-up page", "see made-up laws.md on main"):
+            self.assertEqual(self.t2(words), 1)
+        # Whatever the query clears, the link reader clears too.
+        for text in ("page 0123456789abcdef0123456789abcdef", "01234567-89ab-cdef-0123-456789abcdef", "at https://made-up.example/x"):
+            self.assertEqual(self.t2(text), 0)
+            self.assertTrue(reader.links_in(text) or bare.search(text))
+        # A file name Notion links by itself is no proof for the reader. SQL shows its words only, so it is counted.
+        self.assertEqual(reader.links_in("[NOTES.md](http://NOTES.md)"), [])
+        self.assertEqual(self.t2("NOTES.md"), 1)
 
     def t5(self, result):
         return self.ask("T5", [self.open_row(1, result, status="Needs check", urgent="__NO__")])[0]
@@ -796,8 +799,7 @@ class MustFix(Base):
 
     def test_1_http_200_reaches_the_link_reader_and_is_no_link(self):
         self.assertIn("'://'", BY_ID["T2"]["hit"])
-        self.put("T2.json", counted("T2", 1, rows=[(9000, "")]))
-        self.put("T2-rows.json", {"results": [{"Order ID": "9000", "Result": "checked, HTTP 200"}], "has_more": False})
+        self.put("T2.json", counted("T2", 1, rows=[(9000, "")], limit=5))
         self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[:2], (runner.FAIL, 1))
 
     def damage_the_fail_line(self):

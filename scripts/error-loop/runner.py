@@ -48,8 +48,6 @@ Exit codes: run 0 ran, 2 could not run. watchdog 0 fine, 2 the loop is down.
 """
 import argparse
 import datetime as dt
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
@@ -83,7 +81,6 @@ DATED_NAME = re.compile(
     r"\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}\b"
     r"|\b\d{4}-\d{2}-\d{2}\b")
 MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec"
-BARE_PAGE_ID = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", re.ASCII)
 PASS, FAIL, NOT_READ = "PASS", "FAIL", "NOT READ"
 
 
@@ -108,22 +105,6 @@ def stamp(when):
 def read_json(path):
     with open(path, encoding="utf-8-sig") as fh:
         return json.load(fh)
-
-
-def links_in(text):
-    """Links in a Result, by the same reader scripts/done-proof-check uses (ORD-2394)."""
-    path = os.path.join(HERE, os.pardir, "done-proof-check")
-    loader = importlib.machinery.SourceFileLoader("done_proof_check", path)
-    spec = importlib.util.spec_from_loader("done_proof_check", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod.links_in(text)
-
-
-def has_proof_link(text):
-    """A web link, a link Notion shows as a mention, or a Notion page id."""
-    text = text if isinstance(text, str) else ""
-    return bool(links_in(text)) or bool(BARE_PAGE_ID.search(text))
 
 
 # ---------- the tests file ----------
@@ -238,7 +219,7 @@ def hit_of(test, spec, now):
 
 
 def limit_of(test, spec):
-    """How many rows come back with the count. Only test 2 uses the rows; the rest keep a few as a check."""
+    """How many rows come back with the count. No test judges the rows: a few are kept as a check."""
     return int(test.get("row_limit", spec["row_limit"]))
 
 
@@ -259,8 +240,6 @@ def queries(spec, now=None):
     for t in spec["tests"]:
         if t["kind"] == "sql":
             sql(t["id"], t["id"] + ".json", hit_of(t, spec, now), spec["orders_table"], limit_of(t, spec))
-            if "recheck" in t:
-                out.append(json.loads(fill(json.dumps(t["recheck"]), spec)))
         elif t["kind"] == "search":
             out.append({"save_as": t["save_as"], "tool": t["tool"], "arguments": t["arguments"]})
     eq = spec["errors_query"]
@@ -285,9 +264,7 @@ def file_fresh(path, now):
         raise NotRead("answer file is dated in the future")
 
 
-def results_of(path, now, cut_ok=False):
-    """The rows of one answer. cut_ok: has_more true is accepted (the second read of test 2,
-    which may hold more orders than the count found); a missing has_more never is."""
+def results_of(path, now):
     file_fresh(path, now)
     try:
         raw = read_json(path)
@@ -295,7 +272,7 @@ def results_of(path, now, cut_ok=False):
         raise NotRead("answer is not readable JSON")
     if not isinstance(raw, dict) or not isinstance(raw.get("results"), list):
         raise NotRead("answer has no results list")
-    if raw.get("has_more") is not False and not (cut_ok and raw.get("has_more") is True):
+    if raw.get("has_more") is not False:
         raise NotRead("answer cut short: has_more is not false")
     return raw["results"]
 
@@ -342,29 +319,7 @@ def read_counted(path, name, limit, now, id_kind="int"):
 
 def judge_sql(test, spec, answers, now):
     n, rows = read_counted(os.path.join(answers, test["id"] + ".json"), test["id"], limit_of(test, spec), now)
-    if "recheck" not in test or n == 0:
-        return n, "%d found" % n
-    # The SQL cannot see a link Notion shows as a mention: read the same rows again in rows mode.
-    again = results_of(os.path.join(answers, test["recheck"]["save_as"]), now, cut_ok=True)
-    texts = {}
-    for r in again:
-        if not isinstance(r, dict) or "Order ID" not in r or "Result" not in r:
-            raise NotRead("second read has other columns")
-        try:
-            texts[int(r["Order ID"])] = r["Result"]
-        except (TypeError, ValueError):
-            raise NotRead("second read has an odd order number")
-    # The second read may hold more orders: Notion reads "the past 1 day" back to yesterday,
-    # the count reads 24 hours. Every order the count found must be in it, each once.
-    want = {rid for rid, _ in rows}
-    if len(texts) != len(again) or not want <= set(texts):
-        raise NotRead("second read does not hold every order the count found")
-    no_link = sum(1 for rid in want if not has_proof_link(texts[rid]))
-    unread = n - len(rows)
-    if unread and not no_link:
-        raise NotRead("answer cut short: %d of %d were not read again" % (unread, n))
-    return no_link, "%d of %d have no link, mentions counted as links%s" % (
-        no_link, len(rows), (", %d more not read" % unread) if unread else "")
+    return n, "%d found" % n
 
 
 def judge_search(test, spec, answers, now):
