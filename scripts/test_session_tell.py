@@ -464,6 +464,47 @@ class Reader(Base):
             f.write('{"sid":"x","ev":"stop","ts":\n[1,2]\n{"sid":"y"}\nplain text\n')
         self.assertEqual(self.labels(700), [("my-lane", "finished")])
 
+    def hook_error(self, at):
+        path = os.path.join(self.d, "hook-error.txt")
+        with open(path, "w") as f:
+            f.write("made-up: session-tell hook could not run\n")
+        os.utime(path, (NOW + at, NOW + at))
+
+    def test_a_hook_error_newer_than_the_newest_line_is_a_warning_not_silence(self):
+        self.put("UserPromptSubmit", 0)
+        self.hook_error(600)
+        out, code = self.read(700)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertTrue(out.startswith("WARNING: the session-tell hook could not run at "))
+        self.assertIn("A session may have ended without telling anyone.", out)
+        self.assertNotIn(self.d, out)
+        self.assertNotIn("ack", out)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "pending.json")))
+        # Not marked by anything: it comes again on the next read.
+        self.assertEqual(self.read(800)[0], out)
+
+    def test_a_hook_error_with_no_line_at_all_is_a_warning(self):
+        self.hook_error(0)
+        self.assertTrue(self.read(700)[0].startswith("WARNING: "))
+
+    def test_a_hook_error_warning_comes_before_the_items(self):
+        self.put("Stop", 0, last_assistant_message="Done.")
+        self.hook_error(600)
+        lines = self.read(700)[0].splitlines()
+        self.assertTrue(lines[0].startswith("WARNING: "))
+        self.assertEqual(lines[1], "TO A CHECKER (1):")
+        self.assertEqual(self.ack(lines[-1].split()[-1]), 0)
+        self.assertEqual(len(self.read(800)[0].splitlines()), 1)
+
+    def test_a_hook_error_older_than_the_newest_line_says_nothing(self):
+        self.hook_error(0)
+        self.put("UserPromptSubmit", 0)
+        self.assertEqual(self.read(60), ("", 0))
+        self.hook_error(-100)
+        self.put("UserPromptSubmit", 100)
+        self.assertEqual(self.read(160), ("", 0))
+
     def test_told_does_not_grow_without_end(self):
         self.put("Stop", 0, sid="old", last_assistant_message="Done.")
         self.ack(self.read(700)[0].split()[-1])
