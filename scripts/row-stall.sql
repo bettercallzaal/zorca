@@ -4,7 +4,9 @@
 -- rows an owner can be woken for come first, and old Blocked rows can no longer push them off the list.
 -- total = how many rows are past their limit in all. status_total = how many of them have this row's status.
 -- If total is more than the rows you got, the list is cut: handle them and run it again, never read 100 as the
--- whole backlog. A status whose rows you got fewer of than its status_total is the one that was cut.
+-- whole backlog. A status whose rows you got fewer of than its status_total is the one that was cut. A whole
+-- status can also be missing from a cut list (Blocked comes last), and then no row carries its status_total:
+-- only total shows that cut, so look at total first.
 -- Columns checked against the live Agent orders schema on 2026-12-25: url, "Order ID", "Order", "Status", "Urgent", "Agent", "Created", "Result",
 -- "date:Claimed at:start", "date:Claimed at:is_datetime".
 -- Age is time since the newest dated line in "Result", not since the last edit (ORD-2234, Zaal 24 Dec 2026:
@@ -21,9 +23,15 @@
 --           always read as UTC: the same text written in local time (15:04 meant as Eastern) is read five (in
 --           summer four) hours too early, so a fresh row can be flagged. Write this form in UTC only.
 --   Board:  3:17 PM ET Thu Dec 24      the board's own form: 12-hour clock, ET, then the day
---           14:31 ET Wed Dec 23        24-hour clock; EST (or EDT in summer) in place of ET is read too
+--           14:31 ET Wed Dec 23        24-hour clock (two digits for the hour); here, and only here, EST (or
+--                                      EDT in summer) in place of ET is read too
 --           Thu Dec 24, 1:11 PM ET     the day, a comma, then the time ("about" may stand before the time)
 --           the day may also be written 24 Dec, and the weekday may be left out
+--   NOT read, so such a line is not a dated line: the 12-hour clock with EST or EDT (3:17 PM EST), a 12-hour
+--   time with a zero in front (03:17 PM ET), lowercase am or pm, a time with seconds, a comma after the weekday
+--   when the day follows the time (3:17 PM ET Thu, Dec 24), and "Dec 02" ("Dec 2" and "02 Dec" are read). A
+--   board time is read only when a space stands before it or it is the very start of Result: straight after a
+--   line break, a tab, "<br />" or "[" it is not read. These lean toward flagging.
 --   The day number is matched whole: on Dec 2, "Dec 22" and "12 Dec" are other days ("02 Dec" is still Dec 2).
 --   ET is New York time: UTC-4 from the second Sunday of March 07:00 UTC to the first Sunday of November
 --   06:00 UTC, else UTC-5. The offset is worked out for each of the hours, so on a clock-change day a line
@@ -32,6 +40,11 @@
 --   or EST) in that hour is read as the second one.
 -- A day with no time (2026-12-24, or Thu Dec 24) is NOT counted as activity: "due 2026-12-24" in an old line
 -- must not hide a stalled row. A time later than now is not counted.
+-- LEANS TOWARD HIDING, the one limit here that does so by more than the autumn hour: a clock time that is not
+-- an activity stamp (a deadline, a meeting time: "ship by 3:47 PM ET Thu Dec 24", "blocked until 2026-12-24
+-- 02:00") counts as activity once it has passed, and can hide a stalled row for up to one limit after that
+-- time (1 hour Open or Claimed, 2 Needs check, 6 Doing, 24 Blocked). After that the row is flagged again.
+-- The query cannot tell a deadline from a stamp. Write a deadline as a day with no time.
 -- Notion's SQL has no recursion, so the text is searched for each of the last 25 clock hours. For the UTC form,
 -- when one hour holds two dated lines, the one that comes first in the text is used. For the board form, a row is
 -- searched only if its text names one of the days those hours fall on, then for each clock hour, then for the
