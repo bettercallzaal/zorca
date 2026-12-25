@@ -34,7 +34,7 @@ No scheduled run (Zaal, 17 Dec 2026). Each run is one bounded job that Zaal or
 the seat starts: a batch of 20 rows at most, then stop. Read rows by SQL with a cut of the long columns;
 never fetch a whole page to decide.
 
-1. **Needs check rows, oldest first.** For each, run the live check its Result
+1. **Needs check rows, Urgent first, never by age (ORD-2286).** For each, run the live check its Result
    names: `gh pr view` for a PR, a fetch of the page, a read of the file. Write
    the dated check line saying what you read. Set Done only when every claim in
    the Result checked out live AND the row then has its 2 dated check lines

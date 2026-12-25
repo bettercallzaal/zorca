@@ -115,7 +115,7 @@ When a job asks for a fleet count (no hourly line, Zaal, 17 Dec 2026), write one
 
 ## Order maker and one watchdog (ORD-2237)
 
-New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull work from the TODAY view first, then BACKLOG oldest first. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.
+New work orders from outside your own lane go to the ORDER MAKER lane as a request. You still file these yourself: a send-back row, a row for your own lane's work, and an answer row. Pull work from the TODAY view first, then BACKLOG, Urgent first and never sorted by age (ORD-2286); the row order a query returns is not a ranking. The one watchdog replaces the separate watchers only on the day it is running (Zaal confirms the date); until then the existing watcher scripts, the watcher role and the "Restart a stuck watcher" go-list item stay in force. Details: `laws.md`.
 
 ## One coordinator per machine (ORD-2356)
 

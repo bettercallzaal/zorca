@@ -26,7 +26,7 @@ Everything else is set aside (ORD-2362). See step 4 below.
 
 ## Where work comes from
 
-- Rows in Agent orders titled `MINE: <what>`, Status Open (ORD-2157). Take the oldest first (ORD-2274 step 2).
+- Rows in Agent orders titled `MINE: <what>`, Status Open (ORD-2157). Take Urgent first, never by age (ORD-2286; replaces oldest first, ORD-2274 step 2).
 - When the seat hands you a row directly, take it next.
 - When there are no Open MINE rows, say so in one line to the seat and park (no tick, Zaal, 17 Dec 2026).
 
