@@ -39,12 +39,14 @@ A copy from before the two modes (641cc1a or older) has no --whole-folder and
 removes whole folders always. For such a copy also set SCRATCH_REAP_OLD_CLI=1:
 the switch is then left out and the default-mode steps are skipped.
 """
+import atexit
 import contextlib
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -119,6 +121,29 @@ def names_under(folder):
     return found
 
 
+PAIRS = {}  # ignore text -> a folder with a repo and its remote, made once
+
+
+def pushed_pair(ignore):
+    """A repo with one commit, pushed to a bare repo next to it. Real git makes it
+    once for each run of this file; each test gets its own full copy."""
+    if ignore not in PAIRS:
+        top = tempfile.mkdtemp(dir=os.environ.get("SCRATCH_REAP_TEST_DIR"))
+        atexit.register(sr.remove_tree, top)
+        bare, repo = os.path.join(top, "bare.git"), os.path.join(top, "repo")
+        g(top, "init", "--bare", bare)
+        os.mkdir(repo)
+        g(repo, "init")
+        write(os.path.join(repo, "a.txt"))
+        write(os.path.join(repo, ".gitignore"), ignore)
+        g(repo, "add", "-A")
+        g(repo, "commit", "-m", "one")
+        g(repo, "remote", "add", "origin", bare)
+        g(repo, "push", "-u", "origin", "main")
+        PAIRS[ignore] = top
+    return PAIRS[ignore]
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         switch = mock.patch.dict(os.environ, {SWITCH: "1"})
@@ -139,17 +164,13 @@ class Base(unittest.TestCase):
 
     def clean_repo(self, folder, name="repo", ignore="node_modules/\n"):
         """A repo inside the job folder with one commit, pushed to its own made-up remote."""
+        made = pushed_pair(ignore)
         self.bare = tempfile.mkdtemp(dir=self.top, suffix=".git")
-        g(self.top, "init", "--bare", self.bare)
+        shutil.copytree(os.path.join(made, "bare.git"), self.bare, dirs_exist_ok=True)
         repo = os.path.join(folder, name)
-        os.mkdir(repo)
-        g(repo, "init")
-        write(os.path.join(repo, "a.txt"))
-        write(os.path.join(repo, ".gitignore"), ignore)
-        g(repo, "add", "-A")
-        g(repo, "commit", "-m", "one")
-        g(repo, "remote", "add", "origin", self.bare)
-        g(repo, "push", "-u", "origin", "main")
+        shutil.copytree(os.path.join(made, "repo"), repo)
+        g(repo, "remote", "set-url", "origin", self.bare)
+        g(repo, "update-index", "--refresh")
         return repo
 
     def receipt(self, job="job1"):
@@ -183,6 +204,12 @@ class Base(unittest.TestCase):
 
     def delete(self, job="job1", *extra):
         return self.end(job, "--delete", "--online", *extra)
+
+    def ready(self):
+        """A job folder with one clean, pushed repo and a receipt."""
+        self.folder = self.make()
+        self.repo = self.clean_repo(self.folder)
+        self.receipt()
 
     def commit(self, repo, name="b.txt", msg="two"):
         write(os.path.join(repo, name))
@@ -988,9 +1015,7 @@ class Ready(Base):
 
     def setUp(self):
         super().setUp()
-        self.folder = self.make()
-        self.repo = self.clean_repo(self.folder)
-        self.receipt()
+        self.ready()
 
     def assertWouldGo(self):
         code, out = self.end()
@@ -2459,6 +2484,306 @@ class Round5(Ready):
         self.assertNotIn("BLOCKED", out)
         self.assertIn("file says changed", out)
         self.assertIn(" M scratch/j/node_modules/tracked.md", out)
+
+
+class Round6(Base):
+    """What the round 6 Linux review found at 2c2e770: a repo above the job
+    folder that git itself can not read. Git walks past it and says "not a git
+    repository", and that was taken as "no repo". Now git's "no repo" counts
+    only when the disk agrees. Default mode. Each test fails on that head,
+    except the two marked as a control."""
+
+    kept = Round3.kept
+    CANT_SAY = "git could not say whether a repo above the job folder covers it"
+
+    def setUp(self):
+        if OLD:
+            self.skipTest("a copy from before the two modes has no default mode")
+        super().setUp()
+
+    def above(self, bare=False, link=None):
+        """A made-up repo, with a scratch root of its own inside it. The repo
+        tracks a file in the job's node_modules; then the file is changed.
+        bare: a bare repo instead, which tracks no file on disk.
+        link: the root is reached through a junction (Windows) or a symlink
+        (elsewhere) inside the repo. "root": outer/scratch is the link.
+        "above": outer/joined is the link and the root is a real folder in
+        what it points at. Git does not add a file beyond a symlink, so off
+        Windows the file is only there, not tracked."""
+        outer = os.path.join(self.top, "outer")
+        root = os.path.join(outer, "scratch")
+        if bare:
+            g(self.top, "init", "--bare", outer)
+            os.mkdir(root)
+        elif link:
+            os.mkdir(outer)
+            g(outer, "init")
+            far = os.path.join(self.top, "elsewhere")
+            if link == "root":
+                os.makedirs(os.path.join(far, "real-root"))
+                link_dir(root, os.path.join(far, "real-root"))
+            else:
+                os.makedirs(os.path.join(far, "scratch"))
+                link_dir(os.path.join(outer, "joined"), far)
+                root = os.path.join(outer, "joined", "scratch")
+        else:
+            os.makedirs(root)
+            g(outer, "init")
+        code, out = run_default("make", "--root", root, "--job", "j")
+        self.assertEqual(code, 0, out)
+        tracked = os.path.join(root, "j", "node_modules", "tracked.md")
+        write(tracked, "first\n")
+        if link and os.name == "nt":
+            g(outer, "add", "-f", os.path.relpath(tracked, outer).replace(os.sep, "/"))
+            g(outer, "commit", "-m", "tracked")
+            write(tracked, "changed\n")
+            return outer, root, tracked
+        if link:
+            write(tracked, "changed\n")
+            return outer, root, tracked
+        if not bare:
+            g(outer, "add", "-f", "scratch/j/node_modules/tracked.md")
+            g(outer, "commit", "-m", "tracked")
+        write(tracked, "changed\n")
+        code, out = run_default("end", "--root", root, "--job", "j")  # still whole: kept
+        self.assertEqual(code, 1, out)
+        self.assertIn(self.CANT_SAY if bare else "a git repo above the job folder covers it", out)
+        return outer, root, tracked
+
+    def stays(self, root, tracked, *needles, say=None):
+        """Dry run, then --delete: kept both times, the file as it was."""
+        say = say or self.CANT_SAY
+        for extra in ((), ("--delete",)):
+            code, out = run_default("end", "--root", root, "--job", "j", *extra)
+            self.assertNotIn("REMOVED", out, out)
+            self.assertNotIn("WOULD-REMOVE", out, out)
+            self.assertTrue(os.path.isfile(tracked), "lost %s\n%s" % (tracked, out))
+            with open(tracked, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "changed\n", out)
+            self.assertEqual(code, 1, out)
+            self.assertIn(say, out)
+            self.assertIn("NOT-READ", out)
+            for needle in needles:
+                self.assertIn(needle, out)
+        return out
+
+    def test_repo_above_with_an_empty_head(self):
+        outer, root, tracked = self.above()
+        write(os.path.join(outer, ".git", "HEAD"), "")
+        self.stays(root, tracked, "git does not take as a repo", os.path.join(outer, ".git"))
+        self.assertEqual(sr.git_marks_above(sr.ways_up(root)[0]), ([os.path.join(outer, ".git")], []))
+
+    def test_repo_above_with_a_garbage_head(self):
+        outer, root, tracked = self.above()
+        write(os.path.join(outer, ".git", "HEAD"), "garbage, not a ref\n")
+        self.stays(root, tracked, "git does not take as a repo", os.path.join(outer, ".git"))
+
+    def test_git_file_above_that_points_nowhere(self):
+        outer, root, tracked = self.above()
+        os.rename(os.path.join(outer, ".git"), os.path.join(self.top, "moved-away"))
+        write(os.path.join(outer, ".git"), "gitdir: %s\n" % os.path.join(self.top, "nowhere"))
+        self.stays(root, tracked)  # git 2.56 has words of its own for it: kept before too
+        # Older git said "not a git repository: <path>", which was taken as "no
+        # repo". And whatever git says, the disk is asked: the plain sentence.
+        for words in ("fatal: not a git repository: %s" % os.path.join(self.top, "nowhere"),
+                      "fatal: not a git repository (or any of the parent directories): .git"):
+            with mock.patch.object(sr, "git", lambda *a, **k: (False, words)):
+                self.stays(root, tracked)
+        with mock.patch.object(sr, "git", lambda *a, **k: (False, words)):
+            self.stays(root, tracked, "git does not take as a repo", os.path.join(outer, ".git"))
+        self.assertEqual(sr.git_marks_above(sr.ways_up(root)[0]), ([os.path.join(outer, ".git")], []))
+
+    def test_bare_repo_above_with_a_broken_head(self):
+        outer, root, tracked = self.above(bare=True)
+        write(os.path.join(outer, "HEAD"), "garbage, not a ref\n")
+        self.stays(root, tracked, "holds objects and refs, as a bare repo does")
+
+    def test_bare_repo_above_with_no_head_at_all(self):
+        outer, root, tracked = self.above(bare=True)
+        os.remove(os.path.join(outer, "HEAD"))
+        self.stays(root, tracked, "holds objects and refs, as a bare repo does")
+
+    # Windows round 6: the root is reached through a junction (a symlink on
+    # Linux) below a repo. Git works from the real path and never sees that repo.
+
+    COVERS = "a git repo above the job folder covers it"
+
+    def can_link(self):
+        try:
+            link_dir(os.path.join(self.top, "probe-link"), self.outside)
+        except (OSError, subprocess.CalledProcessError) as e:
+            self.skipTest("this system does not let me make a link: %s" % e)
+
+    def test_root_that_is_a_link_or_junction_below_a_repo(self):
+        self.can_link()
+        outer, root, tracked = self.above(link="root")
+        out = self.stays(root, tracked, "above the link or junction at", say=self.COVERS)
+        self.assertIn(root, out)
+        if os.name == "nt":  # the repo above did track it, and still has it as changed
+            r = subprocess.run(["git", "status", "--porcelain"], cwd=outer, env=GIT_ENV,
+                               capture_output=True, text=True)
+            self.assertIn(" M scratch/j/node_modules/tracked.md", r.stdout)
+
+    def test_root_in_a_folder_that_is_a_link_or_junction_below_a_repo(self):
+        self.can_link()
+        outer, root, tracked = self.above(link="above")
+        self.stays(root, tracked, "above the link or junction at",
+                   os.path.join(outer, "joined"), say=self.COVERS)
+
+    def test_repo_in_the_middle_of_a_chain_of_links(self):
+        # first-link -> outer/scratch, itself a link -> elsewhere/real-root. The repo
+        # is above neither the path as given nor the real path.
+        self.can_link()
+        outer, root, tracked = self.above(link="root")
+        first = os.path.join(self.top, "first-link")
+        link_dir(first, root)
+        self.stays(first, tracked, "above the link or junction at", root, say=self.COVERS)
+        write(os.path.join(outer, ".git", "HEAD"), "")  # and the same with a broken repo
+        self.stays(first, tracked, "git does not take as a repo", os.path.join(outer, ".git"))
+
+    def test_forms_of_a_path_that_a_link_can_give(self):
+        for given, want in (("\\\\?\\D:\\a", "D:\\a"), ("/a/b", "/a/b"), ("../b", "../b"),
+                            ("\\\\?\\UNC\\server\\share\\a", "\\\\server\\share\\a"),
+                            ("\\\\?\\Volume{1-2}\\", "\\\\?\\Volume{1-2}\\")):
+            self.assertEqual(sr.plain(given), want)
+
+    def test_link_that_can_not_be_read_counts_as_not_known(self):
+        self.can_link()
+        outer, root, tracked = self.above(link="root")
+        os.rename(os.path.join(outer, ".git"), os.path.join(self.top, "moved-away"))
+        with mock.patch.object(sr.os, "readlink", side_effect=OSError("made up")), \
+                mock.patch.object(sr.os.path, "realpath", lambda p, **k: os.path.abspath(p)):
+            answer, text = sr.repo_over(root)
+        self.assertEqual(answer, "unknown", text)
+        self.assertIn("could not be read", text)
+
+    def test_broken_repo_above_a_link_or_junction_to_the_root(self):
+        self.can_link()
+        outer, root, tracked = self.above(link="root")
+        write(os.path.join(outer, ".git", "HEAD"), "")
+        self.stays(root, tracked, "git does not take as a repo", os.path.join(outer, ".git"))
+
+    def test_linked_root_with_no_repo_above_can_still_be_cleaned(self):
+        # a control for the other side: both shapes of a linked root, no repo
+        self.can_link()
+        far = os.path.join(self.top, "elsewhere")
+        os.makedirs(os.path.join(far, "real-root"))
+        os.makedirs(os.path.join(far, "scratch"))
+        link_dir(os.path.join(self.top, "linked-root"), os.path.join(far, "real-root"))
+        link_dir(os.path.join(self.top, "joined"), far)
+        for root in (os.path.join(self.top, "linked-root"),
+                     os.path.join(self.top, "joined", "scratch")):
+            code, out = run_default("make", "--root", root, "--job", "j")
+            self.assertEqual(code, 0, out)
+            cand = os.path.join(root, "j", "node_modules")
+            write(os.path.join(cand, "f.js"))
+            if hasattr(sr, "repo_over"):  # not in a copy from before round 6
+                self.assertEqual(sr.repo_over(root), ("no", ""))
+            code, out = run_default("end", "--root", root, "--job", "j", "--delete")
+            self.assertEqual(code, 0, out)
+            self.assertIn("REMOVED", out)
+            self.assertNotIn("NOT-READ", out)
+            self.assertFalse(os.path.lexists(cand), out)
+            self.assertTrue(os.path.isdir(os.path.join(root, "j")), out)
+
+    def not_posix_user(self):
+        if os.name != "posix":
+            self.skipTest("needs Linux or macOS: file modes that count")
+        if os.geteuid() == 0:
+            self.skipTest("root reads everything, so a mode stops nothing")
+
+    def test_repo_above_with_a_git_folder_that_can_not_be_read_on_linux(self):
+        self.not_posix_user()
+        outer, root, tracked = self.above()
+        os.chmod(os.path.join(outer, ".git"), 0)
+        self.addCleanup(os.chmod, os.path.join(outer, ".git"), 0o700)
+        self.stays(root, tracked, os.path.join(outer, ".git"))
+
+    def test_folder_above_that_can_not_be_listed_counts_as_not_known_on_linux(self):
+        self.not_posix_user()
+        mid = os.path.join(self.top, "mid")
+        root = os.path.join(mid, "scratch")
+        os.makedirs(root)
+        code, out = run_default("make", "--root", root, "--job", "j")
+        self.assertEqual(code, 0, out)
+        tracked = os.path.join(root, "j", "node_modules", "tracked.md")
+        write(tracked, "changed\n")
+        os.chmod(mid, 0o311)  # may be passed through, may not be listed
+        self.addCleanup(os.chmod, mid, 0o700)
+        self.stays(root, tracked, "could not be listed", mid)
+        os.chmod(mid, 0o700)  # a control: listed again, and no repo above, so it goes
+        code, out = run_default("end", "--root", root, "--job", "j", "--delete")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.lexists(os.path.dirname(tracked)), out)
+
+    def test_one_folder_asked_alone_with_a_broken_repo_above(self):
+        # the second place that asks git: a folder with no repo of the job above it
+        outer, root, tracked = self.above()
+        write(os.path.join(outer, ".git", "HEAD"), "")
+        cand = os.path.dirname(tracked)
+        why, unread = sr.git_problems(cand, [])
+        self.assertTrue(why, "taken as: no repo covers it")
+        self.assertIn(os.path.join(outer, ".git"), why[0])
+        self.assertEqual(unread, [sr.show(cand)])
+
+    def test_only_the_one_sentence_of_git_means_no_repo(self):
+        ok, words = sr.git(self.top, "rev-parse", "--show-toplevel")  # what this git says
+        self.assertFalse(ok)
+        self.assertTrue(sr.says_no_repo(words), words)
+        self.assertFalse(sr.says_no_repo("fatal: not a git repository: /made/up/.git"))
+        self.assertFalse(sr.says_no_repo("fatal: not a git repository"))
+        self.assertFalse(sr.says_no_repo(Round5.BOUNDARY[0]))
+
+    def test_broken_git_entry_between_the_job_folder_and_a_folder(self):
+        # a control (kept before this round too): the same breakage inside the job
+        self.ready()
+        pkg = os.path.join(self.folder, "pkg")
+        precious = os.path.join(pkg, "node_modules", "precious.txt")
+        write(precious, "only here\n")
+        g(pkg, "init")
+        write(os.path.join(pkg, ".git", "HEAD"), "")
+        self.kept("has a .git entry, but git does not take that folder as the top", precious)
+
+    def test_no_repo_above_is_still_removable_and_the_walk_reaches_the_top(self):
+        # a control for the other side: a normal machine. Every folder up to the
+        # top of the disk is listed (on Windows that is the drive root), nothing
+        # is found there, and the folders go.
+        self.ready()
+        plain = os.path.join(self.folder, "plain", "node_modules")
+        ignored = os.path.join(self.repo, "node_modules")
+        write(os.path.join(plain, "f.js"))
+        write(os.path.join(ignored, "f.js"))
+        listed, real = [], os.scandir
+
+        def spy(path):
+            listed.append(os.path.normcase(sr.show(os.fspath(path))))
+            return real(path)
+
+        with mock.patch.object(sr.os, "scandir", spy):
+            found = sr.git_marks_above(sr.ways_up(self.root)[0])
+            answer = sr.repo_over(self.root)
+        hint = ("a .git entry, a bare repo or a folder that can not be listed is above the "
+                "temp folder of this machine; set SCRATCH_REAP_TEST_DIR to another place")
+        self.assertEqual(found, ([], []), hint)
+        self.assertEqual(answer, ("no", ""), hint)
+        real_root = os.path.realpath(self.root)
+        drive = os.path.splitdrive(real_root)[0]
+        top = os.path.normcase(drive + os.sep)
+        self.assertEqual(os.path.dirname(top), top)  # nothing is above it
+        if os.name == "nt" and not drive.startswith("\\"):
+            self.assertRegex(top, r"^[a-z]:\\$")  # the drive root itself
+        self.assertIn(top, listed)
+        d = real_root
+        while os.path.dirname(d) != d:  # and every folder on the way to it
+            self.assertIn(os.path.normcase(d), listed)
+            d = os.path.dirname(d)
+        code, out = self.end_default("job1", "--delete")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("REMOVED"), 2, out)
+        self.assertNotIn("NOT-READ", out)
+        self.assertFalse(os.path.lexists(plain), out)
+        self.assertFalse(os.path.lexists(ignored), out)
+        self.assertTrue(os.path.isdir(self.repo), out)
 
 
 def all_ids():

@@ -76,6 +76,18 @@ One of them is removed only when ALL of these hold:
        keeps all of the job's folders. Better too much kept.
      - A repo above the job folder keeps every folder of the job. It is not
        asked what it tracks.
+     - Git's word "no repo" is never taken alone. Git works from the real
+       path, so each time it says "no repo" it is asked again from above
+       every link or junction on the way, also each one in a chain of links:
+       a repo there that reaches the scratch root through that link keeps
+       every folder of the job. Then the folders from that place up to the
+       top of the disk are listed, by the path as given, by the real path
+       and by each step between. A `.git` entry in one of them, a
+       folder there that holds `objects` and `refs`, or one that can not be
+       listed means git and the disk do not agree (a `.git` that git can not
+       read, an empty or broken HEAD, a `.git` file that points nowhere, a
+       bare repo with a broken HEAD). That keeps every folder of the job,
+       with a NOT-READ line.
      What no rule here can see is listed under "Not seen" below.
   6. Everything in it could be read. One folder that can not be listed keeps
      it and is reported as NOT-READ.
@@ -318,6 +330,14 @@ def show(path):
     return path[4:] if path.startswith("\\\\?\\") else path
 
 
+def plain(path):
+    """What a link points at, or a real path, in the form without the long prefix.
+    A disk with no letter is known only by its long form, so that one stays."""
+    if path[:8].upper() == "\\\\?\\UNC\\":
+        return "\\\\" + path[8:]
+    return path if path[:11].lower() == "\\\\?\\volume{" else show(path)
+
+
 def is_link(path):
     """True for a symlink, a junction, or any other reparse point. Never follows."""
     try:
@@ -511,11 +531,117 @@ def stopped_at_boundary(text):
     return any(w in text.lower() for w in BOUNDARY_WORDS)
 
 
+MAX_LINKS = 40  # links on the way to a scratch root; more counts as not known
+NO_REPO_WORDS = "not a git repository (or any of the parent directories)"
+
+
 def says_no_repo(text):
-    """True only when git's answer means that no repo covers the folder. An
+    """True only when git's answer means that no repo covers the folder: the
+    one sentence git has for "I looked in every folder up to the top". An
     answer that speaks of stopping at a filesystem boundary is not that: git
-    did not look further up, where a repo may be. It counts as not known."""
-    return "not a git repository" in text and not stopped_at_boundary(text)
+    did not look further up, where a repo may be. Nor is any other sentence
+    with "not a git repository" in it (a `.git` file that points nowhere).
+    Those count as not known. Never use this alone: see repo_over."""
+    return NO_REPO_WORDS in text and not stopped_at_boundary(text)
+
+
+def ways_up(start):
+    """Every path by which `start` is reached: as given, the real path, and for
+    each link or junction on one of them the path through what it points at. So
+    a chain of links is followed one step at a time, and a repo that holds only
+    a link in the middle of the chain is above one of these paths too.
+
+    Returns (folders, links, unknown). folders: each folder from the end of each
+    path up to the top, once. links: each link or junction among them. unknown:
+    each one whose target could not be read, or a chain too long to follow.
+    """
+    folders, links, unknown, done = [], [], [], set()
+    todo = [os.path.abspath(show(start)), plain(os.path.realpath(show(start)))]
+    while todo:
+        end = d = todo.pop(0)
+        while True:
+            if os.path.normcase(d) not in done:
+                done.add(os.path.normcase(d))
+                folders.append(d)
+                if is_link(lp(d)):
+                    links.append(d)
+                    if len(links) > MAX_LINKS:
+                        return folders, links, unknown + [
+                            "%s (more than %d links on the way)" % (d, MAX_LINKS)]
+                    try:
+                        target = plain(os.readlink(lp(d)))
+                    except (OSError, ValueError) as e:
+                        unknown.append("%s (a link that could not be read: %s)" % (d, e))
+                    else:
+                        rest = os.path.relpath(end, d)
+                        todo.append(os.path.abspath(
+                            os.path.join(os.path.dirname(d), target, rest)))
+            up = os.path.dirname(d)
+            if up == d:
+                break
+            d = up
+    return folders, links, unknown
+
+
+def git_marks_above(folders):
+    """What is really on disk in these folders, whatever git says.
+
+    Returns (marks, unknown). marks: each `.git` entry found (any letter case,
+    a file, a folder or a link) and each folder that holds `objects` and
+    `refs`, as a bare repo does. unknown: each folder that could not be
+    listed, where such an entry may sit unseen.
+    """
+    marks, unknown = [], []
+    for d in folders:
+        try:
+            entries = list(os.scandir(lp(d)))
+        except OSError as e:
+            unknown.append("%s (could not be listed: %s)" % (d, e))
+            continue
+        marks.extend(show(e.path) for e in entries if e.name.lower() == ".git")
+        if git_folder_names(entries):
+            marks.append("%s (holds objects and refs, as a bare repo does)" % d)
+    return marks, unknown
+
+
+def repo_over(folder):
+    """Does a git repo cover `folder`? The ONE place where git's "no repo" is read.
+
+    Returns (answer, text): ("yes", the top of that repo), ("no", "") or
+    ("unknown", why). It is "no" only when git says so, says so again from
+    above every link or junction on the way (ways_up), AND the disk agrees: no
+    folder from `folder` up to the top, by any of those paths, holds a `.git`
+    entry or is shaped like a bare repo, and every one of them could be listed.
+    Git walks past a `.git` it does not take as a repo (one it can not read, an
+    empty or broken HEAD, a bare repo with a broken HEAD) and then says "no
+    repo"; the repo is there all the same, so that is "unknown".
+    """
+    ok, out = git(show(folder), "rev-parse", "--show-toplevel")
+    if ok:
+        return "yes", out.strip()
+    if not says_no_repo(out):
+        return "unknown", "git says: %s" % (out.strip() or "nothing")
+    # Git works from the real path, so it never sees what is above a link or
+    # junction. A repo there reaches this folder through that link: ask git
+    # again from above each one.
+    folders, links, unknown = ways_up(folder)
+    for p in links:
+        ok, out = git(os.path.dirname(p), "rev-parse", "--show-toplevel")
+        if ok:
+            return "yes", "%s, above the link or junction at %s" % (out.strip(), p)
+        if not says_no_repo(out):
+            return "unknown", "above the link or junction at %s git says: %s" % (
+                p, out.strip() or "nothing")
+    marks, unlisted = git_marks_above(folders)
+    unknown += unlisted
+    if marks:
+        return "unknown", ("git says no repo is there, but a .git entry or a bare repo that "
+                           "git does not take as a repo is: %s" % "; ".join(marks[:MAX_LISTED]))
+    if unknown:
+        return "unknown", ("git says no repo is there, but a place on the way up could not "
+                           "be read, so a .git entry may sit in it unseen: %s"
+                           % "; ".join(unknown[:MAX_LISTED]))
+    return "no", ""
 
 
 def owned(root, job, entry):
@@ -1324,6 +1450,8 @@ def job_git_problems(folder, repos, shaped=(), unread_walk=()):
 
     The rule is strict on purpose: better too much kept than a clever test.
     - A repo above the job folder keeps all of it: that repo is not looked at.
+      So does a `.git` entry above it that git does not take as a repo, and a
+      folder above it that can not be listed (repo_over).
     - Every folder of the job that holds a `.git` entry (repos, from the walk of
       the whole job folder) must be one that git takes as the repo of that very
       folder. One that is not keeps all: its settings may point at any other
@@ -1333,13 +1461,13 @@ def job_git_problems(folder, repos, shaped=(), unread_walk=()):
       used for: a bare repo, or a git folder used with --git-dir.
     - A folder the walk could not read keeps all: a `.git` entry may sit in it.
     """
-    ok, out = git(show(os.path.dirname(folder)), "rev-parse", "--show-toplevel")
-    if ok:
+    answer, text = repo_over(os.path.dirname(folder))
+    if answer == "yes":
         return ["a git repo above the job folder covers it (%s); that repo was not "
-                "looked at, so it is kept" % out.strip()], []
-    if not says_no_repo(out):
+                "looked at, so it is kept" % text], []
+    if answer != "no":
         return ["git could not say whether a repo above the job folder covers it "
-                "(%s)" % out], [show(folder)]
+                "(%s)" % text], [show(folder)]
     why, unread = [], []
     for repo in repos:
         ok, top = git(show(repo), "rev-parse", "--show-toplevel")
@@ -1373,10 +1501,11 @@ def git_problems(cand, repos):
     no git repo covers it and its name alone is enough."""
     above = sorted((r for r in repos if cand.startswith(r + os.sep)), key=len, reverse=True)
     if not above:
-        ok, top = git(show(os.path.dirname(cand)), "rev-parse", "--show-toplevel")
-        if ok or not says_no_repo(top):
-            return ["no .git entry is above it in the job folder, but git does not say "
-                    "that no repo covers it (it says: %s)" % top.strip()], [show(cand)]
+        answer, text = repo_over(os.path.dirname(cand))
+        if answer != "no":
+            return ["no .git entry is above it in the job folder, but it is not shown "
+                    "that no repo covers it (%s)" % (
+                        "a repo at %s does" % text if answer == "yes" else text)], [show(cand)]
         return [], []
     for repo in above:  # every repo above it is asked, not only the nearest
         rel = os.path.relpath(cand, repo).replace(os.sep, "/")
