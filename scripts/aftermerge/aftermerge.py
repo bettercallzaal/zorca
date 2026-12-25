@@ -140,13 +140,18 @@ def render(url):
     return (browse(url, "--dump-dom") or b"").decode("utf-8", "replace")
 
 
-def visible_text(page):
+def visible_text(page, inline=""):
     # A comment adds no space: React puts an empty one between fixed text and a value.
     page = re.sub(r"<(script|style)\b.*?</\1\s*>|<!--.*?-->", lambda m: " " if m.group(1) else "", page,
                   flags=re.S | re.I)
     # Formatting inside a word or before a full stop adds no space; any other tag does.
-    page = re.sub(r"</?(?:b|i|u|em|strong|small|sup|sub|mark|abbr|code|span)\b[^>]*>", "", page, flags=re.I)
+    page = re.sub(r"</?(?:b|i|u|em|strong|small|sup|sub|mark|abbr|code|span)\b[^>]*>", inline, page, flags=re.I)
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", page)).split())
+
+
+def shows(proof, page):
+    """Inline tags can sit inside a word or between two, so either reading counts."""
+    return any(proof in visible_text(page, inline) for inline in ("", " "))
 
 
 def epoch(iso):
@@ -277,7 +282,7 @@ class Runner:
             return "wait", "the real domain still serves an older commit"
         proof = " ".join(fields["proof text"].split())
         # Some text only exists once the page's scripts have run.
-        if proof not in visible_text(text) and proof not in visible_text(self.rendered(page)):
+        if not shows(proof, text) and not shows(proof, self.rendered(page)):
             return "wait", "the proof text is not on the page"
         if proven is None:
             note = "live, commit not proven"

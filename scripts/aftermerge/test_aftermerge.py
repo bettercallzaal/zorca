@@ -438,6 +438,12 @@ class Run(unittest.TestCase):
         self.run_once()
         self.assertEqual(self.state(), "card")
 
+    def test_two_neighbouring_spans_still_read_as_two_words(self):
+        self.fake.prs = [pr(1, block(Proof_text="Fractal #127"))]
+        self.fake.page = "<span>Next Fractal</span><span>#127</span>"
+        self.run_once()
+        self.assertEqual(self.state(), "card")
+
     def test_a_look_that_saw_nothing_writes_no_card(self):
         for code in (0, 429):
             self.fake.clock = START + 6 * 3600
@@ -465,6 +471,13 @@ class Seventh(unittest.TestCase):
     def test_text_of_neighbouring_elements_is_not_glued(self):
         page = "<ul><li>Line one</li><li>Line two</li></ul><p><b>meeting 127</b>.</p>"
         self.assertEqual(aftermerge.visible_text(page), "Line one Line two meeting 127.")
+
+    def test_proof_text_across_or_inside_inline_tags(self):
+        for proof, page in (("Fractal #127", "<span>Next Fractal</span><span>#127</span>"),
+                            ("Votes 12", "<strong>Votes</strong><strong>12</strong>"),
+                            ("ZAOstock", "ZAO<span>stock</span>")):
+            self.assertTrue(aftermerge.shows(proof, page), page)
+        self.assertFalse(aftermerge.shows("Fractal #128", "<span>Next Fractal</span><span>#127</span>"))
 
     def test_more_sensitive_names(self):
         for path in ("src/lib/password.ts", "lib/api-token.ts", "src/credentials.ts", "lib/cookies.ts",
