@@ -5,24 +5,40 @@
 -- total = how many rows are past their limit in all. status_total = how many of them have this row's status.
 -- If total is more than the rows you got, the list is cut: handle them and run it again, never read 100 as the
 -- whole backlog. A status whose rows you got fewer of than its status_total is the one that was cut.
--- Columns checked against the live Agent orders schema on 2026-12-24: url, "Order ID", "Order", "Status", "Urgent", "Agent", "Created", "Result".
+-- Columns checked against the live Agent orders schema on 2026-12-25: url, "Order ID", "Order", "Status", "Urgent", "Agent", "Created", "Result",
+-- "date:Claimed at:start", "date:Claimed at:is_datetime".
 -- Age is time since the newest dated line in "Result", not since the last edit (ORD-2234, Zaal 24 Dec 2026:
 -- tidying a row is an edit, and it used to hide the row from this check).
+-- A status change: the board has no status-change time (schema read 2026-12-25), and "Last edited time" cannot
+-- stand in for one because a tidy moves it too. The one safe signal is "Claimed at", which a lane writes only when
+-- it takes a row. When it holds a time (not a bare day), that time counts like a dated line, in every status: the
+-- row has changed status at or after it. So a row claimed a few minutes ago with no dated line yet is not flagged.
+-- NOT covered, because nothing on the board says when it happened: a row moved to Needs check, Blocked or back to
+-- Open with no new dated line and no fresh claim. It is flagged at once if its last dated line (or its Created
+-- time) is already past the new status's limit. Write a dated line when you change a status.
 -- A dated line holds a time in one of these forms. Only a time from the last 25 hours is looked for.
---   UTC:    2026-12-24T15:04 or 2026-12-24 15:04 (seconds and Z may follow). Read to the minute.
+--   UTC:    2026-12-24T15:04 or 2026-12-24 15:04 (seconds and Z may follow). Read to the minute. This form is
+--           always read as UTC: the same text written in local time (15:04 meant as Eastern) is read five (in
+--           summer four) hours too early, so a fresh row can be flagged. Write this form in UTC only.
 --   Board:  3:17 PM ET Thu Dec 24      the board's own form: 12-hour clock, ET, then the day
 --           14:31 ET Wed Dec 23        24-hour clock; EST (or EDT in summer) in place of ET is read too
 --           Thu Dec 24, 1:11 PM ET     the day, a comma, then the time ("about" may stand before the time)
 --           the day may also be written 24 Dec, and the weekday may be left out
+--   The day number is matched whole: on Dec 2, "Dec 22" and "12 Dec" are other days ("02 Dec" is still Dec 2).
 --   ET is New York time: UTC-4 from the second Sunday of March 07:00 UTC to the first Sunday of November
---   06:00 UTC, else UTC-5. One offset, the one in force now, is used for the whole 25 hours.
+--   06:00 UTC, else UTC-5. The offset is worked out for each of the hours, so on a clock-change day a line
+--   written before the change is read with the offset it was written in. One case is left on the autumn day
+--   and it leans toward hiding, by one hour: 1:00 to 1:59 AM happens twice, and a line that says "ET" (not EDT
+--   or EST) in that hour is read as the second one.
 -- A day with no time (2026-12-24, or Thu Dec 24) is NOT counted as activity: "due 2026-12-24" in an old line
 -- must not hide a stalled row. A time later than now is not counted.
 -- Notion's SQL has no recursion, so the text is searched for each of the last 25 clock hours. For the UTC form,
 -- when one hour holds two dated lines, the one that comes first in the text is used. For the board form, a row is
 -- searched only if its text names one of the days those hours fall on, then for each clock hour, then for the
--- minutes of an hour that was found; when the same clock time is written twice, only the first is read. All of
--- these lean toward flagging. (Searching every row for every minute was stopped by Notion as too slow.)
+-- minutes of an hour that was found; when the same clock time is written twice, only the first is read. These
+-- lean toward flagging. (Searching every row for every minute was stopped by Notion as too slow.) That first
+-- day search matches the day as plain text, so it can let in a row that names another day; such a row is only
+-- searched, and the whole-number day check further down decides.
 -- A row with no readable time from the last 25 hours goes by "Created", and last_line says 'none'. Such a row is
 -- flagged as soon as it is older than its limit: no readable time is never read as fine.
 -- Limits: Open 1 hour, Claimed 1 hour, Doing 6 hours, Needs check 2 hours, Blocked 24 hours. No limit may pass 24
@@ -67,19 +83,21 @@ digits AS (
 tens AS (
   SELECT n AS t FROM digits WHERE n < 6
 ),
-tz AS (
-  SELECT CASE WHEN datetime('now') >= datetime(date(strftime('%Y', 'now') || '-03-08', 'weekday 0'), '+7 hours')
-               AND datetime('now') <  datetime(date(strftime('%Y', 'now') || '-11-01', 'weekday 0'), '+6 hours')
+offs AS (
+  SELECT back,
+         CASE WHEN datetime('now', back) >= datetime(date(strftime('%Y', 'now', back) || '-03-08', 'weekday 0'), '+7 hours')
+               AND datetime('now', back) <  datetime(date(strftime('%Y', 'now', back) || '-11-01', 'weekday 0'), '+6 hours')
               THEN -4 ELSE -5 END AS off
+  FROM (SELECT back FROM hours UNION ALL SELECT '-25 hours')
 ),
 ethours AS (
-  SELECT strftime('%Y-%m-%d %H:', 'now', hours.back) AS utc_hour, tz.off,
-         CAST(strftime('%H', 'now', hours.back, tz.off || ' hours') AS INTEGER) AS h24,
-         strftime('%H', 'now', hours.back, tz.off || ' hours') AS hh,
+  SELECT strftime('%Y-%m-%d %H:', 'now', back) AS utc_hour, off,
+         CAST(strftime('%H', 'now', back, off || ' hours') AS INTEGER) AS h24,
+         strftime('%H', 'now', back, off || ' hours') AS hh,
          substr('JanFebMarAprMayJunJulAugSepOctNovDec',
-                CAST(strftime('%m', 'now', hours.back, tz.off || ' hours') AS INTEGER) * 3 - 2, 3) AS mon,
-         CAST(strftime('%d', 'now', hours.back, tz.off || ' hours') AS INTEGER) AS day
-  FROM (SELECT back FROM hours UNION ALL SELECT '-25 hours') hours CROSS JOIN tz
+                CAST(strftime('%m', 'now', back, off || ' hours') AS INTEGER) * 3 - 2, 3) AS mon,
+         CAST(strftime('%d', 'now', back, off || ' hours') AS INTEGER) AS day
+  FROM offs
 ),
 board AS (
   SELECT utc_hour, ' ' || ((h24 + 11) % 12 + 1) || ':' AS pre, CASE WHEN h24 < 12 THEN ' AM ET' ELSE ' PM ET' END AS post,
@@ -93,6 +111,7 @@ board AS (
 ),
 live AS (
   SELECT "Order ID", "Order", "Status", "Urgent", "Agent", url, datetime("Created") AS made,
+         CASE WHEN "date:Claimed at:is_datetime" = 1 THEN datetime("date:Claimed at:start") END AS claimed,
          COALESCE("Result", '') AS res
   FROM "collection://41f074f5-adac-813b-98fe-000b6b8e7180"
   WHERE "Status" IN ('Open', 'Claimed', 'Doing', 'Needs check', 'Blocked')
@@ -119,17 +138,30 @@ found AS (
   FROM hit10 CROSS JOIN digits
   WHERE instr(hit10.txt, hit10.pre || digits.n || hit10.post) > 0
 ),
+near AS (
+  SELECT url, at, md, dm, substr(txt, pos + len, 12) AS aft,
+         substr(txt, CASE WHEN pos > 14 THEN pos - 14 ELSE 1 END, CASE WHEN pos > 14 THEN 14 ELSE pos - 1 END) AS bef
+  FROM found
+),
+spot AS (
+  SELECT url, at, md, aft, bef, instr(substr(aft, 1, 11), md) AS pm, instr(substr(aft, 1, 11), dm) AS pd
+  FROM near
+),
 cand AS (
   SELECT url, made AS at, 0 AS dated FROM live WHERE made IS NOT NULL
+  UNION ALL
+  SELECT url, claimed, 0 FROM live WHERE claimed IS NOT NULL
   UNION ALL
   SELECT live.url, datetime(substr(live.res, instr(live.res, marks.mark), 16)), 1
   FROM live JOIN marks ON instr(live.res, marks.mark) > 0
   UNION ALL
-  SELECT url, at, 1 FROM found
-  WHERE instr(substr(txt, pos + len, 11), md) > 0
-     OR instr(substr(txt, pos + len, 11), dm) > 0
-     OR instr(substr(txt, CASE WHEN pos > 14 THEN pos - 14 ELSE 1 END, CASE WHEN pos > 14 THEN 14 ELSE pos - 1 END),
-              md || ',') > 0
+  SELECT url, at, 1 FROM spot
+  WHERE (pm > 0 AND substr(aft, pm + length(md), 1) NOT BETWEEN '0' AND '9')
+     OR pd = 1
+     OR (pd > 1 AND substr(aft, pd - 1, 1) NOT BETWEEN '0' AND '9')
+     OR (pd = 2 AND substr(aft, 1, 1) = '0')
+     OR (pd > 2 AND substr(aft, pd - 1, 1) = '0' AND substr(aft, pd - 2, 1) NOT BETWEEN '0' AND '9')
+     OR instr(bef, md || ',') > 0
 ),
 newest AS (
   SELECT url, MAX(at) AS since, MAX(CASE WHEN dated = 1 THEN at END) AS last_line

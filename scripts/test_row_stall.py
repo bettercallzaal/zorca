@@ -22,20 +22,24 @@ def ago(hours=0, minutes=0, fmt="%Y-%m-%dT%H:%M:%SZ"):
 
 
 def run_query(rows, now=None):
-    """rows: (status, result text, created hours ago, edited hours ago, urgent). Returns dict rows.
+    """rows: (status, result text, created hours ago, edited hours ago, urgent, claimed at). Returns dict rows.
+
+    claimed at: None, or the text Notion would hold, such as "2026-12-24T21:08:00.000Z". A value of 10
+    characters is a bare day (is_datetime 0).
 
     now: a UTC time such as "2026-12-25 05:10:00". The file's own 'now' is then that time, and "Created" is
     30 days before it. This is how midnight, a new month, a new year and summer time are tested.
     """
     db = sqlite3.connect(":memory:")
     db.execute('CREATE TABLE "%s" ("Order ID" TEXT, "Order" TEXT, "Status" TEXT, "Urgent" TEXT, '
-               '"Agent" TEXT, "Created" TEXT, "Last edited time" TEXT, "Result" TEXT, url TEXT)' % TABLE)
+               '"Agent" TEXT, "Created" TEXT, "Last edited time" TEXT, "Result" TEXT, url TEXT, '
+               '"date:Claimed at:start" TEXT, "date:Claimed at:is_datetime" INTEGER)' % TABLE)
     for i, row in enumerate(rows):
-        status, result, created, edited, urgent = tuple(row) + (720, 0, False)[len(row) - 2:]
-        db.execute('INSERT INTO "%s" VALUES (?,?,?,?,?, ?, ?, ?, ?)' % TABLE,
+        status, result, created, edited, urgent, claimed = tuple(row) + (720, 0, False, None)[len(row) - 2:]
+        db.execute('INSERT INTO "%s" VALUES (?,?,?,?,?, ?, ?, ?, ?, ?, ?)' % TABLE,
                    ("ORD-%d" % i, "o", status, "__YES__" if urgent else "__NO__", "Desktop coordinator",
                     "2000-01-01 00:00:00Z" if now else ago(created, fmt="%Y-%m-%d %H:%M:%SZ"), ago(edited), result,
-                    "u%d" % i))
+                    "u%d" % i, claimed, None if claimed is None else int(len(claimed) > 10)))
     with open(os.path.join(HERE, "row-stall.sql"), encoding="utf-8") as f:
         sql = f.read()
     if now:
@@ -149,6 +153,53 @@ class RowStall(unittest.TestCase):
         self.assertEqual({r["total"] for r in got}, {135})
 
 
+class StatusChange(unittest.TestCase):
+    """Review problem 2: a row that just changed status. "Claimed at" is the only safe signal on the board."""
+
+    NOW = "2026-12-24 21:10:00"
+
+    def one(self, status, result, claimed):
+        got = run_query([(status, result, 720, 0, False, claimed)], now=self.NOW)
+        return (True, got[0]["last_line"]) if got else (False, None)
+
+    def test_a_row_claimed_minutes_ago_with_no_dated_line_is_not_flagged(self):
+        # created 26 years before "now", claimed two minutes ago, nothing written in Result yet
+        self.assertEqual(self.one("Claimed", None, "2026-12-24T21:08:00.000Z"), (False, None))
+        self.assertEqual(self.one("Claimed", "taking this one", "2026-12-24T16:08:00.000-05:00"), (False, None))
+        self.assertEqual(self.one("Doing", None, "2026-12-24T16:00:00.000Z"), (False, None))  # 5 h 10 min
+        # an old dated line does not undo a fresh claim
+        self.assertEqual(self.one("Claimed", "[A] 9:41 AM ET Wed Dec 23. x", "2026-12-24T21:08:00.000Z"), (False, None))
+
+    def test_a_claim_past_the_limit_is_flagged_and_is_not_a_dated_line(self):
+        self.assertEqual(self.one("Claimed", None, "2026-12-24T20:05:00.000Z"), (True, "none"))  # 65 minutes
+        self.assertEqual(self.one("Doing", None, "2026-12-24T15:00:00.000Z"), (True, "none"))  # 6 h 10 min
+        self.assertEqual(self.one("Claimed", "[A] 2:41 PM ET Thu Dec 24. x", "2026-12-24T20:05:00.000Z"),
+                         (True, "2026-12-24 19:41:00"))
+
+    def test_a_bare_day_or_a_time_later_than_now_in_claimed_at_does_not_count(self):
+        self.assertEqual(self.one("Claimed", None, "2026-12-24"), (True, "none"))
+        self.assertEqual(self.one("Claimed", None, "2026-12-25"), (True, "none"))
+        self.assertEqual(self.one("Claimed", None, "2026-12-24T23:00:00.000Z"), (True, "none"))
+        self.assertEqual(self.one("Claimed", None, None), (True, "none"))
+
+    def test_a_fresh_claim_holds_in_every_status(self):
+        old_line = "[A] 1:05 PM ET Thu Dec 24. x"  # 3 h 5 min before now
+        for status in ("Open", "Needs check", "Blocked", "Doing"):
+            self.assertEqual(self.one(status, old_line, "2026-12-24T20:40:00.000Z"), (False, None), status)
+
+    def test_the_stated_limit_a_status_change_with_no_dated_line_and_no_fresh_claim(self):
+        # The board has no status-change time. A row moved to Needs check a minute ago whose last dated line is
+        # 3 hours old, claimed 4 hours ago, is flagged at once. The file's header and the role files say so.
+        got = self.one("Needs check", "[A] 1:05 PM ET Thu Dec 24. x", "2026-12-24T17:00:00.000Z")
+        self.assertEqual(got, (True, "2026-12-24 18:05:00"))
+        with open(os.path.join(HERE, "row-stall.sql"), encoding="utf-8") as f:
+            self.assertIn("NOT covered", f.read())
+
+    def test_an_edit_still_does_not_count(self):
+        got = run_query([("Doing", line(9), 720, 0, False, None)])  # edited now, line 9 hours old, never claimed
+        self.assertEqual(len(got), 1)
+
+
 def last(status, result, now):
     """(flagged, last_line) for one made-up row at a pinned UTC time."""
     got = run_query([(status, result)], now=now)
@@ -249,12 +300,55 @@ class BoardForm(unittest.TestCase):
                      "Thu Dec 24. [A] 3:17 PM ET Wed Dec 16", "resets Thu Dec 24 at 5 PM", "13:41 UTC Thu 24 Dec"):
             self.assertEqual(last("Open", text, now), (True, "none"), text)
 
+    def test_the_first_days_of_a_month_match_the_whole_day_number(self):
+        # Review problem 1: on Dec 2, "Dec 2" was found inside "Dec 22" and "2 Dec" inside "12 Dec", so a later
+        # date with a clock time already past today was read as activity today and hid a stalled row.
+        now = "2026-12-02 21:10:00"  # 4:10 PM ET Wed Dec 2
+        for text in ("ship by 3:17 PM ET Tue Dec 22", "ship by 3:17 PM ET Dec 20", "3:17 PM ET Tue Dec 29 2026.",
+                     "15:17 EST Sat 12 Dec", "15:17 EST 22 Dec (date)", "3:17 PM ET 12 Dec", "15:17 ET Thu 102 Dec"):
+            self.assertEqual(last("Open", text, now), (True, "none"), text)
+        for text in ("[A] 3:17 PM ET Wed Dec 2. x", "[A] 3:17 PM ET Wed Dec 2 2026: x", "3:17 PM ET Dec 2",
+                     "[A] 15:17 EST Wed 2 Dec (date)", "[A] 15:17 EST 2 Dec", "[A] 15:17 EST Wed 02 Dec. x",
+                     "[A] 15:17 EST 02 Dec", "[A] Wed Dec 2, 3:17 PM ET. x"):
+            self.assertEqual(last("Open", text, now), (False, None), text)  # 53 minutes ago, the real day
+            self.assertEqual(last("Open", text, "2026-12-02 21:18:00"), (True, "2026-12-02 20:17:00"), text)
+        for now, texts in (("2026-12-01 21:10:00", ("3:17 PM ET Dec 10", "3:17 PM ET Sat Dec 19", "15:17 EST 11 Dec",
+                                                    "15:17 EST Thu 31 Dec")),
+                           ("2026-12-03 21:10:00", ("3:17 PM ET Wed Dec 30", "3:17 PM ET Dec 31", "15:17 EST 23 Dec")),
+                           ("2026-12-09 21:10:00", ("15:17 EST Sat 19 Dec", "15:17 EST 29 Dec"))):
+            for text in texts:
+                self.assertEqual(last("Open", text, now), (True, "none"), (now, text))
+
+    def test_the_autumn_clock_change_day(self):
+        # Review problem 3: the change is Sun Nov 1 2026 at 06:00 UTC (2:00 AM EDT becomes 1:00 AM EST). One offset
+        # for all 25 hours read a line written before the change one hour too new.
+        after = "2026-11-01 16:00:00"  # 11:00 AM EST
+        self.assertEqual(last("Needs check", "[A] 9:00 PM ET Sat Oct 31. x", after)[1], "2026-11-01 01:00:00")
+        self.assertEqual(last("Needs check", "[A] 12:30 AM ET Sun Nov 1. x", after)[1], "2026-11-01 04:30:00")
+        self.assertEqual(last("Needs check", "[A] 23:30 EDT Sat Oct 31. x", after)[1], "2026-11-01 03:30:00")
+        self.assertEqual(last("Needs check", "[A] 4:00 AM ET Sun Nov 1. x", after)[1], "2026-11-01 09:00:00")
+        self.assertEqual(last("Needs check", "[A] 03:15 EST Sun Nov 1. x", after)[1], "2026-11-01 08:15:00")
+        # the hiding case: 12:30 AM EDT is 6 h 50 min before 6:20 AM EST, past the Doing limit of 6 hours
+        self.assertEqual(last("Doing", "[A] 12:30 AM ET Sun Nov 1. x", "2026-11-01 11:20:00"), (True, "2026-11-01 04:30:00"))
+        self.assertEqual(last("Doing", "[A] 12:30 AM ET Sun Nov 1. x", "2026-11-01 10:20:00"), (False, None))
+        # the hour that happens twice: EDT and EST tell them apart, a bare "ET" is read as the second (stated limit)
+        self.assertEqual(last("Needs check", "[A] 01:30 EDT Sun Nov 1. x", after)[1], "2026-11-01 05:30:00")
+        self.assertEqual(last("Needs check", "[A] 01:30 EST Sun Nov 1. x", after)[1], "2026-11-01 06:30:00")
+        self.assertEqual(last("Needs check", "[A] 1:30 AM ET Sun Nov 1. x", after)[1], "2026-11-01 06:30:00")
+        # the day after, the whole window is EST again
+        self.assertEqual(last("Blocked", "[A] 9:00 AM ET Sun Nov 1. x", "2026-11-02 13:30:00"), (False, None))
+        # spring, Sun Mar 8 2026 at 07:00 UTC: a line from before the change is read in EST
+        self.assertEqual(last("Needs check", "[A] 9:00 PM ET Sat Mar 7. x", "2026-03-08 15:00:00")[1], "2026-03-08 02:00:00")
+        self.assertEqual(last("Needs check", "[A] 21:00 EST Sat Mar 7. x", "2026-03-08 15:00:00")[1], "2026-03-08 02:00:00")
+
     def test_columns_are_the_verified_ones(self):
         with open(os.path.join(HERE, "row-stall.sql"), encoding="utf-8") as f:
             sql = f.read()
         body = "\n".join(l for l in sql.splitlines() if not l.startswith("--"))
         used = set(re.findall(r'"([^"]+)"', body)) - {TABLE}
-        self.assertLessEqual(used, {"Order ID", "Order", "Status", "Urgent", "Agent", "Created", "Result"})
+        self.assertLessEqual(used, {"Order ID", "Order", "Status", "Urgent", "Agent", "Created", "Result",
+                                    "date:Claimed at:start", "date:Claimed at:is_datetime"})
+        self.assertNotIn("Last edited", body)  # a tidy is an edit: it must never count (Zaal, 24 Dec 2026)
         self.assertNotIn("RECURSIVE", body.upper())  # Notion's SQL refuses it (checked live 2026-12-24)
 
 

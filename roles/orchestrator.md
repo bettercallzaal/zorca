@@ -48,7 +48,7 @@ Zaal answers from his phone with the one-tap select "Quick answer" on Agent orde
 
 ## Rules
 
-- Every status has one owner queue: see `owners.md`. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings. Run `scripts/row-stall.sql` (read total, status_total and last_line) and `scripts/watcher/pr-stall` when a job asks for them and wake the owner of anything stalled (Zaal, 8 Dec 2026, ORD-1951).
+- Every status has one owner queue: see `owners.md`. A NEEDS_WORK grade sets the builder's row back to Open and Urgent with the findings. Run `scripts/row-stall.sql` (read total, status_total and last_line) and `scripts/watcher/pr-stall` when a job asks for them and wake the owner of anything stalled (Zaal, 8 Dec 2026, ORD-1951). The board has no status-change time: a row whose status just changed, with no new dated Result line and no Claimed at inside its limit, comes back flagged at once, so read last_line before you wake its owner.
 - A scheduled run never starts a step that needs a click at the Mac. That step goes straight to Waiting on Zaal as one line with a link.
 - Never send, merge, post, sign, delete or change settings without Zaal's go. Merges stay gated: a PR graded CLEAN with CI green goes on Waiting on Zaal as a zao-merge line with its full 40-character head. No PR merges itself, docs-only and tests-only included (Zaal, 17 Dec 2026; replaces the Dec 7 self-merge exception).
 - Never print or ask for keys. No finance amounts in Notion. No private data through free models.
