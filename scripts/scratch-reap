@@ -13,16 +13,16 @@ The folder is made by `make`, which writes two things at the same moment:
 Both hold the same random token. The list line also holds the folder's file
 id; the marker does not.
 
-There are two modes. Dry run is the default in both: nothing is removed
-without --delete, and in a dry run this script writes nothing anywhere. (The
-git it calls reads the repo's own settings, so a repo that sets a file-watch
-hook, core.fsmonitor, can still have git run that hook.)
+Dry run is the default: nothing is removed without --delete, and in a dry run
+this script writes nothing anywhere. (The git it calls reads the repo's own
+settings, so a repo that sets a file-watch hook, core.fsmonitor, can still have
+git run that hook.)
 
-MODE 1, the default: remove only folders that can be made again
-----------------------------------------------------------------
-The job folder itself is NEVER removed in this mode, and neither is any repo,
-clone or file of work in it. Three reviews each found a new way in which
-removing the whole folder lost saved work, so the default no longer does it.
+What it removes: only folders that can be made again
+----------------------------------------------------
+The job folder itself is NEVER removed, and neither is any repo, clone or file
+of work in it. There is no switch for that: a call with --whole-folder, which
+an older draft of this script had, stops with exit 2 and removes nothing.
 
 It looks for folders with one of these names, at any depth, but never inside
 a `.git` entry, never inside a folder that holds `objects` and `refs` (the
@@ -32,7 +32,8 @@ Nothing else is on the list. A folder named dist or build is never looked at.
 One of them is removed only when ALL of these hold:
   1. Mine. The job folder is in the list with a token and a file id, sits
      directly under the root, is a real folder, and its marker and file id
-     match the list (the same test as in mode 2). No KEEP file at its top.
+     match the list. No KEEP file at its top. A folder that was there before,
+     has no list line, or whose line says removed, is never mine.
   2. A real folder. Not a link, not a junction, not any other special entry.
   3. No repo in it. No entry named `.git` at any depth, file or folder, in
      any letter case, and no folder that holds both `objects` and `refs`
@@ -88,6 +89,15 @@ One of them is removed only when ALL of these hold:
        read, an empty or broken HEAD, a `.git` file that points nowhere, a
        bare repo with a broken HEAD). That keeps every folder of the job,
        with a NOT-READ line.
+     - A scratch root that is a bind mount can hide a repo in the same way:
+       the repo sits above the folder that was mounted, and no path from here
+       leads there. On Linux the list of mounts shows it: the root field of
+       that mount is not "/". When the scratch root or any folder above it, by
+       any of the paths named above, is such a mount, that keeps every folder
+       of the job, with a NOT-READ line. So does a list that can not be read,
+       a line in it that can not be read, and a list that names no mount for
+       any of these folders. A disk whose own subvolume is mounted (btrfs)
+       looks the same in the list, so it keeps everything too.
      What no rule here can see is listed under "Not seen" below.
   6. Everything in it could be read. One folder that can not be listed keeps
      it and is reported as NOT-READ.
@@ -97,15 +107,16 @@ Right before each delete it looks again: is the job folder still mine, still
 without a KEEP file, is the folder still the same real folder (file id), and
 is it still free of mounts, on the way to it and in it. The remover checks
 the disk id of every folder before it goes in.
-This mode needs no receipt, does not use the network and ignores --online and
---scratch. What it does NOT look at: what is inside a folder that passed. A
-recording saved inside an ignored node_modules is removed with it; so is a
-file in a node_modules that git ignores only file by file (a `*.wav` rule),
-because git then reports the whole folder as ignored. Git ignoring a folder
-is the whole proof.
+It does not use the network.
 
-Not seen in this mode (git that leaves no mark the walk can find). In each of
-these a file that git tracks under one of the five names can be removed:
+What it does NOT look at: what is inside a folder that passed. A recording
+saved inside an ignored node_modules is removed with it; so is a file in a
+node_modules that git ignores only file by file (a `*.wav` rule), because git
+then reports the whole folder as ignored. Git ignoring a folder is the whole
+proof.
+
+Not seen (git that leaves no mark the walk can find). In each of these a file
+that git tracks under one of the five names can be removed:
   - a linked worktree whose `.git` file was renamed away or deleted;
   - a repo used for another folder only on the command line (`git --git-dir
     A --work-tree B`) when A is a normal repo of its own folder or sits
@@ -113,133 +124,60 @@ these a file that git tracks under one of the five names can be removed:
   - a git folder inside another repo's `.git` folder, and a git folder with
     no `objects` and `refs` of its own (only HEAD and a `commondir` file);
   - a repo outside the job folder whose settings point into it;
+  - a repo above a second place where the disk or folder of the scratch root is
+    mounted, when the mount the root is given by has "/" as its root field;
+  - on a system without that list, a repo above a bind-like mount;
   - on a disk that ignores letter case, a repo with core.ignorecase off and
     a folder renamed in letter case only.
 
-MODE 2, --whole-folder: remove the whole job folder. OFF BY DEFAULT.
----------------------------------------------------------------------
-Only with the switch --whole-folder. Every line such a run prints carries
-"[whole-folder]". --delete in this mode needs --online: a delete always
-needs a fresh answer from the remote, never only the local notes about it.
-
-The job folder is removed only when ALL of these hold:
-  1. Mine. It is in the list with a token and a file id, it sits directly
-     under the root, it is a real folder (not a link or junction), its marker
-     token and file id match the list. A folder that was there before, or has
-     no list line, or whose line I already marked removed, is never mine.
-  2. No link out. No link or junction inside it points outside it.
-  3. Saved. Every git repo and git worktree inside, at any depth, also one
-     nested in another repo or in an ignored or throwaway folder, has no
-     changed, staged or untracked file, no stash, no file hidden from git
-     status (skip-worktree, assume-unchanged), is not in the middle of a
-     merge or rebase, and has no file of a person's in its git folder (a hook,
-     or any name git does not make there itself, top level and hooks only).
-     Git must take each such folder as the top of its own repo (`git rev-parse
-     --show-toplevel` is the folder itself); a folder that only has a `.git`
-     entry, or whose git settings point at another folder, is kept. A folder
-     that the repo holds as a submodule (mode 160000) and that is not set up
-     (no `.git` in it) must be empty: git status does not look inside it.
-  4. Nothing ignored that could be work. A file git ignores is not on GitHub.
-     It passes only when it is plain build output: one of its path parts is a
-     known build name (BUILD_OUTPUT below: node_modules, .next, dist, caches)
-     or a --scratch NAME, or it sits in a nested repo that gets its own full
-     check. Anything else (.env, recordings, notes) keeps the folder. It is
-     named by path only; no file content is ever read or printed.
-  5. Pushed. Every local ref (branches, tags, HEAD, any other ref) is on a
-     remote, and so is every commit that no ref points at any more: one left
-     on a detached head, on a deleted branch, undone with reset, amended or
-     rebased away, or in a dropped stash (the reflog and `git fsck` show
-     them). The same holds for the git folder of every submodule, also one
-     that was switched off. A repo with no remote fails. With --online the
-     remote itself is asked (git ls-remote) and every ref must be among its
-     tips right now.
-     Which remotes count: only an https, ssh or git address on another
-     machine. A remote that is the repo itself, a folder inside the job
-     folder, a relative path, or an address on localhost, 127.0.0.1 or ::1
-     never counts. Any other folder on this disk does not count either,
-     unless the test switch is on (SCRATCH_REAP_TEST_LOCAL_REMOTES=1, for the
-     test suite only; every run with it says so).
-  6. Nothing loose. No file sits outside a git repo, except in folders named
-     as throwaway (node_modules, a package store, or --scratch NAME).
-  7. Not marked to keep. No file named KEEP at the top of the folder.
-  8. A receipt is written at ROOT/.zao-jobs/receipts/JOB.md: a real file,
-     under exactly that name, with at least one letter or digit in it, and not
-     older than the job. `make` refuses a job name whose receipt is already
-     there. The script can not tell a true receipt from a made-up one; what
-     must be in it is a choice for the owner.
-
-If any check fails the folder is kept untouched and every reason is printed.
-With --delete one line also goes to ROOT/.zao-jobs/kept.jsonl. Right before
-the first delete it looks again: is the folder still mine, and is there still
-no KEEP file. Before the first delete it writes "removing" in its list and it
-removes its marker last, so a removal that was stopped half way is still
-provably mine. The next run does EVERY check again on what is left. A repo
-left half removed can not pass, so it is kept and listed for a person.
-
-Both modes
-----------
+When it can not tell
+--------------------
 When anything can not be read, keep. Any git command that fails counts as a
-failed check, and so does any warning git prints while it reads the repo
-(only the call that asks the remote may print one), so a broken or partial
-read is not taken for clean. Every git call is run without the caller's GIT_
-variables (GIT_DIR and the rest), so they can not point the checks at another
-repo. That also drops GIT_SSH_COMMAND and GIT_ASKPASS: a sign-in that needs
-one of them fails, and the folder is kept. Git is run with core.longpaths on,
-so Git for Windows sees paths longer than 260 characters; the script's own
-walk and remover handle them too.
+failed check, and so does any warning git prints while it reads the repo, so a
+broken or partial read is not taken for clean. Every git call is run without the
+caller's GIT_ variables (GIT_DIR and the rest), so they can not point the checks
+at another repo. Git is run with core.longpaths on, so Git for Windows sees
+paths longer than 260 characters; the script's own walk and remover handle them
+too.
 
-The remover never goes through a link or junction: it removes the link itself
-and leaves what the link points to. It never goes into a mount: a folder that
-is a mount point, or holds one, or in mode 1 has one between the job folder
-and it, is refused (BLOCKED) before anything in it is removed. If the system
-refuses a delete it stops at
-once, prints BLOCKED with the exact message, and tries no other way. A
-read-only file is removed without clearing the read-only flag when that flag
-could be shared with a hard link outside the folder; if that can not be done
-it is BLOCKED.
+The remover takes one folder: one with a name from the list above, inside a job
+folder. Anything else it refuses (BLOCKED), also the job folder itself. It never
+goes through a link or junction: it removes the link itself and leaves what the
+link points to. It never goes into a mount: a folder that is a mount point,
+holds one, or has one between the job folder and it is refused before anything
+in it is removed. If the system refuses a delete it stops at once, prints
+BLOCKED with the exact message, and tries no other way. A read-only file is
+removed without clearing the read-only flag when that flag could be shared with
+a hard link outside the folder; if that can not be done it is BLOCKED.
 
-A very deep folder tree. Both modes measure the depth before any delete and
-keep a folder with a tree more than 200 levels deep in it (MAX_DEPTH; in mode
-2 it is named as a loose item). The remover also counts as it goes and stops
-with BLOCKED past that depth, for a tree that grew after the check; so does a
-run that hits Python's own limit anywhere. In those two cases a delete may
-already have begun, so part of the folder may be gone, and the BLOCKED line
-says so. There is no traceback: the run ends that job with BLOCKED and exit
-2, and `sweep` goes on with the next job.
+A very deep folder tree. The depth is measured before any delete, and a folder
+with a tree more than 200 levels deep in it is kept (MAX_DEPTH). The remover
+also counts as it goes and stops with BLOCKED past that depth, for a tree that
+grew after the check; so does a run that hits Python's own limit anywhere. In
+those two cases a delete may already have begun, so part of the folder may be
+gone, and the BLOCKED line says so. There is no traceback: the run ends that job
+with BLOCKED and exit 2, and `sweep` goes on with the next job.
 
 One window can not be closed: a file written into a folder after it was
-checked and before the delete is removed with it. So run `end` only when the
-job's own processes have stopped.
+checked and before the delete is removed with it, and a repo that appears above
+the job folder in that time is not seen. So run `end` only when the job's own
+processes have stopped.
 
-Report words. Every run starts with a MODE line. A run says what it removed
-(REMOVED), what it would remove (WOULD-REMOVE), what it kept (KEPT) with every
-reason (WHY), and what it could not read (NOT-READ). It never says that a
-folder is clean. Mode 1 ends each job with a SUMMARY line of counts; when
-something was not read that line says the answer is not full. A line of the
-list that can not be read is reported, and so is a folder that sits under a
-job name the list says was removed.
-
-Limits of mode 2. With --online a clone is kept whenever its remote moved
-ahead after the clone or the last fetch: the remote's new tip is not in the
-clone, so nothing can be matched, and the reason says to fetch and run again.
-This script does not fetch. A commit that was amended or rebased before the
-push keeps the folder, because the old commit is still in the reflog. A hook
-file in a repo's git folder keeps the folder (Git LFS writes such hooks).
-Files that were only ever staged, never committed, and then unstaged are not
-seen. Files deeper in a git folder than its top level and hooks are not
-looked at. A tag that points at a file or a tree, and the name or message of
-a tag or branch that sits on a pushed commit, are not counted.
+Report words. A run says what it removed (REMOVED), what it would remove
+(WOULD-REMOVE), what it kept (KEPT) with every reason (WHY), and what it could
+not read (NOT-READ). It never says that a folder is clean. It ends each job with
+a SUMMARY line of counts; when something was not read that line says the answer
+is not full. A line of the list that can not be read is reported, and so is a
+folder that sits under a job name the list says was removed.
 
 `end`, `sweep` and `list` refuse a root that has no list of mine
 (ROOT/.zao-jobs/ledger.jsonl): it is not a scratch root, and nothing is
 written there. A run that is refused (exit 2 before any check) writes nothing.
 
 Usage:
-  scratch-reap make  --root ROOT --job JOB [--scratch NAME ...]
+  scratch-reap make  --root ROOT --job JOB
   scratch-reap end   --root ROOT --job JOB [--delete]
-  scratch-reap end   --root ROOT --job JOB --whole-folder [--delete --online] [--scratch NAME ...]
   scratch-reap sweep --root ROOT [--delete] [--stale-hours 24]
-  scratch-reap sweep --root ROOT --whole-folder [--delete --online] [--stale-hours 24]
   scratch-reap list  --root ROOT
 
 `sweep` is for crashes: run it at the next start. It looks only at folders in
@@ -248,13 +186,12 @@ number that is zero or more; nan or a negative number is a usage error). A
 job on which `end --delete` was run gets no other treatment: its folder may
 be in use again. Folders not in the list are counted and left alone.
 
-Output lines start with MODE, MADE, WOULD-REMOVE, REMOVED, KEPT, WHY,
-NOT-READ, SUMMARY, NOTE, SKIP, GONE, NOT-MINE or BLOCKED.
+Output lines start with MADE, WOULD-REMOVE, REMOVED, KEPT, WHY, NOT-READ,
+SUMMARY, SKIP, GONE, NOT-MINE or BLOCKED.
 Exit 0: everything found to remove was removed, or would be, or there was
-nothing to do, and everything was read. Exit 1: something was kept that the
-run looked at for removal (mode 1: a folder with a REMAKE name; mode 2: the
-job folder), or something could not be read. Exit 2: bad input, --whole-folder
---delete without --online, no list at the root, or BLOCKED.
+nothing to do, and everything was read. Exit 1: a folder with a REMAKE name was
+kept, a job is not mine or is marked KEEP, or something could not be read.
+Exit 2: bad input, a switch it does not have, no list at the root, or BLOCKED.
 """
 import argparse
 import json
@@ -270,49 +207,24 @@ STATE_DIR = ".zao-jobs"
 MARKER = ".zao-job.json"
 KEEP_FILE = "KEEP"
 JOB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
-# Folder names that are throwaway when they sit outside any git repo.
-THROWAWAY = {"node_modules", ".pnpm-store", "pnpm-store", "npm-cache"}
-# Path parts that make a git-IGNORED file plain build output. Short on purpose:
-# anything else that git ignores keeps the folder. Add more with --scratch NAME.
-BUILD_OUTPUT = THROWAWAY | {".next", "dist", ".turbo", ".cache", "__pycache__",
-                            ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-# Mode 1 (the default). Folders that can be made again, by name. Short on purpose.
+# The only folders this script removes: folders that can be made again, by
+# name. Short on purpose.
 REMAKE = {"node_modules", ".next", ".pnpm-store", "pnpm-store", "npm-cache"}
 # Linux: the system's list of mounts. Other systems have none; there a mount
 # shows as a link or junction (Windows) or by its disk id.
 MOUNT_LIST = "/proc/self/mountinfo" if sys.platform.startswith("linux") else None
-TAG = ""  # " [whole-folder]" on a run with --whole-folder; set by main
 REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: links, junctions, cloud stubs
 GIT_TIMEOUT = 30
-FSCK_TIMEOUT = 120
-# For the test suite only: lets a folder on this disk outside the job folder
-# count as a remote. Read from the environment on every run, and every run says
-# so. A remote inside the job folder never counts, with or without it.
-TEST_SWITCH = "SCRATCH_REAP_TEST_LOCAL_REMOTES"
-REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-NET_URL = re.compile(r"^(?:https?|ssh|git)://(?:[^/@]*@)?(\[[^\]]*\]|[^/:]+)", re.I)
-SCP_URL = re.compile(r"^(?:[^/\\:@]+@)?([^/\\:@]{2,}):(?!:)")
-THIS_MACHINE = {"localhost", "127.0.0.1", "[::1]", "::1"}
-# Names git itself makes in a git folder. Any other name there was put by a
-# person or a tool, and it is nowhere else.
-GIT_OWN = {"HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE",
-           "MERGE_RR", "MERGE_AUTOSTASH", "AUTO_MERGE", "SQUASH_MSG", "CHERRY_PICK_HEAD",
-           "REVERT_HEAD", "REBASE_HEAD", "BISECT_LOG", "BISECT_START", "BISECT_TERMS",
-           "BISECT_NAMES", "BISECT_EXPECTED_REV", "BISECT_ANCESTORS_OK", "COMMIT_EDITMSG",
-           "TAG_EDITMSG", "config", "config.worktree", "description", "index", "packed-refs",
-           "shallow", "commondir", "gitdir", "locked", "hooks", "info", "objects", "refs",
-           "logs", "modules", "worktrees", "branches", "remotes", "lfs", "rr-cache",
-           "sequencer", "rebase-merge", "rebase-apply", "gc.log", "gc.pid"}
 MAX_LISTED = 10
 # The remover goes no deeper than this many folders below the folder it removes.
 # A folder with a deeper tree in it is kept (measured before any delete). Far
 # below Python's own limit of about 1,000, far above any real package folder.
 MAX_DEPTH = 200
-MAX_REFS_NAMED = 200  # refs looked at one by one, only to name what failed
 
 
 class Blocked(Exception):
-    """The system refused a delete. Stop; do not try another way."""
+    """A delete was refused, by the system or by the remover itself. Stop; do not
+    try another way."""
 
 
 def norm(p):
@@ -361,8 +273,8 @@ def what_is(path):
 
 
 def say(word, rest):
-    """One report line. On a --whole-folder run every line says so."""
-    print("%s%s %s" % (word, TAG, rest))
+    """One report line."""
+    print("%s %s" % (word, rest))
 
 
 def inside(child_real, parent_real):
@@ -378,10 +290,6 @@ def state_dir(root):
 
 def ledger_path(root):
     return os.path.join(state_dir(root), "ledger.jsonl")
-
-
-def receipt_path(root, job):
-    return os.path.join(state_dir(root), "receipts", job + ".md")
 
 
 def append_line(path, obj):
@@ -415,11 +323,9 @@ def read_ledger(root, bad=None):
                 bad.append(num)
             continue
         if kind == "made":
-            jobs[job] = {"made": ev, "ended": False, "removed": False, "removing": False}
+            jobs[job] = {"made": ev, "ended": False, "removed": False}
         elif job in jobs and kind == "ended":
             jobs[job]["ended"] = True
-        elif job in jobs and kind == "removing":
-            jobs[job]["removing"] = True
         elif job in jobs and kind == "removed":
             jobs[job]["removed"] = True
     return jobs
@@ -442,13 +348,6 @@ def list_trouble(bad):
     return 1 if bad else 0
 
 
-def need_online(delete, online, whole=True):
-    """A --whole-folder delete always needs a fresh answer from the remote."""
-    if whole and delete and not online:
-        raise ValueError("--delete needs --online: a delete is never done on the local "
-                         "notes about the remote alone; nothing was checked or written")
-
-
 def check_root(root):
     """Return the root as given, or raise ValueError. The root must be a real folder."""
     if not root or not os.path.isdir(root):
@@ -467,7 +366,7 @@ def check_job_name(job):
     return job
 
 
-def cmd_make(root, job, scratch):
+def cmd_make(root, job):
     check_root(root)
     check_job_name(job)
     folder = os.path.join(root, job)
@@ -475,15 +374,11 @@ def cmd_make(root, job, scratch):
         raise ValueError("folder is already there, so it is not mine to make: %s" % folder)
     if job in read_ledger(root):
         raise ValueError("job name was used before: %s" % job)
-    if os.path.lexists(receipt_path(root, job)):
-        raise ValueError("a receipt for this job name is already there, so it can not be "
-                         "this job's: %s" % receipt_path(root, job))
     os.makedirs(state_dir(root), exist_ok=True)
     os.mkdir(folder)
     st = os.stat(folder)
     made = {"ev": "made", "job": job, "token": secrets.token_hex(16),
-            "ino": st.st_ino, "dev": st.st_dev, "at": int(time.time()),
-            "scratch": sorted(set(scratch or []))}
+            "ino": st.st_ino, "dev": st.st_dev, "at": int(time.time())}
     with open(os.path.join(folder, MARKER), "w", encoding="utf-8") as f:
         json.dump({"job": job, "token": made["token"]}, f)
     append_line(ledger_path(root), made)
@@ -491,11 +386,11 @@ def cmd_make(root, job, scratch):
     return 0
 
 
-def git(repo, *args, stdin=None, strict=True, timeout=GIT_TIMEOUT):
+def git(repo, *args):
     """Run git in repo. Returns (ok, stdout); when not ok the second value says why.
 
-    Any failure or timeout is ok=False. strict: any text on git's error channel
-    is ok=False too, because git can print a warning (a folder it could not
+    Any failure or timeout is ok=False. Any text on git's error channel is
+    ok=False too, because git can print a warning (a folder it could not
     open), answer with less than the truth and still exit 0.
     The caller's GIT_ variables are not passed on: GIT_DIR, GIT_WORK_TREE,
     GIT_INDEX_FILE and the like would point every check at one other repo.
@@ -509,13 +404,12 @@ def git(repo, *args, stdin=None, strict=True, timeout=GIT_TIMEOUT):
                GIT_DISCOVERY_ACROSS_FILESYSTEM="1")
     try:
         r = subprocess.run(["git", "-c", "core.longpaths=true", "-C", repo] + list(args),
-                           capture_output=True, text=True, timeout=timeout, env=env,
-                           encoding="utf-8", errors="replace", input=stdin,
-                           stdin=None if stdin is not None else subprocess.DEVNULL)
+                           capture_output=True, text=True, timeout=GIT_TIMEOUT, env=env,
+                           encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as e:
         return False, str(e)
     err = (r.stderr or "").strip()
-    if r.returncode != 0 or (strict and err):
+    if r.returncode != 0 or err:
         why = (err.splitlines() or ["exit %d" % r.returncode])[0][:200]
         if stopped_at_boundary(err) and not stopped_at_boundary(why):
             why += " [git stopped at a %s]" % BOUNDARY_WORDS[0]  # said on a later line
@@ -611,7 +505,8 @@ def repo_over(folder):
     ("unknown", why). It is "no" only when git says so, says so again from
     above every link or junction on the way (ways_up), AND the disk agrees: no
     folder from `folder` up to the top, by any of those paths, holds a `.git`
-    entry or is shaped like a bare repo, and every one of them could be listed.
+    entry or is shaped like a bare repo, every one of them could be listed, and
+    none is a bind mount, which hides what is above its source (bind_problem).
     Git walks past a `.git` it does not take as a repo (one it can not read, an
     empty or broken HEAD, a bare repo with a broken HEAD) and then says "no
     repo"; the repo is there all the same, so that is "unknown".
@@ -641,6 +536,9 @@ def repo_over(folder):
         return "unknown", ("git says no repo is there, but a place on the way up could not "
                            "be read, so a .git entry may sit in it unseen: %s"
                            % "; ".join(unknown[:MAX_LISTED]))
+    bound = bind_problem(folders)
+    if bound:
+        return "unknown", "git says no repo is there, but %s" % bound
     return "no", ""
 
 
@@ -679,52 +577,25 @@ def owned(root, job, entry):
     return []
 
 
-def scan(folder, throwaway):
-    """Walk without following links. Returns (repos, loose_files, links_out, newest_mtime)."""
-    folder = lp(folder)
-    real_top = norm(folder)
-    repos, loose, links_out = [], [], []
-    newest = os.lstat(folder).st_mtime
-
-    def walk(d, in_repo, in_throwaway, depth=0):
-        nonlocal newest
+def newest_change(folder):
+    """The newest change time of the folder and what is in it. Never follows a
+    link. A folder that can not be listed is passed over."""
+    todo = [(lp(folder), 0)]
+    newest = os.lstat(lp(folder)).st_mtime
+    while todo:
+        d, depth = todo.pop()
         try:
             entries = list(os.scandir(d))
-        except OSError as e:
-            loose.append("%s (unreadable: %s)" % (show(d), e))
-            return
-        # Every folder with a .git entry is checked as its own repo: also one nested
-        # in another repo, in an ignored folder or in a throwaway folder.
-        if any(e.name.lower() == ".git" for e in entries):
-            repos.append(show(d))
-            in_repo = True
+        except OSError:
+            continue
         for e in entries:
-            p = e.path
             try:
-                newest = max(newest, os.lstat(p).st_mtime)
+                newest = max(newest, os.lstat(e.path).st_mtime)
             except OSError:
-                pass
-            kind = what_is(p)
-            if kind is None:  # can not be read: unsure, so it counts as loose
-                loose.append("%s (unreadable)" % show(p))
                 continue
-            if kind == "link":
-                if not inside(norm(p), real_top):
-                    links_out.append(show(p))
-                continue
-            if kind == "dir":
-                if depth + 1 > MAX_DEPTH:  # the remover does not go that deep: keep
-                    loose.append("%s (a folder tree more than %d levels deep; not looked "
-                                 "into)" % (show(p), MAX_DEPTH))
-                    continue
-                walk(p, in_repo, in_throwaway or (not in_repo and e.name in throwaway),
-                     depth + 1)
-            elif not in_repo and not in_throwaway:
-                if not (d == folder and e.name == MARKER):
-                    loose.append(show(p))
-
-    walk(folder, False, False)
-    return repos, loose, links_out, newest
+            if depth < MAX_DEPTH and what_is(e.path) == "dir":
+                todo.append((e.path, depth + 1))
+    return newest
 
 
 def status_entries(out):
@@ -740,415 +611,6 @@ def status_entries(out):
             i += 1  # the next field is the old path of a rename or copy
         res.append((code, path))
     return res
-
-
-def rel_key(path):
-    return os.path.normcase(os.path.normpath(path.replace("/", os.sep)))
-
-
-def plain_build_output(path, build, nested):
-    """True when an ignored path may go: a known build name is one of its parts,
-    or it lies in a nested repo (rel keys in `nested`) that gets its own check."""
-    if any(part in build for part in path.strip("/").split("/")):
-        return True
-    key = rel_key(path)
-    return any(key == n or key.startswith(n + os.sep) for n in nested)
-
-
-def remote_kind(repo, url, top_real):
-    """Where a remote's address points: 'net', 'disk', 'inside' or 'odd'.
-
-    net: an https, ssh or git address on another machine. disk: a full path to
-    a folder on this disk outside the job folder. inside: the repo itself or a
-    folder inside the job folder. odd: anything I can not place for sure.
-    """
-    low = url.lower()
-    if low.startswith("file://"):
-        path = url[7:]
-        if os.name == "nt" and re.match(r"^/[A-Za-z]:", path):
-            path = path[1:]
-    else:
-        m = NET_URL.match(url)
-        if m:
-            return "odd" if m.group(1).lower() in THIS_MACHINE else "net"
-        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:[:/]/?", url) and not re.match(r"^[A-Za-z]:[\\/]", url):
-            return "odd"  # another kind of address (ext::, ftp://, a bundle helper)
-        m = SCP_URL.match(url)
-        if m:
-            return "odd" if m.group(1).lower() in THIS_MACHINE else "net"
-        path = url
-    if not os.path.isabs(path):
-        return "inside"  # a relative path: `.` is the repo itself; never counted
-    try:
-        return "inside" if inside(norm(lp(path)), top_real) else "disk"
-    except (OSError, ValueError):
-        return "odd"
-
-
-def counted_remotes(repo, pre, top_real):
-    """(names of remotes that count as pushed, a note for each that does not).
-
-    names is None when the remotes could not be listed.
-    """
-    ok, out = git(repo, *pre, "remote")
-    if not ok:
-        return None, ["could not list remotes"]
-    local_ok = os.environ.get(TEST_SWITCH) == "1"
-    good, notes = [], []
-    for r in out.split():
-        if not REMOTE_RE.match(r):
-            notes.append("remote %r has a name that is not plain, so it is not counted" % r)
-            continue
-        ok, out = git(repo, *pre, "remote", "get-url", "--all", "--", r)
-        urls = [u.strip() for u in out.splitlines() if u.strip()] if ok else []
-        if not urls:
-            notes.append("could not read the address of remote %s, so it is not counted" % r)
-            continue
-        kinds = {remote_kind(repo, u, top_real) for u in urls}
-        if kinds == {"net"} or (local_ok and kinds <= {"net", "disk"}):
-            good.append(r)
-        elif "inside" in kinds:
-            notes.append("remote %s is this repo itself, a relative path or a folder inside "
-                         "the job folder, so it never counts as pushed" % r)
-        elif "odd" in kinds:
-            notes.append("remote %s has an address that is not an https, ssh or git address "
-                         "on another machine, so it is not counted as pushed" % r)
-        else:
-            notes.append("remote %s is a folder on this disk, not GitHub, so it does not "
-                         "count as pushed" % r)
-    return good, notes
-
-
-def lost_commits(repo, pre):
-    """Commits no ref and no reflog points at (a dropped stash, a pruned reflog).
-
-    Returns (ok, [sha]). Unreachable files and trees that were never in a commit
-    are not looked at.
-    """
-    ok, out = git(repo, *pre, "fsck", "--unreachable", "--no-reflogs", "--connectivity-only",
-                  "--no-progress", timeout=FSCK_TIMEOUT)
-    if not ok:
-        return False, []
-    return True, [l.split()[2] for l in out.splitlines()
-                  if l.split()[:2] in (["unreachable", "commit"], ["dangling", "commit"])]
-
-
-def not_reached(repo, pre, tips, lost, side, minus=()):
-    """(ok, count): commits on tips or in lost that the remote side does not have.
-
-    side a list of remote names: the remote side is the local notes about those
-    remotes (refs/remotes/NAME). side a string of ^sha lines: the remote side is
-    what ls-remote just returned. minus: more tips to leave out of the count.
-    """
-    feed = "".join("%s\n" % sha for sha in lost)
-    if isinstance(side, str):
-        tail, feed = [], feed + side
-    else:
-        tail = ["--remotes=%s" % r for r in side]
-    if minus or tail:
-        tail = ["--not"] + list(minus) + tail
-    # The last `--` says that every name before it is a revision. Without it an
-    # older git, run inside a git folder, can not tell HEAD the ref from HEAD the file.
-    ok, out = git(repo, *pre, "rev-list", "--count", *tips, "--stdin", *tail, "--",
-                  stdin=feed)
-    return ok, out.strip()
-
-
-LEFT_BEHIND = ("%s: %s commit(s) that no branch or tag points at any more are %s (left on a "
-               "detached head, a deleted branch, a reset, an amend or rebase, or a dropped "
-               "stash; `git reflog` and `git fsck --unreachable` show them)")
-
-
-def push_problems(repo, label, pre, refs, lost, side, text, short):
-    """Reasons, when a local ref or a left-behind commit is not on the remote side."""
-    ok, n = not_reached(repo, pre, ["--all", "--reflog", "HEAD"], lost, side)
-    if ok and n == "0":
-        return []
-    why = []
-    for ref in ["HEAD"] + refs[:MAX_REFS_NAMED]:
-        ok2, n2 = not_reached(repo, pre, [ref], [], side)
-        if not ok2:
-            why.append("%s: could not read %s" % (label, ref))
-        elif n2 != "0":
-            why.append(text % (label, ref, n2))
-        if len(why) >= MAX_LISTED:
-            break
-    ok3, n3 = not_reached(repo, pre, ["--reflog"], lost, side, minus=["--all", "HEAD"])
-    if not ok3:
-        why.append("%s: could not read the reflog" % label)
-    elif n3 != "0":
-        why.append(LEFT_BEHIND % (label, n3, short))
-    return why or ["%s: could not prove that every commit is pushed" % label]
-
-
-def pushed_problems(repo, label, key, top_real, online, seen, pre=()):
-    """Reasons the commits in this git folder are not all on a remote that counts.
-
-    repo: where git is run. label: the name used in reasons. key: one name per
-    git folder, so one remote is asked once a run. pre: git options put first
-    (--git-dir=. for a submodule's git folder, which has no work folder).
-    """
-    good, notes = counted_remotes(repo, pre, top_real)
-    if good is None:
-        return ["%s: could not list remotes" % label]
-    if not good and not notes:
-        return ["%s: has no remote, so nothing is pushed" % label]
-    if not good:
-        return ["%s: %s" % (label, n) for n in notes]
-    ok, out = git(repo, *pre, "for-each-ref", "--format=%(refname)")
-    if not ok:
-        return ["%s: could not list branches" % label]
-    refs = out.split()
-    if ("lost", key) not in seen:
-        seen[("lost", key)] = lost_commits(repo, pre)
-    ok, lost = seen[("lost", key)]
-    if not ok:
-        return ["%s: could not list the commits that no branch points at (git fsck "
-                "failed or gave a warning)" % label]
-    mine = tuple("refs/remotes/%s/" % r for r in good)
-    local = [r for r in refs if not r.startswith(mine)]
-    bad = push_problems(repo, label, pre, local, lost, good,
-                        "%s: %s has %s commit(s) not pushed", "not pushed")
-    if bad or not online:
-        return bad
-    shas = set()
-    for r in good:
-        if (key, r) not in seen:
-            ok, out = git(repo, *pre, "ls-remote", "--heads", "--tags", "--", r, strict=False)
-            if not ok:
-                return ["%s: could not reach remote %s to prove the push" % (label, r)]
-            seen[(key, r)] = {l.split()[0] for l in out.splitlines() if l.strip()}
-        shas |= seen[(key, r)]
-    neg = ""
-    if shas:
-        ok, out = git(repo, *pre, "cat-file", "--batch-check",
-                      stdin="\n".join(sorted(shas)) + "\n")
-        if not ok:
-            return ["%s: could not compare with the remote" % label]
-        neg = "".join("^%s\n" % l.split()[0] for l in out.splitlines()
-                      if l.split()[1:2] == ["commit"])
-    # Online every ref counts, also the local notes about the remote (refs/remotes):
-    # a commit that only such a note still holds is not on the remote any more.
-    # Only tips the clone already has can be matched. If the remote moved ahead,
-    # its new tip is unknown here and nothing matches; this script does not fetch.
-    return push_problems(repo, label, pre, refs, lost, neg,
-                         "%s: %s has %s commit(s) not found among the remote's tips right "
-                         "now; if the remote moved ahead, fetch and run again",
-                         "not found among the remote's tips right now")
-
-
-def module_dirs(common):
-    """Git folders of submodules under GITDIR/modules, at any depth.
-
-    A submodule that was switched off (git submodule deinit) has an empty work
-    folder, so the walk finds no repo there; its commits live only here.
-    """
-    found, todo = [], [os.path.join(common, "modules")]
-    while todo:
-        d = todo.pop()
-        try:
-            entries = list(os.scandir(d))
-        except FileNotFoundError:
-            continue
-        except OSError:
-            found.append(d)  # unreadable: git will fail on it, and that keeps the folder
-            continue
-        if any(e.name == "HEAD" for e in entries):
-            found.append(d)
-            todo.append(os.path.join(d, "modules"))
-        else:
-            todo.extend(e.path for e in entries if e.is_dir(follow_symlinks=False))
-    return found
-
-
-def strays_in_git(gitdir):
-    """Names in a git folder that git did not make: a notes file, a hook. Top level and hooks."""
-    try:
-        out = [n for n in os.listdir(gitdir)
-               if n not in GIT_OWN and not n.startswith("sharedindex.")]
-        hooks = os.path.join(gitdir, "hooks")
-        if os.path.isdir(hooks):
-            out += ["hooks/" + n for n in os.listdir(hooks) if not n.endswith(".sample")]
-    except OSError as e:
-        return ["(unreadable: %s)" % e]
-    return sorted(out)
-
-
-def repo_problems(repo, top_real, online, build=frozenset(), others=(), seen=None):
-    """Reasons this git repo is not saved and pushed.
-
-    build: path parts that make an ignored file plain build output.
-    others: every repo found in the job folder; the ones nested in this repo get
-    their own full check, so git ignoring their folder is not a reason here.
-    seen: ls-remote answers of this run, so one remote is asked once.
-    """
-    why = []
-    seen = {} if seen is None else seen
-    # A `.git` entry does not make a folder a repo. Git must take THIS folder as
-    # the top of its own repo. If it answers for another folder (an empty or
-    # broken .git, a dangling .git link, core.worktree set), every answer below
-    # would be about that other folder, so: keep.
-    ok, top = git(repo, "rev-parse", "--show-toplevel")
-    if not ok:
-        return ["%s: git could not read it: it has a .git entry, but git could not say which folder is the top "
-                "of this repo, so it is kept (%s)" % (repo, top)]
-    try:
-        same = norm(lp(top.strip())) == norm(lp(repo))
-    except (OSError, ValueError):
-        same = False
-    if not same:
-        return ["%s: has a .git entry, but git does not take this folder as the top of a "
-                "repo (it answers for %s), so nothing git says is about this folder and "
-                "it is kept" % (repo, top.strip() or "no folder")]
-    ok, common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if not ok:
-        return ["%s: git could not read it" % repo]
-    common = norm(lp(common.strip()))
-    if not inside(common, top_real):
-        return ["%s: is a git worktree of a repo outside this folder; "
-                "use `git worktree remove` for it" % repo]
-    ok, out = git(repo, "worktree", "list", "--porcelain")
-    if not ok:
-        return ["%s: git worktree list failed" % repo]
-    for line in out.splitlines():
-        if line.startswith("worktree ") and not inside(norm(lp(line[9:])), top_real):
-            why.append("%s: has a worktree outside this folder: %s" % (repo, line[9:]))
-    ok, out = git(repo, "status", "--porcelain", "-z", "--untracked-files=all",
-                  "--ignored=traditional")
-    if not ok:
-        return why + ["%s: git status failed or gave a warning, so it is not taken "
-                      "for clean (%s)" % (repo, out)]
-    here = norm(lp(repo))
-    nested = []
-    for o in others:
-        o_real = norm(lp(o))
-        if o_real != here and inside(o_real, here):
-            nested.append(os.path.normcase(os.path.relpath(o_real, here)))
-    changed, ignored = [], []
-    for code, path in status_entries(out):
-        if code != "!!":
-            changed.append("%s %s" % (code.strip(), path))
-        elif not plain_build_output(path, build, nested):
-            ignored.append(path)
-    if changed:
-        why.append("%s: %d unsaved file(s): %s" % (
-            repo, len(changed), "; ".join(changed[:MAX_LISTED])))
-    if ignored:
-        why.append("%s: %d ignored file(s) that are not known build output, so not on "
-                   "GitHub (paths only): %s" % (
-                       repo, len(ignored), "; ".join(ignored[:MAX_LISTED])))
-    # Git status does not look inside the folder of a submodule that is not set
-    # up (a mode 160000 entry with no .git in its folder): a file there is listed
-    # neither as new nor as ignored. So such a folder must be empty.
-    ok, out = git(repo, "ls-files", "-s", "-z")
-    if not ok:
-        why.append("%s: could not list the submodule entries, so a file in the folder "
-                   "of a submodule that is not set up can not be ruled out" % repo)
-    else:
-        for e in out.split("\0"):
-            if not e.startswith("160000 ") or "\t" not in e:
-                continue
-            sub = e.split("\t", 1)[1]
-            try:
-                names = os.listdir(os.path.join(lp(repo), sub.replace("/", os.sep)))
-            except FileNotFoundError:
-                continue
-            except OSError as ex:
-                why.append("%s: could not read the folder of submodule %s, so it is not "
-                           "taken for empty (%s)" % (repo, sub, ex))
-                continue
-            if names and ".git" not in names:
-                why.append("%s: %d item(s) in the folder of submodule %s, which is not set "
-                           "up (no .git in it); git status does not look there, so they "
-                           "are not saved: %s" % (repo, len(names), sub,
-                                                  "; ".join(sorted(names)[:MAX_LISTED])))
-    ok, out = git(repo, "ls-files", "-v", "-z")
-    if not ok:
-        why.append("%s: could not list tracked files" % repo)
-    else:
-        hidden = [e[2:] for e in out.split("\0") if e[:1] == "S" or e[:1].islower()]
-        if hidden:
-            why.append("%s: %d file(s) hidden from git status (skip-worktree or "
-                       "assume-unchanged): %s" % (
-                           repo, len(hidden), "; ".join(hidden[:MAX_LISTED])))
-    ok, out = git(repo, "stash", "list")
-    if not ok or out.strip():
-        why.append("%s: has stashed work" % repo)
-    ok, gitdir = git(repo, "rev-parse", "--path-format=absolute", "--git-dir")
-    if not ok:
-        why.append("%s: could not find its git folder, so a merge or rebase in "
-                   "progress can not be ruled out" % repo)
-    else:
-        gitdir = gitdir.strip()
-        for name in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD",
-                     "REVERT_HEAD", "BISECT_LOG"):
-            if os.path.lexists(os.path.join(gitdir, name)):
-                why.append("%s: is in the middle of a merge or rebase" % repo)
-                break
-        strays = strays_in_git(gitdir)
-        if strays:
-            why.append("%s: %d file(s) in its git folder that git did not make, so not on "
-                       "GitHub: %s" % (repo, len(strays), "; ".join(strays[:MAX_LISTED])))
-        if norm(lp(gitdir)) == common and ("modules", common) not in seen:
-            seen[("modules", common)] = True  # once per repo, not once per worktree
-            for m in module_dirs(common):
-                why.extend(pushed_problems(show(m), "%s (git folder of a submodule, maybe "
-                                           "one that was switched off)" % show(m),
-                                           norm(m), top_real, online, seen, ("--git-dir=.",)))
-    return why + pushed_problems(repo, repo, common, top_real, online, seen)
-
-
-def receipt_problems(root, job, made_at):
-    """Reasons the receipt does not count. It is never printed, only looked at."""
-    rec = receipt_path(root, job)
-    if not os.path.lexists(rec):
-        return ["no receipt at %s" % rec]
-    if is_link(rec) or not os.path.isfile(rec):
-        return ["receipt is not a plain file (a folder or a link): %s" % rec]
-    try:
-        names = os.listdir(os.path.dirname(rec))
-        mtime = os.stat(rec).st_mtime
-        with open(rec, "rb") as f:
-            head = f.read(4096)
-    except OSError:
-        return ["receipt is empty or unreadable: %s" % rec]
-    if os.path.basename(rec) not in names:
-        return ["receipt name differs from the job name in letter case, so it may be "
-                "another job's: %s" % rec]
-    if not any(ch.isalnum() for ch in head.decode("utf-8", "ignore")):
-        return ["receipt is empty or has no real text in it (no letter or digit): %s" % rec]
-    if not isinstance(made_at, (int, float)) or isinstance(made_at, bool) or mtime < made_at:
-        return ["receipt is older than the job, so it was not written by it: %s" % rec]
-    return []
-
-
-def reasons_to_keep(root, job, entry, online, extra_scratch):
-    """Every reason to keep the folder. Empty list means it may be removed."""
-    why = owned(root, job, entry)
-    if why:
-        return why  # not mine: look no further and touch nothing
-    folder = os.path.join(root, job)
-    named = set(entry["made"].get("scratch") or []) | set(extra_scratch or [])
-    throwaway = THROWAWAY | named
-    # A removal that was started and stopped gets no shortcut: every check below
-    # runs again on what is left. Unsure means keep.
-    if os.path.lexists(os.path.join(folder, KEEP_FILE)):
-        why.append("marked to keep (a KEEP file is in it)")
-    repos, loose, links_out, _ = scan(folder, throwaway)
-    for p in links_out[:MAX_LISTED]:
-        why.append("link or junction points outside the folder: %s" % p)
-    if loose:
-        why.append("%d loose file(s) not in any git repo: %s" % (
-            len(loose), "; ".join(loose[:MAX_LISTED])))
-    top_real = norm(lp(folder))
-    seen = {}
-    for repo in repos:
-        why.extend(repo_problems(repo, top_real, online, BUILD_OUTPUT | named, repos, seen))
-    why.extend(receipt_problems(root, job, entry["made"].get("at")))
-    if why and entry.get("removing"):
-        why.insert(0, "a removal was started before and stopped; every check ran again "
-                      "on what is left, and it is kept for a person to look at")
-    return why
 
 
 def last_look(root, job, entry):
@@ -1196,35 +658,76 @@ def win_delete_readonly(path):
         return False
 
 
-def mounts_in(folder, job=None):
-    """Linux: the mount points that are folder or lie inside it, from the system's
-    list. With job (the job folder that folder sits in): also the mount points
-    on the way down to it, that is the job folder itself and every folder
-    between the two. None when that list can not be read. Other systems: []."""
+def read_mounts():
+    """Linux: the system's list of mounts, as (root field, mount point) in bytes.
+    None when the list can not be read, when a line of it does not have the parts
+    it must have (one cut off, say), or when it is empty: a running system always
+    has one mount. Other systems: []."""
     if not MOUNT_LIST:
         return []
     try:
         with open(MOUNT_LIST, "rb") as f:
-            points = {re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]),
-                             line.split(b" ")[4]) for line in f if line.strip()}
+            rows = [line.split(b" ") for line in f if line.strip()]
+        for row in rows:  # after a lone "-" come the kind, the source and its settings
+            if len(row) - row.index(b"-", 6) < 4:
+                return None
+        return [tuple(re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), field)
+                      for field in (row[3], row[4])) for row in rows] or None
     except (OSError, IndexError, ValueError):
         return None
+
+
+def bind_problem(folders):
+    """Why a repo above one of these folders (from ways_up) could be out of sight
+    behind a mount, or None. Unsure means keep.
+
+    A mount whose root field is not "/" shows only a part of a disk: a bind
+    mount of a folder, or a subvolume. The folders above that part are on no path
+    from here, so a repo there that tracks files in it can not be seen.
+    """
+    if not MOUNT_LIST:
+        return None
+    mounts = read_mounts()
+    if mounts is None:
+        return "the system's list of mounts (%s) could not be read" % MOUNT_LIST
+    ways = {os.path.normcase(d) for d in folders}
+    here = [(os.fsdecode(top), plain(os.fsdecode(point))) for top, point in mounts
+            if os.path.normcase(plain(os.fsdecode(point))) in ways]
+    if not here:
+        return ("the system's list of mounts (%s) names no mount for this folder or any "
+                "folder above it, so it can not be right" % MOUNT_LIST)
+    bound = ["%s (it shows only %s of its disk)" % (point, top)
+             for top, point in here if top != "/"]
+    if bound:
+        return ("a bind mount is on the way to it, and what is above the folder that was "
+                "mounted can not be seen from here: %s" % "; ".join(bound[:MAX_LISTED]))
+    return None
+
+
+def mounts_in(folder, job):
+    """Linux: the mount points that are folder or lie inside it, from the system's
+    list, and the mount points on the way down to it from the job folder it sits
+    in: the job folder itself and every folder between the two. None when that
+    list can not be read. Other systems: []."""
+    mounts = read_mounts()
+    if not mounts:
+        return mounts
+    points = {point for _, point in mounts}
     sep = os.fsencode(os.sep)
     top = os.fsencode(os.path.realpath(folder))
     hit = {p for p in points if p == top or p.startswith(top + sep)}
-    if job is not None:
-        base = os.fsencode(os.path.realpath(job))
-        hit |= {p for p in points
-                if (p == base or p.startswith(base + sep)) and top.startswith(p + sep)}
+    base = os.fsencode(os.path.realpath(job))
+    hit |= {p for p in points
+            if (p == base or p.startswith(base + sep)) and top.startswith(p + sep)}
     return sorted(os.fsdecode(p) for p in hit)
 
 
-def mount_problem(folder, job=None):
+def mount_problem(folder, job):
     """Why folder may not be removed as far as mounts go, or None. Unsure means keep.
 
-    job: the job folder that folder sits in (mode 1). Then the way down from the
-    job folder counts too: a mount point at any folder between the two, or a
-    folder there with another disk id than the job folder, keeps it.
+    job: the job folder that folder sits in. The way down from the job folder
+    counts too: a mount point at any folder between the two, or a folder there
+    with another disk id than the job folder, keeps it.
     """
     found = mounts_in(folder, job)
     if found is None:
@@ -1235,16 +738,15 @@ def mount_problem(folder, job=None):
     try:
         if os.lstat(folder).st_dev != os.lstat(os.path.dirname(folder)).st_dev:
             return "it is on another disk than the folder it sits in, so it is a mount point"
-        if job is not None:
-            if not folder.startswith(job + os.sep):
-                return ("I could not place it under the job folder, so the folders between "
-                        "the two were not looked at for mounts")
-            dev, d = os.lstat(job).st_dev, folder
-            while len(d) > len(job):  # the folder itself and every folder above it
-                if os.lstat(d).st_dev != dev:
-                    return ("%s is on another disk than the job folder, so a mount sits "
-                            "between the job folder and it" % show(d))
-                d = os.path.dirname(d)
+        if not folder.startswith(job + os.sep):
+            return ("I could not place it under the job folder, so the folders between "
+                    "the two were not looked at for mounts")
+        dev, d = os.lstat(job).st_dev, folder
+        while len(d) > len(job):  # the folder itself and every folder above it
+            if os.lstat(d).st_dev != dev:
+                return ("%s is on another disk than the job folder, so a mount sits "
+                        "between the job folder and it" % show(d))
+            d = os.path.dirname(d)
     except OSError as e:
         return "could not be looked at for mounts (%s)" % e
     return None
@@ -1256,14 +758,19 @@ def git_folder_names(entries):
     return {"objects", "refs"} <= {e.name.lower() for e in entries}
 
 
-def remove_tree(folder, job=None):
-    """Remove folder and what is in it. Never goes through a link or junction,
-    and never into a mount: a folder that is a mount point or holds one is
-    refused before anything is removed. job: the job folder it sits in (mode 1);
-    then a mount between the job folder and it refuses it too.
+def remove_tree(folder, job):
+    """Remove one folder that can be made again, and what is in it. The ONE place
+    in this script that deletes anything.
 
-    Raises Blocked on the first delete the system refuses, and when the tree
-    is deeper than MAX_DEPTH. By then part of the folder may be gone.
+    It takes only a real folder whose name is in REMAKE and that sits inside job,
+    the job folder. Anything else is refused before anything is removed: the job
+    folder itself, a repo, a file, a link. It never goes through a link or
+    junction, and never into a mount: a folder that is a mount point, holds one
+    or has one between the job folder and it is refused too.
+
+    Raises Blocked when it refuses, on the first delete the system refuses, and
+    when the tree is deeper than MAX_DEPTH. In the last two cases part of the
+    folder may be gone.
     """
     def rm_link(p):
         try:
@@ -1305,23 +812,21 @@ def remove_tree(folder, job=None):
             os.chmod(p, stat.S_IWRITE)  # git marks its object files read-only
             os.unlink(p)
 
-    folder = lp(folder)
+    folder, job = lp(folder), lp(job)
+    if (os.path.basename(folder) not in REMAKE
+            or not os.path.abspath(folder).startswith(os.path.abspath(job) + os.sep)):
+        raise Blocked("%s is not a folder that can be made again inside the job folder %s; "
+                      "I remove nothing else" % (show(folder), show(job)))
     try:
-        if is_link(folder) or not os.path.isdir(folder):
-            dev = None
-            rm(folder)
-            return
+        if what_is(folder) != "dir":
+            raise OSError("%s is not a real folder; I leave it alone" % show(folder))
         # looked at again here, right before the delete
-        mount = mount_problem(folder, lp(job) if job else None)
+        mount = mount_problem(folder, job)
         if mount:
             raise OSError("%s: %s" % (show(folder), mount))
         dev = os.lstat(folder).st_dev
-        marker = os.path.join(folder, MARKER)
         for e in list(os.scandir(folder)):
-            if e.name != MARKER:
-                rm(e.path)
-        if os.path.lexists(marker):
-            rm(marker)  # last, so a stopped removal is still provably mine
+            rm(e.path)
         os.rmdir(folder)
     except OSError as e:
         raise Blocked(str(e))
@@ -1331,7 +836,7 @@ def remove_tree(folder, job=None):
 
 
 def find_remake(folder):
-    """Mode 1: one walk of the WHOLE job folder. Never follows a link.
+    """One walk of the WHOLE job folder. Never follows a link.
 
     Returns (paths, repos, shaped, unread).
     paths: the folders whose name says they can be made again. It does not look
@@ -1372,8 +877,8 @@ def find_remake(folder):
     return sorted(found), sorted(repos), sorted(shaped), sorted(unread)
 
 
-def inner_problems(cand, job=None):
-    """Mode 1: (reasons, unread) from what is inside one folder. Never follows a
+def inner_problems(cand, job):
+    """(reasons, unread) from what is inside one folder. Never follows a
     link. job: the job folder it sits in, for the mounts on the way down to it."""
     why, unread = [], []
     gits, links, odd, mounts, deep = [], [], [], [], []
@@ -1446,12 +951,13 @@ def inner_problems(cand, job=None):
 
 
 def job_git_problems(folder, repos, shaped=(), unread_walk=()):
-    """Mode 1: (reasons, unread) from git that keep EVERY folder of this job.
+    """(reasons, unread) from git that keep EVERY folder of this job.
 
     The rule is strict on purpose: better too much kept than a clever test.
     - A repo above the job folder keeps all of it: that repo is not looked at.
       So does a `.git` entry above it that git does not take as a repo, and a
-      folder above it that can not be listed (repo_over).
+      folder above it that can not be listed, and a scratch root that is a bind
+      mount (repo_over).
     - Every folder of the job that holds a `.git` entry (repos, from the walk of
       the whole job folder) must be one that git takes as the repo of that very
       folder. One that is not keeps all: its settings may point at any other
@@ -1495,7 +1001,7 @@ def job_git_problems(folder, repos, shaped=(), unread_walk=()):
 
 
 def git_problems(cand, repos):
-    """Mode 1: (reasons, unread) from git for one folder. repos: the folders of
+    """(reasons, unread) from git for one folder. repos: the folders of
     this job that hold a `.git` entry. Empty reasons: no repo above it tracks
     anything inside it and the nearest one says it is ignored and untracked, or
     no git repo covers it and its name alone is enough."""
@@ -1531,8 +1037,8 @@ def git_problems(cand, repos):
             "(git status said: %s)" % said], []
 
 
-def remake_problems(cand, repos, job=None):
-    """Mode 1: (reasons to keep this folder, what could not be read, its file id).
+def remake_problems(cand, repos, job):
+    """(reasons to keep this folder, what could not be read, its file id).
     job: the job folder it sits in, in the same form as cand."""
     kind = what_is(cand)
     if kind is None:
@@ -1549,7 +1055,7 @@ def remake_problems(cand, repos, job=None):
 
 
 def handle_remake(root, job, entry, delete):
-    """Mode 1: remove only folders that can be made again. The job folder stays.
+    """Remove only folders that can be made again. The job folder stays.
 
     Returns 0 all removed/would remove and all read, 1 something kept or not
     read, 2 blocked.
@@ -1602,8 +1108,8 @@ def handle_remake(root, job, entry, delete):
     unread = list(dict.fromkeys(unread))  # the walk and a folder's own check name the same
     for u in unread:
         say("NOT-READ", u)
-    say("KEPT", "%s (the job folder and everything else in it; this mode never removes "
-        "it)" % folder)
+    say("KEPT", "%s (the job folder and everything else in it; this script never "
+        "removes it)" % folder)
     if removed:
         append_line(ledger_path(root), {"ev": "cleaned", "job": job, "at": int(time.time()),
                                         "removed": removed})
@@ -1616,38 +1122,6 @@ def handle_remake(root, job, entry, delete):
         "name that can be made again; could not read %d item(s)%s" % (
             folder, len(removed), would, kept, len(cands), len(unread), tail))
     return code or (1 if kept or unread else 0)
-
-
-def handle(root, job, entry, delete, online, scratch, whole=True):
-    """Check one job and act. Returns 0 removed/would remove, 1 kept, 2 blocked."""
-    if not whole:
-        return handle_remake(root, job, entry, delete)
-    need_online(delete, online)
-    folder = os.path.join(root, job)
-    why = reasons_to_keep(root, job, entry, online, scratch)
-    if not why and delete:
-        why = last_look(root, job, entry)  # the checks took time; look again
-    if why:
-        say("KEPT", folder)
-        for w in why:
-            say("WHY ", w)
-        if delete:  # a dry run writes nothing
-            append_line(os.path.join(state_dir(root), "kept.jsonl"),
-                        {"job": job, "at": int(time.time()), "why": why})
-        return 1
-    if not delete:
-        say("WOULD-REMOVE", "%s (the WHOLE job folder; dry run; add --delete)" % folder)
-        return 0
-    if not entry.get("removing"):
-        append_line(ledger_path(root), {"ev": "removing", "job": job, "at": int(time.time())})
-    try:
-        remove_tree(folder)
-    except Blocked as e:
-        say("BLOCKED", "%s: %s" % (folder, e))
-        return 2
-    append_line(ledger_path(root), {"ev": "removed", "job": job, "at": int(time.time())})
-    say("REMOVED", "%s (the WHOLE job folder)" % folder)
-    return 0
 
 
 def too_deep(folder):
@@ -1670,8 +1144,7 @@ def stale_hours_value(text):
     return hours
 
 
-def cmd_end(root, job, delete, online, scratch, whole=False):
-    need_online(delete, online, whole)
+def cmd_end(root, job, delete):
     check_root(root)
     need_list(root)
     bad = []
@@ -1683,13 +1156,12 @@ def cmd_end(root, job, delete, online, scratch, whole=False):
     if delete and entry and not entry["ended"]:  # a dry run writes nothing
         append_line(ledger_path(root), {"ev": "ended", "job": job, "at": int(time.time())})
     try:
-        return max(trouble, handle(root, job, entry, delete, online, scratch, whole))
+        return max(trouble, handle_remake(root, job, entry, delete))
     except RecursionError:
         return too_deep(os.path.join(root, job))
 
 
-def cmd_sweep(root, delete, online, stale_hours, whole=False):
-    need_online(delete, online, whole)
+def cmd_sweep(root, delete, stale_hours):
     check_root(root)
     need_list(root)
     bad = []
@@ -1707,11 +1179,11 @@ def cmd_sweep(root, delete, online, stale_hours, whole=False):
             continue
         try:
             if not owned(root, job, entry):  # the same rule for every job, ended or not
-                idle = (time.time() - scan(folder, set())[3]) / 3600.0
+                idle = (time.time() - newest_change(folder)) / 3600.0
                 if idle < stale_hours:
                     say("SKIP", "%s (still in use: changed %.1f h ago)" % (folder, idle))
                     continue
-            worst = max(worst, handle(root, job, entry, delete, online, None, whole))
+            worst = max(worst, handle_remake(root, job, entry, delete))
         except RecursionError:
             worst = max(worst, too_deep(folder))
     others = [n for n in sorted(os.listdir(root)) if n != STATE_DIR and n not in jobs]
@@ -1731,15 +1203,12 @@ def cmd_list(root):
     return list_trouble(bad)
 
 
-WHOLE_HELP = ("OFF BY DEFAULT. Remove the WHOLE job folder when every check passes "
-              "(saved, pushed, receipt); with --delete it needs --online. Without this "
-              "switch only folders that can be made again (node_modules, .next, package "
-              "stores, npm-cache) are removed and the job folder always "
-              "stays. Every line of a run with this switch says [whole-folder].")
-
-
 def main(argv=None):
-    global TAG
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if any(a.split("=")[0] == "--whole-folder" for a in argv):
+        print("ERROR this script has no --whole-folder: it never removes a job folder. "
+              "Nothing was looked at and nothing was removed.", file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(prog="scratch-reap", description=__doc__.split("\n")[0],
                                  allow_abbrev=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1748,17 +1217,9 @@ def main(argv=None):
         p.add_argument("--root", required=True)
         if name in ("make", "end"):
             p.add_argument("--job", required=True)
-            p.add_argument("--scratch", action="append", default=[],
-                           help="only used with --whole-folder: folder name that is "
-                                "throwaway, its files may go when they are outside any "
-                                "git repo, or ignored by git inside one")
         if name in ("end", "sweep"):
             p.add_argument("--delete", action="store_true",
                            help="really remove (default: dry run)")
-            p.add_argument("--online", action="store_true",
-                           help="only used with --whole-folder: ask the remote to prove "
-                                "the push")
-            p.add_argument("--whole-folder", action="store_true", help=WHOLE_HELP)
         if name == "sweep":
             p.add_argument("--stale-hours", type=stale_hours_value, default=24.0,
                            help="leave a job whose folder changed within this many "
@@ -1767,30 +1228,16 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):  # an odd file name must not crash the print
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
-    whole = bool(getattr(a, "whole_folder", False))
-    TAG = " [whole-folder]" if whole else ""
-    if os.environ.get(TEST_SWITCH) == "1":
-        print("TEST-SWITCH%s %s is on: a folder on this disk counts as a remote. "
-              "For the test suite only." % (TAG, TEST_SWITCH), file=sys.stderr)
     try:
         if a.cmd == "make":
-            return cmd_make(a.root, a.job, a.scratch)
-        if a.cmd in ("end", "sweep"):
-            if whole:
-                say("MODE", "the switch --whole-folder is on: this run may remove a WHOLE "
-                    "job folder. It is off by default.")
-            else:
-                say("MODE", "default: only folders that can be made again are removed; a "
-                    "job folder is never removed (that needs --whole-folder).")
-                if a.online or getattr(a, "scratch", None):
-                    say("NOTE", "--online and --scratch are not used in this mode")
+            return cmd_make(a.root, a.job)
         if a.cmd == "end":
-            return cmd_end(a.root, a.job, a.delete, a.online, a.scratch, whole)
+            return cmd_end(a.root, a.job, a.delete)
         if a.cmd == "sweep":
-            return cmd_sweep(a.root, a.delete, a.online, a.stale_hours, whole)
+            return cmd_sweep(a.root, a.delete, a.stale_hours)
         return cmd_list(a.root)
     except ValueError as e:
-        print("ERROR%s %s" % (TAG, e), file=sys.stderr)
+        print("ERROR %s" % e, file=sys.stderr)
         return 2
     except RecursionError:  # the last net; `end` and `sweep` catch it per job
         say("BLOCKED", "a folder tree is too deep for this script to walk (Python's own "

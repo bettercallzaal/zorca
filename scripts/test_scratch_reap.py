@@ -2,43 +2,28 @@
 """Tests for scripts/scratch-reap (ORD-2571). Standard library plus git. No network.
 
 Every folder here is made up, under a temp folder. Set SCRATCH_REAP_TEST_DIR
-to choose where (default: the system temp folder). The "remotes" are bare repos
-in that same temp folder, so --online here asks a local folder, not the network.
+to choose where (default: the system temp folder). No folder above that place
+may hold a git repo: the script keeps everything below one.
 
 Run from the repo root:  python3 scripts/test_scratch_reap.py -v
 
-The suite starts git a few thousand times, which is slow on Windows. To run it
-in parts at the same time (3 at most; each test makes its own temp folder, so
-the parts share nothing):
+The suite starts git many times, which is slow on Windows. To run it in parts at
+the same time (3 at most; each test makes its own temp folder, so the parts
+share nothing):
   python3 scripts/test_scratch_reap.py --parts 3
 One part alone, here the second of three:
   python3 scripts/test_scratch_reap.py --part 2/3
 One class or one test, the plain unittest way:
-  python3 scripts/test_scratch_reap.py Remotes
-  python3 scripts/test_scratch_reap.py Remotes.test_remote_that_is_the_repo_itself
-
-The remotes here are folders on this disk, which the script does not count as
-pushed. So every test switches on SCRATCH_REAP_TEST_LOCAL_REMOTES=1, the
-script's test switch, except the tests about that rule.
-
-Two modes. The script's default removes only folders that can be made again;
---whole-folder removes the whole job folder. Here `run`, `self.end` and
-`self.delete` add --whole-folder, because most tests are about that mode.
-`run_default` and `self.end_default` do not. And every `self.end(..., "--delete")`
-first runs the default mode with --delete on the same made-up folders and checks
-that the job folder is still there and that nothing went except folders with a
-name that can be made again, none of them holding a .git. So each case that the
-whole-folder mode must keep is also shown kept in the default mode.
+  python3 scripts/test_scratch_reap.py Round3
+  python3 scripts/test_scratch_reap.py Round3.test_a_bare_repo_inside_node_modules_keeps_it
 
 Red control: set SCRATCH_REAP_SCRIPT to another copy of the script, for example
 the one from an older commit, and the same tests run against that copy. A test
 written for a fix must fail there.
   git show OLDER:scripts/scratch-reap > /some/temp/scratch-reap
   SCRATCH_REAP_SCRIPT=/some/temp/scratch-reap python3 scripts/test_scratch_reap.py
-A copy from before the two modes (641cc1a or older) has no --whole-folder and
-removes whole folders always. For such a copy also set SCRATCH_REAP_OLD_CLI=1:
-the switch is then left out and the default-mode steps are skipped.
 """
+import ast
 import atexit
 import contextlib
 import importlib.machinery
@@ -62,8 +47,6 @@ _spec = importlib.util.spec_from_loader("scratch_reap", _loader)
 sr = importlib.util.module_from_spec(_spec)
 _loader.exec_module(sr)
 
-SWITCH = "SCRATCH_REAP_TEST_LOCAL_REMOTES"
-OLD = os.environ.get("SCRATCH_REAP_OLD_CLI") == "1"
 REMAKE_NAMES = {"node_modules", ".next", ".pnpm-store", "pnpm-store", "npm-cache"}
 GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
@@ -89,35 +72,48 @@ def link_dir(link, target):
         os.symlink(target, link)
 
 
-def run_default(*argv):
-    """Run the script as given: `end` and `sweep` in the default mode."""
+def wipe(path):
+    """Clean up a made-up folder. The tested remover can not be used for it: it
+    takes only folders that can be made again. Never follows a link."""
+    path = sr.lp(path)
+    kind = sr.what_is(path)
+    if kind == "dir":
+        for e in list(os.scandir(path)):
+            wipe(e.path)
+        os.rmdir(path)
+    elif kind:
+        try:
+            os.unlink(path)
+        except PermissionError:
+            if kind == "link":
+                os.rmdir(path)
+            else:
+                os.chmod(path, stat.S_IWRITE)
+                os.unlink(path)
+
+
+def run(*argv):
+    """Run the script. Returns its exit code and everything it printed."""
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = sr.main(list(argv))
     return code, out.getvalue() + err.getvalue()
 
 
-def run(*argv):
-    """Run the script; `end` and `sweep` in the --whole-folder mode."""
-    argv = list(argv)
-    if argv[:1] in (["end"], ["sweep"]) and not OLD:
-        argv.insert(1, "--whole-folder")
-    return run_default(*argv)
-
-
-def names_under(folder):
-    """Every path under folder, as a tuple of its parts. Never follows a link."""
-    found, todo = set(), [(sr.lp(folder), ())]
+def contents(folder):
+    """Every path under folder, as a tuple of its parts, with the bytes of each
+    file. Never follows a link."""
+    found, todo = {}, [(sr.lp(folder), ())]
     while todo:
         d, parts = todo.pop()
-        try:
-            entries = list(os.scandir(d))
-        except OSError:
-            continue
-        for e in entries:
-            found.add(parts + (e.name,))
-            if sr.what_is(e.path) == "dir":
-                todo.append((e.path, parts + (e.name,)))
+        for e in os.scandir(d):
+            here, kind = parts + (e.name,), sr.what_is(e.path)
+            found[here] = kind
+            if kind == "dir":
+                todo.append((e.path, here))
+            elif kind == "file":
+                with open(e.path, "rb") as f:
+                    found[here] = f.read()
     return found
 
 
@@ -129,7 +125,7 @@ def pushed_pair(ignore):
     once for each run of this file; each test gets its own full copy."""
     if ignore not in PAIRS:
         top = tempfile.mkdtemp(dir=os.environ.get("SCRATCH_REAP_TEST_DIR"))
-        atexit.register(sr.remove_tree, top)
+        atexit.register(wipe, top)
         bare, repo = os.path.join(top, "bare.git"), os.path.join(top, "repo")
         g(top, "init", "--bare", bare)
         os.mkdir(repo)
@@ -146,19 +142,16 @@ def pushed_pair(ignore):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        switch = mock.patch.dict(os.environ, {SWITCH: "1"})
-        switch.start()
-        self.addCleanup(switch.stop)
         self.top = tempfile.mkdtemp(dir=os.environ.get("SCRATCH_REAP_TEST_DIR"))
-        self.addCleanup(sr.remove_tree, self.top)  # the tested remover: never follows a link
+        self.addCleanup(wipe, self.top)
         self.root = os.path.join(self.top, "scratch")
         self.outside = os.path.join(self.top, "real-work")
         os.mkdir(self.root)
         write(os.path.join(self.outside, "precious.txt"), "do not lose\n")
         self.bare = None
 
-    def make(self, job="job1", *extra):
-        code, out = run("make", "--root", self.root, "--job", job, *extra)
+    def make(self, job="job1"):
+        code, out = run("make", "--root", self.root, "--job", job)
         self.assertEqual(code, 0, out)
         return os.path.join(self.root, job)
 
@@ -173,43 +166,31 @@ class Base(unittest.TestCase):
         g(repo, "update-index", "--refresh")
         return repo
 
-    def receipt(self, job="job1"):
-        write(sr.receipt_path(self.root, job), "what the job did\n")
-
-    both = True  # False in a test whose mocks must only see the whole-folder run
-
-    def end_default(self, job="job1", *extra):
-        return run_default("end", "--root", self.root, "--job", job, *extra)
-
-    def default_first(self, job):
-        """The default mode, with --delete, on the same folders: it may only take
-        folders that can be made again, never the job folder, never a .git."""
-        folder = os.path.join(self.root, job)
-        there = sr.what_is(folder) == "dir"
-        before = names_under(folder) if there else set()
-        code, out = self.end_default(job, "--delete")
-        self.assertNotIn("all clean", out.lower(), out)
-        if not there:
-            return
-        self.assertTrue(os.path.isdir(folder), "default mode removed the job folder\n" + out)
-        for parts in sorted(before - names_under(folder)):
-            self.assertTrue(REMAKE_NAMES & set(parts),
-                            "default mode removed %s\n%s" % ("/".join(parts), out))
-            self.assertNotIn(".git", parts, "default mode removed a .git\n" + out)
-
     def end(self, job="job1", *extra):
-        if "--delete" in extra and self.both and not OLD:
-            self.default_first(job)
         return run("end", "--root", self.root, "--job", job, *extra)
 
-    def delete(self, job="job1", *extra):
-        return self.end(job, "--delete", "--online", *extra)
+    def delete(self, job="job1"):
+        """`end --delete`. Whatever the case, only folders that can be made again
+        may go: never the job folder, never a .git, never another file."""
+        folder = os.path.join(self.root, job)
+        there = sr.what_is(folder) == "dir"
+        before = contents(folder) if there else {}
+        code, out = self.end(job, "--delete")
+        self.assertNotIn("all clean", out.lower(), out)
+        if there:
+            self.assertTrue(os.path.isdir(folder), "the job folder is gone\n" + out)
+            after = contents(folder)
+            for parts in sorted(before):
+                if after.get(parts, 0) != before[parts]:
+                    self.assertTrue(REMAKE_NAMES & set(parts),
+                                    "removed or changed %s\n%s" % ("/".join(parts), out))
+                    self.assertNotIn(".git", parts, "removed a .git\n" + out)
+        return code, out
 
     def ready(self):
-        """A job folder with one clean, pushed repo and a receipt."""
+        """A job folder with one clean, pushed repo."""
         self.folder = self.make()
         self.repo = self.clean_repo(self.folder)
-        self.receipt()
 
     def commit(self, repo, name="b.txt", msg="two"):
         write(os.path.join(repo, name))
@@ -240,249 +221,346 @@ class Base(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("KEPT", out)
         self.assertIn(needle, out)
+        self.assertNotIn("REMOVED", out)
         self.assertTrue(os.path.isdir(folder), "folder must still be there")
 
 
 class HappyPath(Base):
-    def test_dry_run_is_default_and_removes_nothing(self):
-        folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
-        code, out = self.end()
-        self.assertEqual(code, 0, out)
-        self.assertIn("WOULD-REMOVE", out)
-        self.assertTrue(os.path.isfile(os.path.join(folder, "repo", "a.txt")))
-
-    def test_delete_removes_a_saved_pushed_folder(self):
-        folder = self.make()
-        repo = self.clean_repo(folder)
-        write(os.path.join(repo, "node_modules", "pkg", "index.js"))  # ignored by git
-        write(os.path.join(folder, "node_modules", "x.js"))  # throwaway by name
-        self.receipt()
-        code, out = self.end("job1", "--delete", "--online")
-        self.assertEqual(code, 0, out)
-        self.assertIn("REMOVED", out)
-        self.assertFalse(os.path.lexists(folder))
-        self.assertTrue(os.path.isfile(os.path.join(self.outside, "precious.txt")))
-        code, out = run("list", "--root", self.root)
-        self.assertIn("job1\tremoved\tnot on disk", out)
-
-
-class Unsaved(Base):
     def setUp(self):
         super().setUp()
         self.folder = self.make()
         self.repo = self.clean_repo(self.folder)
-        self.receipt()
+        self.two = [os.path.join(self.repo, "node_modules"),  # ignored by git
+                    os.path.join(self.folder, "node_modules")]  # in no repo: by its name
+        for nm in self.two:
+            write(os.path.join(nm, "pkg", "index.js"))
 
-    def test_changed_file(self):
-        write(os.path.join(self.repo, "a.txt"), "edited\n")
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "unsaved file")
-
-    def test_untracked_file(self):
-        write(os.path.join(self.repo, "new.txt"))
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "unsaved file")
-
-    def test_staged_file(self):
-        write(os.path.join(self.repo, "new.txt"))
-        g(self.repo, "add", "new.txt")
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "unsaved file")
-
-    def test_stash(self):
-        write(os.path.join(self.repo, "a.txt"), "edited\n")
-        g(self.repo, "stash")
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "stashed work")
-
-    def test_loose_file_outside_any_repo(self):
-        write(os.path.join(self.folder, "notes.txt"))
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "loose file")
-
-    def test_named_scratch_folder_is_not_loose(self):
-        write(os.path.join(self.folder, "logs", "run.log"))
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "loose file")
-        code, out = self.end("job1", "--delete", "--online", "--scratch", "logs")
+    def test_dry_run_is_default_and_removes_nothing(self):
+        code, out = self.end()
         self.assertEqual(code, 0, out)
-        self.assertFalse(os.path.lexists(self.folder))
+        self.assertEqual(out.count("WOULD-REMOVE"), 2, out)
+        for nm in self.two:
+            self.assertTrue(os.path.isfile(os.path.join(nm, "pkg", "index.js")))
 
-    def test_keep_file(self):
-        write(os.path.join(self.folder, "KEEP"))
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "marked to keep")
-
-    def test_no_receipt(self):
-        os.remove(sr.receipt_path(self.root, "job1"))
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "no receipt")
-
-    def test_empty_receipt(self):
-        write(sr.receipt_path(self.root, "job1"), "")
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "receipt is empty")
-
-    def test_reason_is_written_to_kept_file(self):
-        write(os.path.join(self.repo, "new.txt"))
-        self.end("job1", "--delete", "--online")
-        with open(os.path.join(self.root, sr.STATE_DIR, "kept.jsonl"), encoding="utf-8") as f:
-            line = json.loads(f.readlines()[-1])
-        self.assertEqual(line["job"], "job1")
-        self.assertIn("unsaved file", " ".join(line["why"]))
+    def test_delete_removes_the_two_folders_and_nothing_else(self):
+        code, out = self.delete()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("REMOVED"), 2, out)
+        for nm in self.two:
+            self.assertFalse(os.path.lexists(nm), out)
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, "a.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(self.outside, "precious.txt")))
+        code, out = run("list", "--root", self.root)
+        self.assertIn("job1\tended\ton disk", out)
 
 
-class Unpushed(Base):
+class NoWholeFolder(Base):
+    """The job folder never goes: the switch for it is gone, and so is the code."""
+
+    def setUp(self):
+        super().setUp()
+        self.ready()
+        self.nm = os.path.join(self.repo, "node_modules")
+        write(os.path.join(self.nm, "x.js"))
+
+    def test_the_old_switch_stops_with_a_plain_message_and_deletes_nothing(self):
+        end = ["end", "--root", self.root, "--job", "job1"]
+        sweep = ["sweep", "--root", self.root, "--stale-hours", "0"]
+        before = self.snapshot()
+        for argv in (end + ["--whole-folder"],
+                     end + ["--whole-folder", "--delete"],
+                     end + ["--delete", "--whole-folder", "--online"],
+                     ["end", "--whole-folder"] + end[1:] + ["--delete", "--online"],
+                     ["--whole-folder"] + end + ["--delete"],
+                     end + ["--delete", "--whole-folder=1"],
+                     sweep + ["--whole-folder", "--delete", "--online"],
+                     ["make", "--root", self.root, "--job", "job2", "--whole-folder"]):
+            code, out = run(*argv)
+            self.assertEqual(code, 2, (argv, out))
+            self.assertIn("never removes a job folder", out)
+            self.assertIn("nothing was removed", out)
+            self.assertEqual(before, self.snapshot(), argv)
+
+    def test_the_switches_that_went_with_it_are_refused(self):
+        before = self.snapshot()
+        for extra in (["--online"], ["--scratch", "logs"]):
+            with contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as stop:
+                run("end", "--root", self.root, "--job", "job1", "--delete", *extra)
+            self.assertEqual(stop.exception.code, 2)
+            self.assertEqual(before, self.snapshot())
+
+    def test_the_help_does_not_offer_it(self):
+        for cmd in ("make", "end", "sweep", "list"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+                sr.main([cmd, "--help"])
+            for word in ("--whole-folder", "--online", "--scratch"):
+                self.assertNotIn(word, out.getvalue())
+
+    def test_the_remover_refuses_everything_but_a_folder_with_one_of_the_names(self):
+        named = self.make("node_modules")  # a job that has such a name itself
+        write(os.path.join(named, "work.txt"))
+        inside = os.path.join(self.folder, "tools", "node_modules")
+        write(inside, "a file, not a folder\n")
+        linked = os.path.join(self.folder, "node_modules")
+        link_dir(linked, self.outside)
+        far = os.path.join(self.outside, "node_modules")
+        write(os.path.join(far, "x.js"))
+        before = contents(self.top)
+        for path, job in ((self.folder, self.folder), (self.folder, self.root),
+                          (self.root, self.root), (self.repo, self.folder),
+                          (os.path.join(self.repo, ".git"), self.folder),
+                          (os.path.join(self.repo, "a.txt"), self.folder),
+                          (named, named), (inside, self.folder), (linked, self.folder),
+                          (far, self.folder),
+                          (os.path.join(self.folder, "..", "..", "real-work", "node_modules"),
+                           self.folder)):
+            with self.assertRaises(sr.Blocked, msg=path):
+                sr.remove_tree(path, job)
+            self.assertEqual(before, contents(self.top), path)
+        sr.remove_tree(self.nm, self.folder)  # a control
+        self.assertFalse(os.path.lexists(self.nm))
+
+    def test_only_one_place_in_the_script_deletes(self):
+        """Reads the script itself: which function calls something that can delete,
+        move or empty a file, and who calls that function."""
+        with open(SCRIPT, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        risky = {"unlink", "remove", "rmdir", "removedirs", "rmtree", "rename", "renames",
+                 "replace", "truncate", "move", "SetFileInformationByHandle", "DeleteFileW",
+                 "system", "popen", "Popen", "run", "chmod", "write_text", "write_bytes"}
+        found, callers, opens = set(), set(), set()
+        for top in tree.body:
+            name = getattr(top, "name", "(top)")
+            for n in ast.walk(top):
+                if (isinstance(n, ast.Attribute) and n.attr in risky
+                        # text has a .replace too; only the one of os moves a file
+                        and (n.attr != "replace" or getattr(n.value, "id", "") == "os")):
+                    found.add((name, n.attr))
+                if isinstance(n, ast.Name) and n.id in ("remove_tree", "win_delete_readonly"):
+                    callers.add((name, n.id))
+                if (isinstance(n, ast.Call) and getattr(n.func, "id", "") == "open"
+                        and len(n.args) > 1 and n.args[1].value not in ("rb", "r")):
+                    opens.add((name, n.args[1].value))
+        self.assertEqual(found, {("remove_tree", "unlink"), ("remove_tree", "rmdir"),
+                                 ("remove_tree", "chmod"), ("git", "run"),
+                                 ("win_delete_readonly", "SetFileInformationByHandle")})
+        self.assertEqual(callers, {("handle_remake", "remove_tree"),
+                                   ("remove_tree", "win_delete_readonly")})
+        self.assertEqual(opens, {("append_line", "a"), ("cmd_make", "w")})
+        self.assertEqual(sr.REMAKE, REMAKE_NAMES)
+
+
+class WorkStays(Base):
+    """Work that is not saved, in every shape the reviews of the old whole-folder
+    mode used. The node_modules next to it goes; nothing else is touched."""
+
+    IGNORE = "node_modules/\n.env\nrecordings/\nnotes/\ndist/\ntmp/\n.worktrees/\n"
+
     def setUp(self):
         super().setUp()
         self.folder = self.make()
-        self.receipt()
+        self.repo = self.clean_repo(self.folder, ignore=self.IGNORE)
 
-    def test_commit_not_pushed(self):
-        repo = self.clean_repo(self.folder)
-        write(os.path.join(repo, "b.txt"))
-        g(repo, "add", "-A")
-        g(repo, "commit", "-m", "two")
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "not pushed")
-
-    def test_side_branch_not_pushed(self):
-        repo = self.clean_repo(self.folder)
-        g(repo, "checkout", "-b", "side")
-        write(os.path.join(repo, "b.txt"))
-        g(repo, "add", "-A")
-        g(repo, "commit", "-m", "two")
-        g(repo, "checkout", "main")
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "refs/heads/side has 1 commit")
-
-    def test_no_remote(self):
-        repo = os.path.join(self.folder, "repo")
-        os.mkdir(repo)
-        g(repo, "init")
-        write(os.path.join(repo, "a.txt"))
-        g(repo, "add", "-A")
-        g(repo, "commit", "-m", "one")
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "no remote")
-
-    def test_online_catches_a_push_the_remote_no_longer_has(self):
-        repo = self.clean_repo(self.folder)
-        g(self.bare, "update-ref", "-d", "refs/heads/main")  # remote lost the branch
-        code, out = self.end("job1")  # offline: local record still says pushed
+    def stays(self, *paths):
+        nm = os.path.join(self.repo, "node_modules")
+        write(os.path.join(nm, "x.js"))
+        code, out = self.delete()  # checks every other file, byte for byte
         self.assertEqual(code, 0, out)
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"),
-                        "not found among the remote's tips")
-        self.assertTrue(os.path.isdir(repo))
+        self.assertEqual(out.count("REMOVED"), 1, out)
+        self.assertFalse(os.path.lexists(nm), out)
+        for p in paths:
+            self.assertTrue(os.path.lexists(p), "lost %s\n%s" % (p, out))
 
-    def test_online_remote_unreachable(self):
-        repo = self.clean_repo(self.folder)
-        g(repo, "remote", "set-url", "origin", os.path.join(self.top, "nowhere.git"))
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"),
-                        "could not reach remote")
+    def test_changed_untracked_staged_and_loose_files(self):
+        write(os.path.join(self.repo, "a.txt"), "edited\n")
+        write(os.path.join(self.repo, "staged.txt"))
+        g(self.repo, "add", "staged.txt")
+        write(os.path.join(self.repo, "new.txt"))
+        write(os.path.join(self.folder, "notes.txt"))
+        write(os.path.join(self.folder, "logs", "run.log"))
+        self.stays(os.path.join(self.repo, "new.txt"), os.path.join(self.folder, "notes.txt"))
+
+    def test_file_hidden_with_skip_worktree(self):
+        g(self.repo, "update-index", "--skip-worktree", "a.txt")
+        write(os.path.join(self.repo, "a.txt"), "edited, and hidden from git status\n")
+        self.stays()
+
+    def test_ignored_env_recording_notes_and_dist(self):
+        paths = [os.path.join(self.repo, *p.split("/")) for p in (
+            ".env", "recordings/call.wav", "notes/private.md", "dist/out.js")]
+        for p in paths:
+            write(p, "SECRET-VALUE\n")
+        self.stays(*paths)
+        self.assertNotIn("SECRET-VALUE", self.end()[1], "never content")
+
+    def test_stash_and_a_stash_that_was_dropped(self):
+        for text in ("one\n", "two\n"):
+            write(os.path.join(self.repo, "a.txt"), text)
+            g(self.repo, "stash")
+        g(self.repo, "stash", "drop")
+        self.stays()
+
+    def test_commits_that_are_nowhere_else(self):
+        self.commit(self.repo, "main.txt")  # not pushed
+        g(self.repo, "checkout", "-b", "side")
+        self.commit(self.repo, "side.txt")
+        g(self.repo, "tag", "keep-this")
+        g(self.repo, "checkout", "main")
+        g(self.repo, "branch", "-D", "side")
+        g(self.repo, "checkout", "--detach")
+        self.commit(self.repo, "detached.txt")
+        g(self.repo, "checkout", "main")
+        g(self.repo, "reset", "--hard", "HEAD~1")
+        self.stays()
+
+    def test_repo_with_no_remote_and_files_in_a_git_folder(self):
+        lonely = os.path.join(self.folder, "lonely")
+        os.mkdir(lonely)
+        g(lonely, "init")
+        self.commit(lonely, "work.txt", "never pushed")
+        write(os.path.join(self.repo, ".git", "my-notes.md"), "only here\n")
+        write(os.path.join(self.repo, ".git", "hooks", "pre-push"), "#!/bin/sh\n")
+        self.stays(os.path.join(self.repo, ".git", "my-notes.md"))
+
+    def test_worktree_and_clone_in_ignored_folders(self):
+        wt = os.path.join(self.repo, ".worktrees", "w")
+        g(self.repo, "worktree", "add", "--detach", wt)
+        inner = os.path.join(self.repo, "tmp", "inner")
+        os.makedirs(os.path.dirname(inner))
+        g(self.repo, "clone", self.bare, inner)
+        for d in (wt, inner):
+            self.commit(d)
+            write(os.path.join(d, "new.txt"))
+        write(os.path.join(self.repo, ".worktrees", "stray.txt"))
+        self.stays()
 
     def test_worktree_of_an_outside_repo(self):
         main = os.path.join(self.top, "main-repo")
         os.mkdir(main)
         g(main, "init")
-        write(os.path.join(main, "a.txt"))
-        g(main, "add", "-A")
-        g(main, "commit", "-m", "one")
+        self.commit(main, "a.txt", "one")
         g(main, "worktree", "add", os.path.join(self.folder, "wt"), "-b", "wt")
-        self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "git worktree remove")
+        before = contents(main)
+        self.stays()
+        self.assertEqual(before, contents(main))
 
-    def test_broken_git_read_is_not_taken_for_clean(self):
-        repo = self.clean_repo(self.folder)
-        with mock.patch.object(sr, "git", return_value=(False, "")):
-            self.assertKept(self.folder, *self.end("job1", "--delete", "--online"), "git could not read it")
-        self.assertTrue(os.path.isdir(repo))
+    def test_commit_of_a_submodule_that_was_switched_off(self):
+        lib = os.path.join(self.top, "lib-src")
+        os.mkdir(lib)
+        g(lib, "init")
+        self.commit(lib, "lib.txt", "lib one")
+        g(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", lib, "sub")
+        g(self.repo, "commit", "-m", "add sub")
+        self.commit(os.path.join(self.repo, "sub"), "work.txt", "never pushed")
+        g(self.repo, "submodule", "deinit", "-f", "sub")
+        self.stays(os.path.join(self.repo, ".git", "modules", "sub", "HEAD"))
+
+    def test_untracked_file_in_a_folder_over_260_characters(self):
+        deep = sr.lp(os.path.join(self.repo, *["d" * 50] * 6))
+        os.makedirs(deep)
+        with open(os.path.join(deep, "untracked-notes.md"), "w", encoding="utf-8") as f:
+            f.write("only here\n")
+        self.assertGreater(len(deep), 300)
+        self.stays(os.path.join(deep, "untracked-notes.md"))
 
 
 class NotMine(Base):
     def test_folder_that_was_there_before(self):
         self.make("some-job")  # so the root has my list
         old = os.path.join(self.root, "old-work")
-        write(os.path.join(old, "file.txt"))
+        write(os.path.join(old, "node_modules", "file.txt"))
         code, out = run("make", "--root", self.root, "--job", "old-work")
         self.assertEqual(code, 2, out)
         self.assertIn("already there", out)
-        self.assertKept(old, *self.end("old-work", "--delete", "--online"), "not in my list")
-        self.assertTrue(os.path.isfile(os.path.join(old, "file.txt")))
+        self.assertKept(old, *self.delete("old-work"), "not in my list")
+        self.assertTrue(os.path.isfile(os.path.join(old, "node_modules", "file.txt")))
 
     def test_forged_marker_without_a_list_line(self):
         self.make("some-job")
         fake = os.path.join(self.root, "fake")
         write(os.path.join(fake, sr.MARKER), json.dumps({"job": "fake", "token": "abc"}))
-        self.assertKept(fake, *self.end("fake", "--delete", "--online"), "not in my list")
+        write(os.path.join(fake, "node_modules", "x.js"))
+        self.assertKept(fake, *self.delete("fake"), "not in my list")
+
+    def job_with_a_folder(self):
+        folder = self.make()
+        write(os.path.join(folder, "node_modules", "x.js"))
+        return folder
 
     def test_marker_token_changed(self):
-        folder = self.make()
-        self.receipt()
+        folder = self.job_with_a_folder()
         write(os.path.join(folder, sr.MARKER), json.dumps({"job": "job1", "token": "wrong"}))
-        self.assertKept(folder, *self.end("job1", "--delete", "--online"), "token does not match")
+        self.assertKept(folder, *self.delete(), "token does not match")
 
     def test_marker_missing(self):
-        folder = self.make()
-        self.receipt()
+        folder = self.job_with_a_folder()
         os.remove(os.path.join(folder, sr.MARKER))
-        self.assertKept(folder, *self.end("job1", "--delete", "--online"), "marker file is missing")
+        self.assertKept(folder, *self.delete(), "marker file is missing")
 
     def test_folder_swapped_for_another(self):
-        folder = self.make()
-        self.receipt()
+        folder = self.job_with_a_folder()
         with open(os.path.join(folder, sr.MARKER), encoding="utf-8") as f:
             marker = f.read()
         os.rename(folder, folder + "-moved")
         write(os.path.join(folder, sr.MARKER), marker)  # same token, new folder
-        self.assertKept(folder, *self.end("job1", "--delete", "--online"), "file id differs")
+        write(os.path.join(folder, "node_modules", "x.js"))
+        self.assertKept(folder, *self.delete(), "file id differs")
 
     def test_job_folder_swapped_for_a_link_to_real_work(self):
-        folder = self.make()
-        self.receipt()
+        folder = self.job_with_a_folder()
         os.rename(folder, folder + "-moved")
+        write(os.path.join(self.outside, "node_modules", "x.js"))
         link_dir(folder, self.outside)
-        code, out = self.end("job1", "--delete", "--online")
+        code, out = self.delete()
         self.assertEqual(code, 1, out)
         self.assertIn("link or junction", out)
         self.assertTrue(os.path.isfile(os.path.join(self.outside, "precious.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(self.outside, "node_modules", "x.js")))
 
     def test_bad_job_names(self):
         self.make("some-job")
         for name in ("../real-work", "a/b", "DELETE-ME-old", "delete-me", ".zao-jobs", ""):
             code, out = run("make", "--root", self.root, "--job", name)
             self.assertEqual(code, 2, (name, out))
-        code, out = self.end("../real-work", "--delete", "--online")
+        write(os.path.join(self.outside, "node_modules", "x.js"))
+        code, out = self.delete("../real-work")
         self.assertEqual(code, 1, out)
         self.assertTrue(os.path.isfile(os.path.join(self.outside, "precious.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(self.outside, "node_modules", "x.js")))
 
     def test_root_may_not_be_a_drive_or_missing(self):
         drive = os.path.splitdrive(os.path.abspath(self.top))[0] + os.sep
         for root in (drive, os.path.join(self.top, "nope")):
-            code, out = run("sweep", "--root", root, "--delete", "--online")
+            code, out = run("sweep", "--root", root, "--delete")
             self.assertEqual(code, 2, out)
 
 
 class Links(Base):
-    def test_link_out_of_the_folder_refuses(self):
+    def test_link_inside_the_job_folder_is_kept(self):
         folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
-        link_dir(os.path.join(folder, "node_modules"), self.outside)
-        self.assertKept(folder, *self.end("job1", "--delete", "--online"), "points outside the folder")
-        self.assertTrue(os.path.isfile(os.path.join(self.outside, "precious.txt")))
-
-    def test_link_inside_the_folder_is_fine_and_removed_as_a_link(self):
-        folder = self.make("job1", "--scratch", "store")
-        self.clean_repo(folder)
-        self.receipt()
-        write(os.path.join(folder, "store", "pkg", "index.js"))
-        link_dir(os.path.join(folder, "node_modules"), os.path.join(folder, "store", "pkg"))
-        code, out = self.end("job1", "--delete", "--online")
-        self.assertEqual(code, 0, out)
-        self.assertFalse(os.path.lexists(folder))
+        pkg = os.path.join(folder, "store", "pkg", "index.js")
+        write(pkg)
+        nm = os.path.join(folder, "node_modules")
+        link_dir(nm, os.path.dirname(pkg))
+        self.assertKept(folder, *self.delete(), "not a real folder")
+        self.assertTrue(os.path.lexists(nm))
 
     def test_remover_never_goes_through_a_link(self):
-        victim = os.path.join(self.top, "victim")
+        folder = self.make()
+        victim = os.path.join(folder, "node_modules")
         write(os.path.join(victim, "sub", "f.txt"))
         link_dir(os.path.join(victim, "sub", "out"), self.outside)
-        sr.remove_tree(victim)
+        sr.remove_tree(victim, folder)
         self.assertFalse(os.path.lexists(victim))
         self.assertTrue(os.path.isfile(os.path.join(self.outside, "precious.txt")))
 
     def test_refused_delete_is_blocked_and_stops(self):
         folder = self.make()
-        repo = self.clean_repo(folder)
-        self.receipt()
+        for d in ("a", "b"):
+            write(os.path.join(folder, d, "node_modules", "f1.js"))
+            write(os.path.join(folder, d, "node_modules", "f2.js"))
         calls = []
 
         def refuse(p, *a, **k):
@@ -490,63 +568,28 @@ class Links(Base):
             raise PermissionError(13, "refused by hook", p)
 
         with mock.patch.object(sr.os, "unlink", refuse), \
-                mock.patch.object(sr, "win_delete_readonly", return_value=False, create=True), \
+                mock.patch.object(sr, "win_delete_readonly", return_value=False), \
                 mock.patch.object(sr.os, "chmod", lambda *a, **k: None):
-            code, out = self.end("job1", "--delete", "--online")
+            code, out = self.delete()
         self.assertEqual(code, 2, out)
         self.assertIn("BLOCKED", out)
         self.assertIn("refused by hook", out)
         self.assertLessEqual(len(calls), 2, "must stop at the first refusal")
-        self.assertTrue(os.path.isfile(os.path.join(folder, sr.MARKER)), "marker goes last")
-        self.assertTrue(os.path.isdir(repo))
+        self.assertTrue(os.path.isfile(os.path.join(folder, sr.MARKER)))
         code, out = run("list", "--root", self.root)
         self.assertIn("job1\tended\ton disk", out)
 
-    def test_stopped_removal_of_a_repo_is_kept_for_a_person(self):
-        folder = self.make()
-        repo = self.clean_repo(folder)
-        self.receipt()
-        real_rmdir, seen = os.rmdir, []
-
-        def refuse_git_dir(p, *a, **k):  # let files go, then refuse one folder
-            if os.path.basename(p) == ".git":
-                seen.append(p)
-                raise PermissionError(13, "refused", p)
-            return real_rmdir(p, *a, **k)
-
-        with mock.patch.object(sr.os, "rmdir", refuse_git_dir):
-            code, out = self.delete()
-        self.assertEqual(code, 2, out)
-        self.assertEqual(len(seen), 1)
-        self.assertTrue(os.path.isfile(os.path.join(folder, sr.MARKER)), "marker goes last")
-        self.assertTrue(os.path.isdir(repo))  # half removed: git can no longer read it
-        code, out = run("sweep", "--root", self.root, "--delete", "--online",
-                        "--stale-hours", "0")
-        self.assertKept(folder, code, out, "a removal was started before and stopped")
-        self.assertIn("git could not read it", out)
-
-    def test_stopped_removal_still_refuses_a_swapped_folder(self):
-        folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
-        with mock.patch.object(sr, "remove_tree", side_effect=sr.Blocked("refused")):
-            self.assertEqual(self.end("job1", "--delete", "--online")[0], 2)
-        os.rename(folder, folder + "-moved")
-        write(os.path.join(folder, "real.txt"))
-        self.assertKept(folder, *self.end("job1", "--delete", "--online"), "file id differs")
-
     def test_paths_longer_than_260_characters(self):
-        folder = self.make("job1", "--scratch", "store")
-        self.clean_repo(folder)
-        self.receipt()
-        deep = sr.lp(os.path.join(folder, "store", *["d" * 50] * 6))
+        folder = self.make()
+        nm = os.path.join(folder, "node_modules")
+        deep = sr.lp(os.path.join(nm, *["d" * 50] * 6))
         os.makedirs(deep)
         with open(os.path.join(deep, "f.txt"), "w", encoding="utf-8") as f:
             f.write("x")
         self.assertGreater(len(deep), 300)
-        code, out = self.end("job1", "--delete", "--online")
+        code, out = self.delete()
         self.assertEqual(code, 0, out)
-        self.assertFalse(os.path.lexists(folder))
+        self.assertFalse(os.path.lexists(nm))
 
 
 class CrashSweep(Base):
@@ -559,161 +602,80 @@ class CrashSweep(Base):
 
     def test_sweep_after_a_crash(self):
         stranger = os.path.join(self.root, "someone-elses")
-        write(os.path.join(stranger, "file.txt"))
-        clean = self.make("crashed-clean")
-        self.clean_repo(clean)
-        self.receipt("crashed-clean")
-        dirty = self.make("crashed-dirty")
-        write(os.path.join(self.clean_repo(dirty), "unsaved.txt"))
-        self.receipt("crashed-dirty")
-        live = self.make("still-running")
-        self.clean_repo(live)
-        self.receipt("still-running")
-        self.old(clean)
-        self.old(dirty)
+        write(os.path.join(stranger, "node_modules", "file.txt"))
+        nms = {}
+        for job in ("crashed", "crashed-kept", "still-running"):
+            ignore = "*.log\n" if job == "crashed-kept" else "node_modules/\n"
+            repo = self.clean_repo(self.make(job), ignore=ignore)
+            write(os.path.join(repo, "unsaved.txt"))
+            nms[job] = os.path.join(repo, "node_modules")
+            write(os.path.join(nms[job], "x.js"))
+        self.old(os.path.join(self.root, "crashed"))
+        self.old(os.path.join(self.root, "crashed-kept"))
 
         code, out = run("sweep", "--root", self.root)  # dry run first
         self.assertEqual(code, 1, out)
         self.assertIn("WOULD-REMOVE", out)
-        self.assertTrue(os.path.isdir(clean))
+        self.assertTrue(os.path.isdir(nms["crashed"]))
 
-        code, out = run("sweep", "--root", self.root, "--delete", "--online")
+        code, out = run("sweep", "--root", self.root, "--delete")
         self.assertEqual(code, 1, out)  # one folder was kept
-        self.assertFalse(os.path.lexists(clean), out)
-        self.assertTrue(os.path.isfile(os.path.join(dirty, "repo", "unsaved.txt")))
-        self.assertIn("unsaved file", out)
-        self.assertTrue(os.path.isdir(live))
+        self.assertFalse(os.path.lexists(nms["crashed"]), out)
+        for job in nms:
+            self.assertTrue(os.path.isfile(os.path.join(self.root, job, "repo", "unsaved.txt")))
+        self.assertTrue(os.path.isdir(nms["crashed-kept"]), out)
+        self.assertTrue(os.path.isdir(nms["still-running"]), out)
         self.assertIn("SKIP", out)
-        self.assertTrue(os.path.isfile(os.path.join(stranger, "file.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(stranger, "node_modules", "file.txt")))
         self.assertIn("1 other item(s)", out)
 
     def test_sweep_picks_up_a_job_that_ended_but_was_kept(self):
         folder = self.make()
-        repo = self.clean_repo(folder)
-        self.assertKept(folder, *self.end("job1", "--delete", "--online"), "no receipt")
-        self.receipt()
-        code, out = run("sweep", "--root", self.root, "--delete", "--online")
+        nm = os.path.join(folder, "node_modules")
+        write(os.path.join(nm, "x.js"))
+        keep = os.path.join(folder, "KEEP")
+        write(keep)
+        self.assertKept(folder, *self.delete(), "marked to keep")
+        os.remove(keep)
+        code, out = run("sweep", "--root", self.root, "--delete")
         self.assertEqual(code, 0, out)  # ended, but changed just now: still in use
         self.assertIn("SKIP", out)
-        self.assertTrue(os.path.isdir(repo))
-        code, out = run("sweep", "--root", self.root, "--delete", "--online",
-                        "--stale-hours", "0")
+        self.assertTrue(os.path.isdir(nm))
+        code, out = run("sweep", "--root", self.root, "--delete", "--stale-hours", "0")
         self.assertEqual(code, 0, out)
-        self.assertFalse(os.path.lexists(repo))
+        self.assertFalse(os.path.lexists(nm))
+
+    def test_newest_change_looks_at_every_file_and_never_through_a_link(self):
+        folder = self.make()
+        deep = os.path.join(folder, "a", "b", "node_modules", "x.js")
+        write(deep)
+        link_dir(os.path.join(folder, "a", "out"), self.outside)
+        self.old(self.outside, -5)  # newer than all, but behind a link
+        now = time.time()
+        for path in (os.path.join(folder, "a", "b", "node_modules"),
+                     os.path.join(folder, "a", "b"), os.path.join(folder, "a"), folder):
+            os.utime(path, (now - 9000, now - 9000))
+        os.utime(os.path.join(folder, sr.MARKER), (now - 9000, now - 9000))
+        os.utime(deep, (now + 50, now + 50))  # the newest but for what the link points at
+        self.assertAlmostEqual(sr.newest_change(folder), now + 50, delta=2)
 
     def test_sweep_where_there_is_no_list_refuses_and_writes_nothing(self):
-        write(os.path.join(self.root, "someone-elses", "file.txt"))
-        code, out = run("sweep", "--root", self.root, "--delete", "--online")
+        write(os.path.join(self.root, "someone-elses", "node_modules", "file.txt"))
+        before = self.snapshot()
+        code, out = run("sweep", "--root", self.root, "--delete")
         self.assertEqual(code, 2, out)
         self.assertIn("not a scratch root", out)
-        self.assertFalse(os.path.lexists(os.path.join(self.root, sr.STATE_DIR)))
-        self.assertTrue(os.path.isfile(os.path.join(self.root, "someone-elses", "file.txt")))
-
-
-class IgnoredFiles(Base):
-    """B1: a file git ignores is not on GitHub. Only plain build output may go."""
-
-    def test_ignored_env_recording_and_notes_keep_the_folder(self):
-        folder = self.make()
-        repo = self.clean_repo(folder, ignore=".env\nrecordings/\nnotes/\n")
-        self.receipt()
-        write(os.path.join(repo, ".env"), "TOKEN=SECRET-VALUE-1\n")
-        write(os.path.join(repo, "recordings", "call.wav"), "SECRET-VALUE-2\n")
-        write(os.path.join(repo, "notes", "private.md"), "SECRET-VALUE-3\n")
-        code, out = self.end()  # dry run says the same
-        self.assertEqual(code, 1, out)
-        code, out = self.delete()
-        self.assertKept(folder, code, out, "ignored file")
-        for path in (".env", "recordings/call.wav", "notes/private.md"):
-            self.assertIn(path, out)
-            self.assertTrue(os.path.isfile(os.path.join(repo, *path.split("/"))))
-        with open(os.path.join(self.root, sr.STATE_DIR, "kept.jsonl"), encoding="utf-8") as f:
-            kept = f.read()
-        self.assertNotIn("SECRET-VALUE", out + kept, "paths only, never content")
-
-    def test_ignored_build_output_is_removed(self):
-        folder = self.make()
-        repo = self.clean_repo(folder, ignore="node_modules/\n.next/\ndist/\n__pycache__/\n")
-        self.receipt()
-        for name in ("node_modules", ".next", "dist", "__pycache__"):
-            write(os.path.join(repo, name, "sub", "built.js"))
-        write(os.path.join(repo, "packages", "a", "dist", "out.js"))
-        code, out = self.delete()
-        self.assertEqual(code, 0, out)
-        self.assertFalse(os.path.lexists(folder))
-
-    def test_other_ignored_folder_needs_to_be_named(self):
-        folder = self.make()
-        repo = self.clean_repo(folder, ignore="out/\n")
-        self.receipt()
-        write(os.path.join(repo, "out", "bundle.js"))
-        self.assertKept(folder, *self.delete(), "out/bundle.js")
-        code, out = self.delete("job1", "--scratch", "out")
-        self.assertEqual(code, 0, out)
-        self.assertFalse(os.path.lexists(folder))
-
-
-class NestedRepos(Base):
-    """B2: every repo or worktree, at any depth, gets the full check."""
-
-    def setUp(self):
-        super().setUp()
-        self.folder = self.make()
-        self.repo = self.clean_repo(self.folder, ignore=".worktrees/\ntmp/\nnode_modules/\n")
-        self.receipt()
-
-    def worktree(self):
-        wt = os.path.join(self.repo, ".worktrees", "w")
-        g(self.repo, "worktree", "add", "--detach", wt)
-        return wt
-
-    def inner_clone(self):
-        inner = os.path.join(self.repo, "tmp", "inner")
-        os.makedirs(os.path.dirname(inner))
-        g(self.repo, "clone", self.bare, inner)
-        return inner
-
-    def test_untracked_file_in_a_worktree_in_an_ignored_folder(self):
-        write(os.path.join(self.worktree(), "new.txt"))
-        self.assertKept(self.folder, *self.delete(), "unsaved file")
-
-    def test_unpushed_commit_on_a_worktree_in_an_ignored_folder(self):
-        self.commit(self.worktree())
-        self.assertKept(self.folder, *self.delete(), "not pushed")
-
-    def test_unpushed_commit_in_a_clone_in_an_ignored_folder(self):
-        self.commit(self.inner_clone())
-        self.assertKept(self.folder, *self.delete(), "not pushed")
-
-    def test_loose_file_next_to_a_worktree_in_an_ignored_folder(self):
-        self.worktree()
-        write(os.path.join(self.repo, ".worktrees", "stray.txt"))
-        self.assertKept(self.folder, *self.delete(), ".worktrees/stray.txt")
-
-    def test_clean_pushed_worktree_and_clone_in_ignored_folders_are_removed(self):
-        self.worktree()
-        self.inner_clone()
-        code, out = self.delete()
-        self.assertEqual(code, 0, out)
-        self.assertFalse(os.path.lexists(self.folder))
-
-    def test_repo_inside_a_throwaway_folder_is_checked(self):
-        dep = os.path.join(self.folder, "node_modules", "dep")
-        os.makedirs(dep)
-        g(dep, "init")
-        self.commit(dep, "work.txt", "never pushed")
-        self.assertKept(self.folder, *self.delete(), "no remote")
-        self.assertTrue(os.path.isfile(os.path.join(dep, "work.txt")))
+        self.assertEqual(before, self.snapshot())
 
 
 class StoppedRemoval(Base):
-    """B3: after a removal stopped half way, the next run checks everything again."""
+    """After a removal stopped half way, the next run checks everything again."""
 
     def setUp(self):
         super().setUp()
         self.folder = self.make()
-        write(os.path.join(self.folder, "node_modules", "pkg", "index.js"))
-        self.receipt()
+        self.nm = os.path.join(self.folder, "node_modules")
+        write(os.path.join(self.nm, "pkg", "index.js"))
         real_rmdir = os.rmdir
 
         def refuse(p, *a, **k):
@@ -725,153 +687,106 @@ class StoppedRemoval(Base):
             code, out = self.delete()
         self.assertEqual(code, 2, out)
         self.assertIn("BLOCKED", out)
-        self.assertTrue(os.path.isdir(self.folder))
+        self.assertTrue(os.path.isdir(self.nm))
 
     def test_keep_file_added_after_the_stop(self):
         write(os.path.join(self.folder, "KEEP"))
         self.assertKept(self.folder, *self.delete(), "marked to keep")
+        self.assertTrue(os.path.isdir(self.nm))
 
-    def test_loose_file_added_after_the_stop(self):
+    def test_repo_added_after_the_stop(self):
+        self.commit_in(self.nm)
+        self.assertKept(self.folder, *self.delete(), "entry(ies) named .git")
+        self.assertTrue(os.path.isfile(os.path.join(self.nm, "work.txt")))
+
+    def commit_in(self, d):
+        g(d, "init")
+        self.commit(d, "work.txt", "never pushed")
+
+    def test_the_rest_goes_on_the_next_run_or_sweep(self):
         write(os.path.join(self.folder, "rescued-notes.md"))
-        self.assertKept(self.folder, *self.delete(), "loose file")
-        self.assertTrue(os.path.isfile(os.path.join(self.folder, "rescued-notes.md")))
-
-    def test_unpushed_repo_added_after_the_stop(self):
-        repo = self.clean_repo(self.folder)
-        self.commit(repo)
-        self.assertKept(self.folder, *self.delete(), "not pushed")
-
-    def test_receipt_gone_after_the_stop(self):
-        os.remove(sr.receipt_path(self.root, "job1"))
-        self.assertKept(self.folder, *self.delete(), "no receipt")
-
-    def test_sweep_checks_again_too(self):
-        write(os.path.join(self.folder, "rescued-notes.md"))
-        code, out = run("sweep", "--root", self.root, "--delete", "--online",
-                        "--stale-hours", "0")
-        self.assertKept(self.folder, code, out, "loose file")
-
-    def test_nothing_new_since_the_stop_is_finished(self):
-        code, out = self.delete()
+        code, out = run("sweep", "--root", self.root, "--delete", "--stale-hours", "0")
         self.assertEqual(code, 0, out)
         self.assertIn("REMOVED", out)
-        self.assertFalse(os.path.lexists(self.folder))
+        self.assertFalse(os.path.lexists(self.nm))
+        self.assertTrue(os.path.isfile(os.path.join(self.folder, "rescued-notes.md")))
 
 
 class LastLook(Base):
     """S1: ownership is asked again right before the first delete."""
 
     def after_checks(self, change):
-        real = sr.reasons_to_keep
+        real = sr.remake_problems
 
         def slow(*a, **k):
-            why = real(*a, **k)
+            res = real(*a, **k)
             change()
-            return why
+            return res
 
-        return mock.patch.object(sr, "reasons_to_keep", slow)
+        return mock.patch.object(sr, "remake_problems", slow)
 
     def test_folder_swapped_while_it_was_being_checked(self):
         folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
+        write(os.path.join(folder, "node_modules", "x.js"))
+        mine = os.path.join(folder, "node_modules", "by-hand.md")
 
         def swap():
             os.rename(folder, folder + "-moved")
-            write(os.path.join(folder, "by-hand", "notes.md"))
+            write(mine)
 
         with self.after_checks(swap):
-            code, out = self.delete()
-        self.assertEqual(code, 1, out)
-        self.assertIn("KEPT", out)
-        self.assertTrue(os.path.isfile(os.path.join(folder, "by-hand", "notes.md")))
-        self.assertTrue(os.path.isdir(folder + "-moved"))
+            code, out = self.end("job1", "--delete")
+        self.assertKept(folder, code, out, "changed while it was being checked")
+        self.assertTrue(os.path.isfile(mine))
+        self.assertTrue(os.path.isfile(os.path.join(folder + "-moved", "node_modules", "x.js")))
 
     def test_keep_file_added_while_it_was_being_checked(self):
         folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
+        write(os.path.join(folder, "node_modules", "x.js"))
         with self.after_checks(lambda: write(os.path.join(folder, "KEEP"))):
             self.assertKept(folder, *self.delete(), "marked to keep")
-
-
-class OnlineOnly(Base):
-    """S2: --delete always needs a fresh answer from the remote."""
-
-    def setUp(self):
-        super().setUp()
-        self.folder = self.make()
-        self.repo = self.clean_repo(self.folder)
-        self.receipt()
-
-    def test_end_delete_without_online_is_refused_and_writes_nothing(self):
-        self.both = False  # this test is about what the refused run alone writes
-        before = self.snapshot()
-        code, out = self.end("job1", "--delete")
-        self.assertEqual(code, 2, out)
-        self.assertIn("--delete needs --online", out)
-        self.assertEqual(before, self.snapshot())
-
-    def test_sweep_delete_without_online_is_refused_and_writes_nothing(self):
-        before = self.snapshot()
-        code, out = run("sweep", "--root", self.root, "--delete", "--stale-hours", "0")
-        self.assertEqual(code, 2, out)
-        self.assertEqual(before, self.snapshot())
-
-    def test_local_note_about_the_remote_moved_by_hand(self):
-        self.commit(self.repo)
-        g(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")  # says pushed; is not
-        self.assertEqual(self.end("job1", "--delete")[0], 2)
-        self.assertTrue(os.path.isfile(os.path.join(self.repo, "b.txt")))
-        self.assertKept(self.folder, *self.delete(), "not found among the remote's tips")
-
-    def test_remote_unreachable_never_deletes(self):
-        g(self.repo, "remote", "set-url", "origin", os.path.join(self.top, "nowhere.git"))
-        self.assertEqual(self.end("job1", "--delete")[0], 2)
-        self.assertKept(self.folder, *self.delete(), "could not reach remote")
 
 
 class WritesNothing(Base):
     """S3: a dry run or a refused run writes nothing anywhere."""
 
     def test_dry_run_that_would_remove_writes_nothing(self):
-        folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
+        self.ready()
+        write(os.path.join(self.repo, "node_modules", "x.js"))
         before = self.snapshot()
-        code, out = self.end("job1", "--online")
+        code, out = self.end()
         self.assertEqual(code, 0, out)
         self.assertIn("WOULD-REMOVE", out)
         self.assertEqual(before, self.snapshot())
 
     def test_dry_run_that_keeps_writes_nothing(self):
         folder = self.make()
-        write(os.path.join(self.clean_repo(folder), "new.txt"))
+        repo = self.clean_repo(folder, ignore="*.log\n")
+        write(os.path.join(repo, "node_modules", "new.txt"))
         before = self.snapshot()
-        self.assertKept(folder, *self.end(), "unsaved file")
+        self.assertKept(folder, *self.end(), "does not say that the whole folder is ignored")
         code, out = run("sweep", "--root", self.root, "--stale-hours", "0")
         self.assertEqual(code, 1, out)
         self.assertEqual(before, self.snapshot())
 
     def test_dry_run_end_does_not_cut_the_quiet_hours_short(self):
         folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
+        nm = os.path.join(folder, "node_modules")
+        write(os.path.join(nm, "x.js"))
         self.end()
-        code, out = run("sweep", "--root", self.root, "--delete", "--online")
+        code, out = run("sweep", "--root", self.root, "--delete")
         self.assertEqual(code, 0, out)
         self.assertIn("SKIP", out)
-        self.assertTrue(os.path.isdir(folder))
+        self.assertTrue(os.path.isdir(nm))
 
     def test_wrong_root_is_refused_and_nothing_is_made_there(self):
-        folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
+        self.ready()
+        write(os.path.join(self.repo, "node_modules", "x.js"))
         before = self.snapshot()
-        for root in (self.top, folder, self.outside):  # parent, the job folder, real work
-            for argv in (("end", "--root", root, "--job", "job1", "--delete", "--online"),
+        for root in (self.top, self.folder, self.outside):  # parent, job folder, real work
+            for argv in (("end", "--root", root, "--job", "job1", "--delete"),
                          ("end", "--root", root, "--job", "repo"),
-                         ("sweep", "--root", root, "--delete", "--online"),
+                         ("sweep", "--root", root, "--delete"),
                          ("list", "--root", root)):
                 code, out = run(*argv)
                 self.assertEqual(code, 2, (argv, out))
@@ -880,89 +795,56 @@ class WritesNothing(Base):
 
 
 class Lower(Base):
-    """L1 to L8, and the receipt that is a folder."""
+    """The smaller findings of the first review."""
 
     def test_list_line_and_marker_with_no_token_are_not_mine(self):  # L1
         self.make("some-job")
         forged = os.path.join(self.root, "forged")
-        write(os.path.join(forged, "by-hand.txt"))
+        write(os.path.join(forged, "node_modules", "by-hand.txt"))
         write(os.path.join(forged, sr.MARKER), json.dumps({"job": "forged"}))
         self.ledger_add({"ev": "made", "job": "forged"})
-        self.receipt("forged")
         self.assertKept(forged, *self.end("forged"), "no token")
         self.assertKept(forged, *self.delete("forged"), "no token")
 
     def test_list_line_with_a_token_but_no_file_id_is_not_mine(self):  # L1
         self.make("some-job")
         forged = os.path.join(self.root, "forged")
+        write(os.path.join(forged, "node_modules", "by-hand.txt"))
         write(os.path.join(forged, sr.MARKER), json.dumps({"job": "forged", "token": "abc"}))
         self.ledger_add({"ev": "made", "job": "forged", "token": "abc"})
-        self.receipt("forged")
         self.assertKept(forged, *self.delete("forged"), "no file id")
-
-    def test_commit_only_on_a_local_tag(self):  # L2
-        folder = self.make()
-        repo = self.clean_repo(folder)
-        self.receipt()
-        self.commit(repo)
-        g(repo, "tag", "keep-this")
-        g(repo, "reset", "--hard", "HEAD~1")
-        self.assertKept(folder, *self.delete(), "refs/tags/keep-this has 1 commit")
-
-    def test_edit_hidden_with_skip_worktree(self):  # L2
-        folder = self.make()
-        repo = self.clean_repo(folder)
-        self.receipt()
-        g(repo, "update-index", "--skip-worktree", "a.txt")
-        write(os.path.join(repo, "a.txt"), "edited, and hidden from git status\n")
-        self.assertKept(folder, *self.delete(), "hidden from git status")
 
     def test_read_only_hard_link_keeps_the_flag_on_the_outside_file(self):  # L3
         folder = self.make()
-        self.receipt()
         store = os.path.join(self.outside, "store.bin")
         write(store, "shared\n")
-        os.makedirs(os.path.join(folder, "node_modules"))
-        os.link(store, os.path.join(folder, "node_modules", "store.bin"))
+        nm = os.path.join(folder, "node_modules")
+        os.makedirs(nm)
+        os.link(store, os.path.join(nm, "store.bin"))
         os.chmod(store, stat.S_IREAD)
         self.addCleanup(os.chmod, store, stat.S_IWRITE | stat.S_IREAD)
         code, out = self.delete()
         self.assertEqual(code, 0, out)
-        self.assertFalse(os.path.lexists(folder))
+        self.assertFalse(os.path.lexists(nm))
         with open(store, encoding="utf-8") as f:
             self.assertEqual(f.read(), "shared\n")
         self.assertFalse(os.stat(store).st_mode & stat.S_IWRITE, "still read-only")
 
-    def test_failed_read_of_the_git_folder_is_a_failed_check(self):  # L4
-        folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
-        real = sr.git
-
-        def no_git_dir(repo, *args, **kw):
-            return (False, "") if "--git-dir" in args else real(repo, *args, **kw)
-
-        with mock.patch.object(sr, "git", no_git_dir):
-            self.assertKept(folder, *self.delete(), "can not be ruled out")
-
-    def test_end_on_a_job_already_removed_is_nothing_to_do(self):  # L5
-        folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
-        self.assertEqual(self.delete()[0], 0)
+    def test_end_on_a_job_a_person_removed_under_a_removed_line(self):  # L5
+        folder = self.make()  # the script writes no such line itself any more
+        self.ledger_add({"ev": "removed", "job": "job1"})
+        wipe(folder)
         before = self.snapshot()
-        for argv in (("job1",), ("job1", "--delete", "--online")):
-            code, out = self.end(*argv)
+        for extra in ((), ("--delete",)):
+            code, out = self.end("job1", *extra)
             self.assertEqual(code, 0, out)
             self.assertIn("GONE", out)
         self.assertEqual(before, self.snapshot())
-        self.assertFalse(os.path.lexists(os.path.join(self.root, sr.STATE_DIR, "kept.jsonl")))
 
-    def test_folder_put_back_under_a_removed_job_name_is_not_mine(self):  # L5
+    def test_folder_under_a_removed_job_name_is_not_mine(self):  # L5
         folder = self.make()
-        self.receipt()
-        self.assertEqual(self.delete()[0], 0)
-        write(os.path.join(folder, "new-work.txt"))
+        self.ledger_add({"ev": "removed", "job": "job1"})
+        write(os.path.join(folder, "node_modules", "new-work.txt"))
         self.assertKept(folder, *self.delete(), "already removed")
 
     def test_list_line_whose_job_is_not_text_does_not_crash(self):  # L6
@@ -971,147 +853,25 @@ class Lower(Base):
         self.ledger_add({"ev": "ended", "job": {"a": 1}})
         for argv in (("list",), ("sweep",)):
             code, out = run(argv[0], "--root", self.root)
-            if OLD:
-                self.assertEqual(code, 0, out)
-                continue
             self.assertEqual(code, 1, out)  # it did not crash, and it says what it did not read
             self.assertIn("NOT-READ", out)
             self.assertIn("2 line(s) of my list could not be read", out)
 
-    def test_online_check_does_not_start_git_twice_per_remote_tag(self):  # L7
-        folder = self.make()
-        repo = self.clean_repo(folder)
-        self.receipt()
-        for i in range(40):
-            g(repo, "tag", "-a", "v%d" % i, "-m", "tag %d" % i)  # each its own id
-        g(repo, "push", "origin", "--tags")
-        self.commit(repo)  # not on the remote, so nothing there matches it
-        g(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
-        real, calls = sr.git, []
-
-        def counted(*a, **k):
-            calls.append(a)
-            return real(*a, **k)
-
-        with mock.patch.object(sr, "git", counted):
-            self.assertKept(folder, *self.end("job1", "--online"), "not found among the remote's tips")
-        self.assertLess(len(calls), 80, "one git start per ref at most, to name what failed")
-
-    def test_receipt_that_is_a_folder(self):  # the receipt must be a real file
-        folder = self.make()
-        self.clean_repo(folder)
-        write(os.path.join(sr.receipt_path(self.root, "job1"), "inner.txt"), "not a receipt\n")
-        self.assertKept(folder, *self.delete(), "receipt is not a plain file")
-
-    def test_receipt_with_only_blank_space(self):  # L8, as far as code can go
-        folder = self.make()
-        self.clean_repo(folder)
-        write(sr.receipt_path(self.root, "job1"), " \n\t\n")
-        self.assertKept(folder, *self.delete(), "receipt is empty")
-
 
 class Ready(Base):
-    """A job folder with one clean, pushed repo and a receipt."""
+    """A job folder with one clean, pushed repo."""
 
     def setUp(self):
         super().setUp()
         self.ready()
 
-    def assertWouldGo(self):
-        code, out = self.end()
-        self.assertEqual(code, 0, out)
-        self.assertIn("WOULD-REMOVE", out)
-
-
-class LongPath(Ready):
-    """Fix 1: git status must see a file in a folder over 260 characters deep."""
-
-    def test_untracked_file_in_a_folder_over_260_characters(self):
-        deep = sr.lp(os.path.join(self.repo, *["d" * 50] * 6))
-        os.makedirs(deep)
-        with open(os.path.join(deep, "untracked-notes.md"), "w", encoding="utf-8") as f:
-            f.write("only here\n")
-        self.assertGreater(len(deep), 300)
-        self.assertKept(self.folder, *self.end(), "unsaved file")
-        self.assertKept(self.folder, *self.delete(), "unsaved file")
-        self.assertTrue(os.path.isfile(os.path.join(deep, "untracked-notes.md")))
-
-    def test_a_git_warning_on_status_is_not_taken_for_clean(self):
-        real = subprocess.run
-
-        def warn(cmd, *a, **k):
-            r = real(cmd, *a, **k)
-            if "status" in cmd:  # what Git for Windows does on a folder it can not open
-                r.stderr = "warning: could not open directory 'deep/': Filename too long\n"
-            return r
-
-        with mock.patch.object(sr.subprocess, "run", warn):
-            self.assertKept(self.folder, *self.delete(), "git status failed or gave a warning")
-        self.assertTrue(os.path.isdir(self.repo))
-
-
-class LeftBehind(Ready):
-    """Fix 2: a commit that no branch points at any more is still work."""
-
-    NEEDLE = "no branch or tag points at any more"
-
-    def test_commit_left_on_a_detached_head(self):
-        g(self.repo, "checkout", "--detach")
-        self.commit(self.repo)
-        g(self.repo, "checkout", "main")
-        self.assertKept(self.folder, *self.end(), self.NEEDLE)
-        self.assertKept(self.folder, *self.delete(), self.NEEDLE)
-
-    def test_commit_on_a_branch_that_was_deleted(self):
-        g(self.repo, "checkout", "-b", "side")
-        self.commit(self.repo)
-        g(self.repo, "checkout", "main")
-        g(self.repo, "branch", "-D", "side")
-        self.assertKept(self.folder, *self.delete(), self.NEEDLE)
-
-    def test_commit_undone_with_reset(self):
-        self.commit(self.repo)
-        g(self.repo, "reset", "--hard", "origin/main")
-        self.assertKept(self.folder, *self.delete(), self.NEEDLE)
-
-    def test_stash_that_was_dropped(self):
-        write(os.path.join(self.repo, "a.txt"), "edited\n")
-        g(self.repo, "stash")
-        g(self.repo, "stash", "drop")
-        self.assertKept(self.folder, *self.end(), self.NEEDLE)
-        self.assertKept(self.folder, *self.delete(), self.NEEDLE)
-
-    def test_failed_fsck_is_a_failed_check(self):
-        real = sr.git
-
-        def no_fsck(repo, *args, **kw):
-            return (False, "") if "fsck" in args else real(repo, *args, **kw)
-
-        with mock.patch.object(sr, "git", no_fsck):
-            self.assertKept(self.folder, *self.delete(), "could not list the commits")
-
 
 class CallerGitVariables(Base):
-    """Fix 3: GIT_ variables of the caller must not reach git."""
-
-    def test_git_dir_pointing_at_a_clean_repo_in_the_folder(self):
-        folder = self.make()
-        clean = self.clean_repo(folder, "clean")
-        work = os.path.join(folder, "work")
-        g(folder, "clone", self.bare, work)
-        g(work, "checkout", "-b", "feat")
-        self.commit(work)
-        g(work, "checkout", "main")
-        self.receipt()
-        with mock.patch.dict(os.environ, {"GIT_DIR": os.path.join(clean, ".git")}):
-            self.assertKept(folder, *self.end(), "refs/heads/feat has 1 commit")
-            self.assertKept(folder, *self.delete(), "refs/heads/feat has 1 commit")
-        self.assertTrue(os.path.isfile(os.path.join(work, ".git", "HEAD")))
+    """GIT_ variables of the caller must not reach git."""
 
     def test_no_git_variable_of_the_caller_is_passed_on(self):
         folder = self.make()
         self.clean_repo(folder)
-        self.receipt()
         real, envs = subprocess.run, []
 
         def spy(cmd, *a, **k):
@@ -1134,214 +894,8 @@ class CallerGitVariables(Base):
             self.assertEqual(env.get("GIT_DISCOVERY_ACROSS_FILESYSTEM"), "1")
 
 
-class Remotes(Base):
-    """Fix 4: which remotes count as pushed."""
-
-    def lonely(self, folder):
-        """A repo with one commit that is on no remote at all."""
-        repo = os.path.join(folder, "repo")
-        os.mkdir(repo)
-        g(repo, "init")
-        write(os.path.join(repo, "a.txt"))
-        g(repo, "add", "-A")
-        g(repo, "commit", "-m", "only here")
-        return repo
-
-    def test_remote_that_is_the_repo_itself(self):
-        folder = self.make()
-        repo = self.lonely(folder)
-        self.receipt()
-        g(repo, "remote", "add", "origin", repo)
-        g(repo, "fetch", "origin")
-        self.assertKept(folder, *self.end(), "never counts as pushed")
-        self.assertKept(folder, *self.delete(), "never counts as pushed")
-        self.assertTrue(os.path.isfile(os.path.join(repo, "a.txt")))
-
-    def test_remote_that_is_a_dot(self):
-        folder = self.make()
-        repo = self.lonely(folder)
-        self.receipt()
-        g(repo, "remote", "add", "origin", ".")
-        g(repo, "fetch", "origin")
-        self.assertKept(folder, *self.delete(), "never counts as pushed")
-
-    def test_two_repos_in_the_folder_that_point_at_each_other(self):
-        folder = self.make()
-        one = self.lonely(folder)
-        two = os.path.join(folder, "two")
-        g(folder, "clone", one, two)
-        g(one, "remote", "add", "origin", "file:///" + two.replace(os.sep, "/").lstrip("/"))
-        g(one, "fetch", "origin")
-        self.receipt()
-        code, out = self.delete()
-        self.assertKept(folder, code, out, "never counts as pushed")
-        self.assertEqual(out.count("never counts as pushed"), 2, out)
-
-    def test_folder_on_this_disk_does_not_count_without_the_test_switch(self):
-        folder = self.make()
-        repo = self.clean_repo(folder)
-        self.receipt()
-        code, out = self.end()
-        self.assertEqual(code, 0, out)  # with the switch, as in every other test
-        self.assertIn("TEST-SWITCH", out)
-        with mock.patch.dict(os.environ):
-            del os.environ[SWITCH]
-            self.assertKept(folder, *self.end(), "is a folder on this disk")
-            code, out = self.delete()
-            self.assertKept(folder, code, out, "is a folder on this disk")
-            self.assertNotIn("TEST-SWITCH", out)
-        self.assertTrue(os.path.isfile(os.path.join(repo, "a.txt")))
-
-    def test_how_an_address_is_placed(self):
-        folder = self.make()
-        repo = self.clean_repo(folder)
-        top = sr.norm(sr.lp(folder))
-        for url, kind in (("https://github.com/o/r.git", "net"),
-                          ("https://user@example.invalid/o/r.git", "net"),
-                          ("ssh://git@github.com:22/o/r.git", "net"),
-                          ("git@github.com:o/r.git", "net"),
-                          ("gh-alias:o/r.git", "net"),
-                          ("https://localhost/o/r.git", "odd"),
-                          ("git@localhost:o/r.git", "odd"),
-                          ("ext::sh -c x", "odd"),
-                          ("ftp://host/r.git", "odd"),
-                          (".", "inside"),
-                          ("../other", "inside"),
-                          (repo, "inside"),
-                          (os.path.join(folder, "elsewhere"), "inside"),
-                          ("file:///" + repo.replace(os.sep, "/").lstrip("/"), "inside"),
-                          (self.bare, "disk"),
-                          ("file:///" + self.bare.replace(os.sep, "/").lstrip("/"), "disk")):
-            self.assertEqual(sr.remote_kind(repo, url, top), kind, url)
-
-    def test_remote_moved_ahead_gets_a_true_reason(self):  # S2: words only, no fetch
-        folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
-        other = os.path.join(self.top, "other-clone")
-        g(self.top, "clone", self.bare, other)
-        self.commit(other)
-        g(other, "push", "origin", "main")
-        code, out = self.end("job1", "--online")
-        self.assertKept(folder, code, out, "if the remote moved ahead, fetch and run again")
-        self.assertNotIn("is not on the remote right now", out)
-
-    def test_remote_name_is_passed_to_git_after_two_dashes(self):  # L4
-        folder = self.make()
-        self.clean_repo(folder)
-        self.receipt()
-        real, calls = sr.git, []
-
-        def spy(repo, *args, **kw):
-            calls.append(args)
-            return real(repo, *args, **kw)
-
-        with mock.patch.object(sr, "git", spy):
-            self.assertEqual(self.end("job1", "--online")[0], 0)
-        asked = [a for a in calls if "ls-remote" in a]
-        self.assertTrue(asked)
-        for a in asked:
-            self.assertEqual(a[-2:], ("--", "origin"))
-
-    def test_remote_with_a_name_that_is_not_plain_is_not_counted(self):  # L4
-        folder = self.make()
-        repo = self.clean_repo(folder)
-        self.receipt()
-        cfg = os.path.join(repo, ".git", "config")
-        with open(cfg, encoding="utf-8") as f:
-            text = f.read()
-        self.assertIn('[remote "origin"]', text)
-        with open(cfg, "w", encoding="utf-8") as f:
-            f.write(text.replace('[remote "origin"]', '[remote "--upload-pack=x"]'))
-        self.assertKept(folder, *self.delete(), "name that is not plain")
-
-
-class Submodule(Base):
-    """Fix 5 (S3): commits of a submodule that was switched off."""
-
-    def test_unpushed_commit_of_a_submodule_that_was_switched_off(self):
-        folder = self.make()
-        repo = self.clean_repo(folder)
-        lib = os.path.join(self.top, "lib-src")
-        os.mkdir(lib)
-        g(lib, "init")
-        self.commit(lib, "lib.txt", "lib one")
-        lib_bare = tempfile.mkdtemp(dir=self.top, suffix=".git")
-        g(self.top, "clone", "--bare", lib, lib_bare)
-        g(repo, "-c", "protocol.file.allow=always", "submodule", "add", lib_bare, "sub")
-        g(repo, "commit", "-m", "add sub")
-        g(repo, "push", "origin", "main")
-        self.receipt()
-        code, out = self.end()
-        self.assertEqual(code, 0, out)  # all pushed, submodule on
-
-        self.commit(os.path.join(repo, "sub"), "work.txt", "never pushed")
-        self.assertKept(folder, *self.end(), "not pushed")  # submodule on: seen before too
-        g(repo, "submodule", "deinit", "-f", "sub")
-        self.assertEqual(os.listdir(os.path.join(repo, "sub")), [])
-        code, out = self.end()
-        self.assertKept(folder, code, out, "git folder of a submodule")
-        self.assertIn("not pushed", out)
-        self.assertKept(folder, *self.delete(), "git folder of a submodule")
-        self.assertTrue(os.path.isfile(os.path.join(repo, ".git", "modules", "sub", "HEAD")))
-
-
-class Receipt(Ready):
-    """Fix 6 (S4): the receipt must be this job's and say something."""
-
-    def rec(self):
-        return sr.receipt_path(self.root, "job1")
-
-    def test_receipt_older_than_the_job(self):
-        with open(sr.ledger_path(self.root), encoding="utf-8") as f:
-            made = json.loads(f.readline())["at"]
-        os.utime(self.rec(), (made - 3600, made - 3600))
-        self.assertKept(self.folder, *self.end(), "receipt is older than the job")
-        self.assertKept(self.folder, *self.delete(), "receipt is older than the job")
-
-    def test_make_refuses_a_job_whose_receipt_is_already_there(self):
-        self.receipt("job2")
-        code, out = run("make", "--root", self.root, "--job", "job2")
-        self.assertEqual(code, 2, out)
-        self.assertIn("receipt for this job name is already there", out)
-        self.assertFalse(os.path.lexists(os.path.join(self.root, "job2")))
-
-    def test_receipt_with_no_real_text(self):
-        for junk in (b"\x00", b"\x00\x00\n", b"...\n", b"\xff\xfe\n"):
-            with open(self.rec(), "wb") as f:
-                f.write(junk)
-            self.assertKept(self.folder, *self.delete(), "no real text")
-
-    def test_receipt_under_another_letter_case(self):
-        os.rename(self.rec(), os.path.join(os.path.dirname(self.rec()), "JOB1.md"))
-        code, out = self.delete()
-        self.assertEqual(code, 1, out)  # "no receipt" where the file system tells case apart
-        self.assertTrue("letter case" in out or "no receipt" in out, out)
-        self.assertTrue(os.path.isdir(self.folder))
-
-    def test_good_receipt_still_passes(self):
-        self.assertWouldGo()
-
-
-class InsideGit(Ready):
-    """L1: a file a person put inside the git folder is nowhere else."""
-
-    def test_notes_file_in_the_git_folder(self):
-        write(os.path.join(self.repo, ".git", "my-notes.md"), "only here\n")
-        self.assertKept(self.folder, *self.delete(), "my-notes.md")
-
-    def test_hook_in_the_git_folder(self):
-        write(os.path.join(self.repo, ".git", "hooks", "pre-push"), "#!/bin/sh\n")
-        self.assertKept(self.folder, *self.delete(), "hooks/pre-push")
-
-
 class DefaultMode(Ready):
-    """Mode 1: only folders that can be made again go. The job folder never goes."""
-
-    def setUp(self):
-        if OLD:
-            self.skipTest("a copy from before the two modes has no default mode")
-        super().setUp()
+    """Only folders that can be made again go. The job folder never goes."""
 
     def gone(self, code, out, *paths):
         self.assertEqual(code, 0, out)
@@ -1360,25 +914,24 @@ class DefaultMode(Ready):
         for p in paths:
             self.assertTrue(os.path.lexists(p), "must still be there: %s\n%s" % (p, out))
 
-    def test_a_clean_pushed_job_folder_with_a_receipt_is_never_removed(self):
-        for extra in ((), ("--delete",), ("--delete", "--online")):
-            code, out = self.end_default("job1", *extra)
+    def test_a_clean_pushed_job_folder_is_never_removed(self):
+        for extra in ((), ("--delete",)):
+            code, out = self.end("job1", *extra)
             self.assertEqual(code, 0, out)
             self.assertNotIn("WOULD-REMOVE", out)
             self.assertNotIn("REMOVED", out)
             self.assertIn("KEPT %s (the job folder" % self.folder, out)
-            self.assertIn("MODE default", out)
             self.assertTrue(os.path.isfile(os.path.join(self.repo, "a.txt")))
 
     def test_ignored_node_modules_goes_and_the_repo_stays(self):
         nm = os.path.join(self.repo, "node_modules")
         write(os.path.join(nm, "pkg", "index.js"))
         before = self.snapshot()
-        code, out = self.end_default()
+        code, out = self.end()
         self.assertEqual(code, 0, out)
         self.assertIn("WOULD-REMOVE %s" % nm, out)
         self.assertEqual(before, self.snapshot())  # a dry run writes nothing
-        code, out = self.end_default("job1", "--delete")  # no --online needed
+        code, out = self.end("job1", "--delete")
         self.gone(code, out, nm)
         self.assertIn("removed 1, would remove 0, kept 0 of 1", out)
         code, out = run("list", "--root", self.root)
@@ -1388,7 +941,7 @@ class DefaultMode(Ready):
         repo = self.clean_repo(self.folder, "plain", ignore="*.log\n")
         nm = os.path.join(repo, "node_modules")
         write(os.path.join(nm, "notes-only-here.md"))
-        self.stays(*self.end_default("job1", "--delete"), "does not say that the whole folder "
+        self.stays(*self.end("job1", "--delete"), "does not say that the whole folder "
                    "is ignored", os.path.join(nm, "notes-only-here.md"))
 
     def test_node_modules_with_a_tracked_file_is_kept(self):
@@ -1398,7 +951,7 @@ class DefaultMode(Ready):
         g(self.repo, "add", "-f", "node_modules/vendored.js")
         g(self.repo, "commit", "-m", "vendored")
         g(self.repo, "push", "origin", "main")
-        self.stays(*self.end_default("job1", "--delete"), "1 tracked file(s) sit inside it",
+        self.stays(*self.end("job1", "--delete"), "1 tracked file(s) sit inside it",
                    os.path.join(nm, "vendored.js"), os.path.join(nm, "other.js"))
 
     def test_node_modules_outside_any_repo_goes_by_its_name(self):
@@ -1406,7 +959,7 @@ class DefaultMode(Ready):
         write(os.path.join(nm, "x.js"))
         store = os.path.join(self.folder, ".pnpm-store")
         write(os.path.join(store, "v3", "files", "00", "abc"))
-        self.gone(*self.end_default("job1", "--delete"), nm, store)
+        self.gone(*self.end("job1", "--delete"), nm, store)
 
     def test_dist_and_build_are_never_looked_at(self):  # decision 1
         app = self.clean_repo(self.folder, "app", ignore="dist/\nbuild/\n")
@@ -1414,7 +967,7 @@ class DefaultMode(Ready):
                  for name in ("dist", "build")]
         for f in files:
             write(f)
-        code, out = self.end_default("job1", "--delete")
+        code, out = self.end("job1", "--delete")
         self.assertEqual(code, 0, out)
         self.assertNotIn("REMOVED", out)
         self.assertIn("kept 0 of 0", out)
@@ -1426,7 +979,7 @@ class DefaultMode(Ready):
                                ignore="node_modules/*\n!node_modules/notes.md\n")
         write(os.path.join(repo, "node_modules", "bundle.js"))
         write(os.path.join(repo, "node_modules", "notes.md"))
-        self.stays(*self.end_default("job1", "--delete"), "does not say that the whole folder "
+        self.stays(*self.end("job1", "--delete"), "does not say that the whole folder "
                    "is ignored", os.path.join(repo, "node_modules", "notes.md"),
                    os.path.join(repo, "node_modules", "bundle.js"))
 
@@ -1434,7 +987,7 @@ class DefaultMode(Ready):
         repo = self.clean_repo(self.folder, "app", ignore="out/\n")
         nm = os.path.join(repo, "out", "node_modules")
         write(os.path.join(nm, "x.js"))
-        self.gone(*self.end_default("job1", "--delete"), nm)
+        self.gone(*self.end("job1", "--delete"), nm)
 
     def test_a_clone_inside_node_modules_keeps_it(self):  # round 1, B2c
         nm = os.path.join(self.repo, "node_modules")
@@ -1442,7 +995,7 @@ class DefaultMode(Ready):
         os.makedirs(os.path.dirname(clone))
         g(nm, "clone", self.bare, clone)
         self.commit(clone, "work.txt", "never pushed")
-        self.stays(*self.end_default("job1", "--delete"), "entry(ies) named .git",
+        self.stays(*self.end("job1", "--delete"), "entry(ies) named .git",
                    os.path.join(clone, "work.txt"), os.path.join(clone, ".git", "HEAD"))
 
     def test_a_worktree_inside_node_modules_keeps_it(self):  # round 1, B2a
@@ -1450,20 +1003,20 @@ class DefaultMode(Ready):
         wt = os.path.join(repo, "node_modules", "wt")
         g(repo, "worktree", "add", "--detach", wt)
         write(os.path.join(wt, "untracked-notes.md"))
-        self.stays(*self.end_default("job1", "--delete"), "entry(ies) named .git",
+        self.stays(*self.end("job1", "--delete"), "entry(ies) named .git",
                    os.path.join(wt, "untracked-notes.md"))
 
     def test_node_modules_that_is_a_link_out_is_kept(self):
         nm = os.path.join(self.repo, "node_modules")
         link_dir(nm, self.outside)
-        self.stays(*self.end_default("job1", "--delete"), "not a real folder",
+        self.stays(*self.end("job1", "--delete"), "not a real folder",
                    os.path.join(self.outside, "precious.txt"), nm)
 
     def test_a_link_out_of_node_modules_keeps_it(self):
         nm = os.path.join(self.repo, "node_modules")
         write(os.path.join(nm, "pkg", "index.js"))
         link_dir(os.path.join(nm, "linked"), self.outside)
-        self.stays(*self.end_default("job1", "--delete"), "point outside it",
+        self.stays(*self.end("job1", "--delete"), "point outside it",
                    os.path.join(self.outside, "precious.txt"),
                    os.path.join(nm, "pkg", "index.js"))
 
@@ -1471,22 +1024,22 @@ class DefaultMode(Ready):
         nm = os.path.join(self.repo, "node_modules")
         write(os.path.join(nm, ".pnpm", "pkg", "index.js"))
         link_dir(os.path.join(nm, "pkg"), os.path.join(nm, ".pnpm", "pkg"))
-        self.gone(*self.end_default("job1", "--delete"), nm)
+        self.gone(*self.end("job1", "--delete"), nm)
 
     def test_keep_file_means_nothing_is_removed(self):
         nm = os.path.join(self.repo, "node_modules")
         write(os.path.join(nm, "x.js"))
         write(os.path.join(self.folder, "KEEP"))
-        self.stays(*self.end_default("job1", "--delete"), "marked to keep", nm)
+        self.stays(*self.end("job1", "--delete"), "marked to keep", nm)
 
     def test_a_folder_that_is_not_mine_is_not_looked_at(self):
         old = os.path.join(self.root, "old-work")
         nm = os.path.join(old, "node_modules")
         write(os.path.join(nm, "x.js"))
-        self.stays(*self.end_default("old-work", "--delete"), "not in my list", nm)
+        self.stays(*self.end("old-work", "--delete"), "not in my list", nm)
         os.remove(os.path.join(self.folder, sr.MARKER))
         write(os.path.join(self.repo, "node_modules", "x.js"))
-        self.stays(*self.end_default("job1", "--delete"), "marker file is missing",
+        self.stays(*self.end("job1", "--delete"), "marker file is missing",
                    os.path.join(self.repo, "node_modules", "x.js"))
 
     def test_a_folder_that_can_not_be_read_is_reported_and_not_called_done(self):
@@ -1502,7 +1055,7 @@ class DefaultMode(Ready):
             return real(d)
 
         with mock.patch.object(sr.os, "scandir", refuse):
-            code, out = self.end_default("job1", "--delete")
+            code, out = self.end("job1", "--delete")
         self.assertEqual(code, 1, out)
         self.assertNotIn("REMOVED", out)
         self.assertIn("NOT-READ", out)
@@ -1523,7 +1076,7 @@ class DefaultMode(Ready):
             return r
 
         with mock.patch.object(sr.subprocess, "run", warn):
-            self.stays(*self.end_default("job1", "--delete"), "git status failed or gave a "
+            self.stays(*self.end("job1", "--delete"), "git status failed or gave a "
                        "warning", os.path.join(nm, "x.js"))
 
     def test_a_refused_delete_is_blocked_and_said(self):
@@ -1537,7 +1090,7 @@ class DefaultMode(Ready):
             return real_rmdir(p, *a, **k)
 
         with mock.patch.object(sr.os, "rmdir", refuse):
-            code, out = self.end_default("job1", "--delete")
+            code, out = self.end("job1", "--delete")
         self.assertEqual(code, 2, out)
         self.assertIn("BLOCKED", out)
         self.assertIn("refused", out)
@@ -1556,14 +1109,14 @@ class DefaultMode(Ready):
             return res
 
         with mock.patch.object(sr, "remake_problems", slow):
-            self.stays(*self.end_default("job1", "--delete"), "not the same real folder",
+            self.stays(*self.end("job1", "--delete"), "not the same real folder",
                        os.path.join(nm, "notes-only-here.md"))
 
     def test_scratch_root_inside_a_git_repo_keeps_everything(self):
         g(self.top, "init")
         nm = os.path.join(self.folder, "tools", "node_modules")
         write(os.path.join(nm, "x.js"))
-        self.stays(*self.end_default("job1", "--delete"), "a git repo above the job folder",
+        self.stays(*self.end("job1", "--delete"), "a git repo above the job folder",
                    os.path.join(nm, "x.js"))
 
     def test_long_path_node_modules_with_a_new_file_is_kept(self):  # round 2, B1
@@ -1573,7 +1126,7 @@ class DefaultMode(Ready):
         with open(os.path.join(deep, "node_modules", "notes.md"), "w", encoding="utf-8") as f:
             f.write("only here\n")
         self.assertGreater(len(deep), 300)
-        self.stays(*self.end_default("job1", "--delete"), "does not say that the whole folder "
+        self.stays(*self.end("job1", "--delete"), "does not say that the whole folder "
                    "is ignored", os.path.join(deep, "node_modules", "notes.md"))
 
     def test_git_dir_of_the_caller_does_not_decide_what_is_ignored(self):  # round 2, B3
@@ -1582,17 +1135,16 @@ class DefaultMode(Ready):
         write(os.path.join(nm, "notes-only-here.md"))
         with mock.patch.dict(os.environ, {"GIT_DIR": os.path.join(self.repo, ".git"),
                                           "GIT_WORK_TREE": self.repo}):
-            self.stays(*self.end_default("job1", "--delete"), "does not say that the whole "
+            self.stays(*self.end("job1", "--delete"), "does not say that the whole "
                        "folder is ignored", os.path.join(nm, "notes-only-here.md"))
 
-    def test_sweep_in_the_default_mode_takes_only_what_can_be_made_again(self):
+    def test_sweep_takes_only_what_can_be_made_again(self):
         nm = os.path.join(self.repo, "node_modules")
         write(os.path.join(nm, "x.js"))
-        code, out = run_default("sweep", "--root", self.root, "--delete", "--stale-hours", "0")
+        code, out = run("sweep", "--root", self.root, "--delete", "--stale-hours", "0")
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.lexists(nm), out)
         self.assertTrue(os.path.isfile(os.path.join(self.repo, "a.txt")))
-        self.assertIn("MODE default", out)
         code, out = run("list", "--root", self.root)
         self.assertIn("job1\topen\ton disk", out)
 
@@ -1600,79 +1152,34 @@ class DefaultMode(Ready):
 class ReportWords(Ready):
     """Point 3: say what was removed, what was kept and why, and what was not read."""
 
-    def setUp(self):
-        if OLD:
-            self.skipTest("a copy from before the two modes has other report words")
-        super().setUp()
-
-    def test_every_line_of_a_whole_folder_run_says_so(self):
-        write(os.path.join(self.folder, "notes.txt"))
-        for extra in ((), ("--delete", "--online")):
-            code, out = run("end", "--root", self.root, "--job", "job1", *extra)
-            self.assertEqual(code, 1, out)
-            lines = [l for l in out.splitlines() if l]
-            self.assertGreater(len(lines), 2)
-            for l in lines:
-                self.assertIn("[whole-folder]", l)
-            self.assertIn("off by default", lines[0])
-        os.remove(os.path.join(self.folder, "notes.txt"))
-        code, out = run("end", "--root", self.root, "--job", "job1")
-        self.assertIn("WOULD-REMOVE [whole-folder]", out)
-        self.assertIn("the WHOLE job folder", out)
-        code, out = run("end", "--root", self.root, "--job", "job1", "--delete", "--online")
-        self.assertIn("REMOVED [whole-folder]", out)
-        code, out = run("sweep", "--root", self.root)
-        for l in out.splitlines():
-            if l:
-                self.assertIn("[whole-folder]", l)
-
-    def test_the_help_says_whole_folder_is_off_by_default(self):
-        for cmd in ("end", "sweep"):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
-                sr.main([cmd, "--help"])
-            text = " ".join(out.getvalue().split())
-            self.assertIn("--whole-folder", text)
-            self.assertIn("OFF BY DEFAULT", text)
-            self.assertIn("WHOLE job folder", text)
-
-    def test_a_default_run_does_not_carry_the_whole_folder_words(self):
-        code, out = self.end_default()
-        self.assertNotIn("[whole-folder]", out)
-        self.assertIn("this mode never removes it", out)
+    def test_a_run_says_that_the_job_folder_stays(self):
+        code, out = self.end()
+        self.assertIn("this script never removes it", out)
 
     def test_a_cut_off_line_in_the_list_is_said(self):
         with open(sr.ledger_path(self.root), "a", encoding="utf-8") as f:
             f.write('{"ev": "made", "job": "half')
         for argv in (("end", "--root", self.root, "--job", "job1"),
                      ("sweep", "--root", self.root), ("list", "--root", self.root)):
-            for runner in (run, run_default):
-                code, out = runner(*argv)
-                self.assertEqual(code, 1, out)
-                self.assertIn("1 line(s) of my list could not be read", out)
+            code, out = run(*argv)
+            self.assertEqual(code, 1, out)
+            self.assertIn("1 line(s) of my list could not be read", out)
         self.assertTrue(os.path.isfile(os.path.join(self.repo, "a.txt")))
 
     def test_sweep_says_a_folder_under_a_removed_job_name(self):
-        self.assertEqual(self.delete()[0], 0)
-        write(os.path.join(self.folder, "new-work.txt"))
-        for runner in (run, run_default):
-            code, out = runner("sweep", "--root", self.root, "--stale-hours", "0")
-            self.assertEqual(code, 1, out)
-            self.assertIn("my list says I removed this job", out)
-        self.assertTrue(os.path.isfile(os.path.join(self.folder, "new-work.txt")))
-
-    def test_whole_folder_delete_without_online_is_refused_and_default_is_not(self):
-        code, out = run("end", "--root", self.root, "--job", "job1", "--delete")
-        self.assertEqual(code, 2, out)
-        self.assertIn("--delete needs --online", out)
-        self.assertEqual(self.end_default("job1", "--delete")[0], 0)
-        self.assertTrue(os.path.isdir(self.folder))
+        self.ledger_add({"ev": "removed", "job": "job1"})
+        write(os.path.join(self.folder, "node_modules", "new-work.txt"))
+        code, out = run("sweep", "--root", self.root, "--delete", "--stale-hours", "0")
+        self.assertEqual(code, 1, out)
+        self.assertIn("my list says I removed this job", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.folder, "node_modules",
+                                                    "new-work.txt")))
 
 
 class GitDoesNotLook(Base):
     """Round 3 (found at 641cc1a): places git status does not look, and folders
-    that only seem to be a repo. Each case is run in both modes; `precious` are
-    files that exist nowhere else and must still be there after both."""
+    that only seem to be a repo. `precious` are files that exist nowhere else and
+    must still be there after a run with --delete."""
 
     def setUp(self):
         super().setUp()
@@ -1703,26 +1210,13 @@ class GitDoesNotLook(Base):
         g(src, "push", "-u", "origin", "main")
         return self.bare
 
-    def would_go(self):
-        """The rig can tell a pass from a keep: before the case is set up, the
-        whole-folder dry run says it would remove the folder."""
-        self.receipt()
-        code, out = run("end", "--root", self.root, "--job", "job1")
-        self.assertEqual(code, 0, out)
-        self.assertIn("WOULD-REMOVE", out)
-
-    def kept_in_both_modes(self, needle, *precious):
-        if not OLD:
-            code, out = self.end_default("job1", "--delete")
+    def kept(self, *precious):
+        for extra in ((), ("--delete",)):
+            code, out = self.end("job1", *extra)
             self.assertNotIn("REMOVED", out, out)
             self.assertTrue(os.path.isdir(self.folder))
             for p in precious:
-                self.assertTrue(os.path.lexists(p), "default mode lost %s\n%s" % (p, out))
-        for extra in ((), ("--delete", "--online")):
-            code, out = run("end", "--root", self.root, "--job", "job1", *extra)
-            self.assertKept(self.folder, code, out, needle)
-            for p in precious:
-                self.assertTrue(os.path.lexists(p), "whole-folder mode lost %s\n%s" % (p, out))
+                self.assertTrue(os.path.lexists(p), "lost %s\n%s" % (p, out))
 
     # N1: a file in the folder of a submodule that is not set up
 
@@ -1730,13 +1224,12 @@ class GitDoesNotLook(Base):
         clone = os.path.join(self.folder, "w")
         g(self.folder, "clone", self.hub_with_submodule(), clone)
         self.assertEqual(os.listdir(os.path.join(clone, "sub")), [])
-        self.would_go()
         notes = os.path.join(clone, "sub", "notes-only-here.md")
         write(notes)
         write(os.path.join(clone, "sub", "deep", "rec.wav"))
         inner = os.path.join(clone, "sub", "node_modules", "notes-only-here.md")
         write(inner)
-        self.kept_in_both_modes("submodule sub, which is not set up", notes, inner,
+        self.kept(notes, inner,
                                 os.path.join(clone, "sub", "deep", "rec.wav"))
 
     def test_file_in_a_submodule_folder_that_was_switched_off(self):  # h-deinit
@@ -1745,10 +1238,9 @@ class GitDoesNotLook(Base):
           self.hub_with_submodule(), clone)
         g(clone, "submodule", "deinit", "-f", "sub")
         self.assertEqual(os.listdir(os.path.join(clone, "sub")), [])
-        self.would_go()
         rec = os.path.join(clone, "sub", "deep", "recording.wav")
         write(rec)
-        self.kept_in_both_modes("submodule sub, which is not set up", rec)
+        self.kept(rec)
 
     def test_nested_repo_added_as_a_link_entry_that_lost_its_git_folder(self):
         # i-gitlink-plain, gitlink_embedded
@@ -1760,30 +1252,27 @@ class GitDoesNotLook(Base):
         g(repo, "add", "inner")
         g(repo, "commit", "-m", "inner as a link entry")
         g(repo, "push", "origin", "main")
-        sr.remove_tree(os.path.join(inner, ".git"))
+        wipe(os.path.join(inner, ".git"))
         notes = os.path.join(inner, "notes-only-here.md")
         write(notes)
-        self.receipt()
-        self.kept_in_both_modes("submodule inner, which is not set up", notes,
+        self.kept(notes,
                                 os.path.join(inner, "inner.txt"))
 
     # N2: a .git entry that git does not take as that folder's own repo
 
     def test_hand_made_git_folder_with_a_file_in_it(self):  # d-fakedotgit
         repo = self.clean_repo(self.folder, "w")
-        self.would_go()
         notes = os.path.join(repo, "x", ".git", "notes-only-here.md")
         write(notes)
         inner = os.path.join(repo, "x", "node_modules", "notes-only-here.md")
         write(inner)
-        self.kept_in_both_modes("does not take this folder as the top of a repo", notes, inner)
+        self.kept(notes, inner)
 
     def mirrored(self):
         """w ignores x/; w/x/x is a clean clone. What is put at w/x/.git decides the case."""
         repo = self.clean_repo(self.folder, "w", ignore="node_modules/\nx/\n")
         os.mkdir(os.path.join(repo, "x"))
         g(repo, "clone", self.bare, os.path.join(repo, "x", "x"))
-        self.would_go()
         notes = os.path.join(repo, "x", "notes.txt")
         write(notes, "only here\n")
         return repo, notes
@@ -1791,7 +1280,7 @@ class GitDoesNotLook(Base):
     def test_empty_git_folder_with_mirrored_names(self):  # f-bogusgit, bogus_mirror
         repo, notes = self.mirrored()
         os.mkdir(os.path.join(repo, "x", ".git"))
-        self.kept_in_both_modes("does not take this folder as the top of a repo", notes)
+        self.kept(notes)
 
     def test_broken_git_folder_left_by_a_stopped_removal(self):  # half_mirror
         repo, notes = self.mirrored()
@@ -1799,7 +1288,7 @@ class GitDoesNotLook(Base):
         g(self.top, "clone", self.bare, half)
         os.rename(os.path.join(half, ".git"), os.path.join(repo, "x", ".git"))
         os.remove(os.path.join(repo, "x", ".git", "HEAD"))
-        self.kept_in_both_modes("the top of", notes)
+        self.kept(notes)
 
     def test_dangling_git_link_with_mirrored_names(self):  # bogus_mirror_symlink
         repo, notes = self.mirrored()
@@ -1807,11 +1296,10 @@ class GitDoesNotLook(Base):
             os.symlink(os.path.join(self.top, "nowhere"), os.path.join(repo, "x", ".git"))
         except (OSError, NotImplementedError) as e:
             self.skipTest("this system does not let me make a symlink: %s" % e)
-        self.kept_in_both_modes("KEPT", notes)
+        self.kept(notes)
 
     def core_worktree(self, other):
         repo = self.clean_repo(self.folder, "w")
-        self.would_go()
         write(os.path.join(other, "a.txt"))
         write(os.path.join(other, ".gitignore"), "node_modules/\n")
         g(repo, "config", "core.worktree", other)
@@ -1823,42 +1311,19 @@ class GitDoesNotLook(Base):
 
     def test_core_worktree_pointing_at_a_clean_copy_inside(self):  # c2-coreworktree
         notes, inner = self.core_worktree(os.path.join(self.folder, "w", "co"))
-        self.kept_in_both_modes("does not take this folder as the top of a repo", notes, inner)
+        self.kept(notes, inner)
 
     def test_core_worktree_pointing_at_a_clean_copy_outside(self):  # core_worktree_out
         notes, inner = self.core_worktree(os.path.join(self.top, "co-outside"))
-        self.kept_in_both_modes("KEPT", notes, inner)
-
-    # The Linux failure: rev-list run in a git folder with --git-dir=.
-
-    def test_rev_list_arguments_end_with_two_dashes(self):
-        repo = self.clean_repo(self.folder, "w")
-        self.receipt()
-        real, calls = sr.git, []
-
-        def seen(*a, **k):
-            calls.append(a)
-            return real(*a, **k)
-
-        with mock.patch.object(sr, "git", seen):
-            run("end", "--root", self.root, "--job", "job1")
-        lists = [a for a in calls if "rev-list" in a]
-        self.assertTrue(lists)
-        for a in lists:
-            self.assertEqual(a[-1], "--", a)
+        self.kept(notes, inner)
 
 
 class Round3(Ready):
-    """The wrong deletes of the two round 3 reviews (found at 4cbeaa1), default
-    mode with --delete. Each test fails on that head."""
-
-    def setUp(self):
-        if OLD:
-            self.skipTest("a copy from before the two modes has no default mode")
-        super().setUp()
+    """The wrong deletes of the two round 3 reviews (found at 4cbeaa1), with
+    --delete. Each test fails on that head."""
 
     def kept(self, needle, *precious, code=1):
-        got, out = self.end_default("job1", "--delete")
+        got, out = self.end("job1", "--delete")
         self.assertNotIn("REMOVED", out, out)
         for p in precious:
             self.assertTrue(os.path.lexists(p), "lost %s\n%s" % (p, out))
@@ -1943,12 +1408,17 @@ class Round3(Ready):
     # Linux 1: a mount at the folder or inside it
 
     def mount_list(self, *points):
-        """A made-up list of mounts in the form of /proc/self/mountinfo."""
+        """A made-up list of mounts in the form of /proc/self/mountinfo. Each point
+        is a path, or a path and its root field ("/" when not given). The disk
+        itself is always on the list, as on a real system."""
         path = os.path.join(self.top, "mountinfo")
+        disk = os.path.splitdrive(os.path.abspath(self.top))[0] + os.sep
         with open(path, "wb") as f:
-            for i, p in enumerate(points):
+            for i, p in enumerate((disk,) + points):
+                p, field = (p, "/") if isinstance(p, str) else p
                 real = os.fsencode(os.path.realpath(sr.lp(p))).replace(b" ", b"\\040")
-                f.write(b"%d 1 8:1 / %s rw - ext4 /dev/x rw\n" % (30 + i, real))
+                f.write(b"%d 1 8:1 %s %s rw - ext4 /dev/x rw\n" % (
+                    30 + i, field.encode(), real))
         return path
 
     def node_modules(self):
@@ -2047,22 +1517,22 @@ class Round3(Ready):
     # Both reviews: short forms of a switch; Linux d05: sweep after end --delete
 
     def test_short_forms_of_a_switch_are_refused(self):
-        for argv in (["end", "--root", self.root, "--job", "job1", "--w", "--d", "--o"],
-                     ["end", "--root", self.root, "--job", "job1", "--whole", "--delete",
-                      "--online"],
-                     ["sweep", "--root", self.root, "--whole", "--del", "--onl", "--stale", "0"]):
+        for argv in (["end", "--root", self.root, "--job", "job1", "--w", "--d"],
+                     ["end", "--root", self.root, "--job", "job1", "--whole", "--delete"],
+                     ["end", "--root", self.root, "--job", "job1", "--del"],
+                     ["sweep", "--root", self.root, "--del", "--stale", "0"]):
             err = io.StringIO()
             with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
-                run_default(*argv)
+                run(*argv)
             self.assertEqual(stop.exception.code, 2)
             self.assertTrue(os.path.isfile(os.path.join(self.repo, "a.txt")))
 
     def test_sweep_leaves_an_ended_job_that_is_in_use_again(self):
-        self.assertEqual(self.end_default("job1", "--delete")[0], 0)
+        self.assertEqual(self.end("job1", "--delete")[0], 0)
         self.assertIn("job1\tended", run("list", "--root", self.root)[1])
         fresh = os.path.join(self.repo, "node_modules", "pkg", "index.js")
         write(fresh)  # installed again, the folder is being written to
-        code, out = run_default("sweep", "--root", self.root, "--delete")
+        code, out = run("sweep", "--root", self.root, "--delete")
         self.assertEqual(code, 0, out)
         self.assertIn("SKIP", out)
         self.assertNotIn("REMOVED", out)
@@ -2070,18 +1540,12 @@ class Round3(Ready):
 
 
 class Round4(Ready):
-    """What the two round 4 reviews found at d9a5da4, default mode with --delete
-    unless a test says otherwise. Each test fails on that head, except the one
-    named as a control."""
+    """What the two round 4 reviews found at d9a5da4, with --delete. Each test
+    fails on that head, except the two named as a control."""
 
     kept = Round3.kept
     mount_list = Round3.mount_list
     other_disk = Round3.other_disk
-
-    def setUp(self):
-        if OLD:
-            self.skipTest("a copy from before the two modes has no default mode")
-        super().setUp()
 
     def node_modules(self, under=None):
         nm = os.path.join(under or self.repo, "node_modules")
@@ -2109,7 +1573,7 @@ class Round4(Ready):
         os.mkdir(beside)
         with mock.patch.object(sr, "MOUNT_LIST", self.mount_list(beside, self.top),
                                create=True):
-            code, out = self.end_default("job1", "--delete")
+            code, out = self.end("job1", "--delete")
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.lexists(nm), out)
 
@@ -2263,7 +1727,7 @@ class Round4(Ready):
         clone = os.path.join(other, "clone")
         os.makedirs(other)
         g(self.repo, "clone", self.bare, clone)
-        code, out = self.end_default("job1", "--delete")
+        code, out = self.end("job1", "--delete")
         self.assertEqual(code, 1, out)
         self.assertFalse(os.path.lexists(nm), out)  # git says it is ignored: it went
         self.assertTrue(os.path.isfile(os.path.join(clone, "a.txt")), out)
@@ -2301,16 +1765,6 @@ class Round4(Ready):
         self.assertNotIn("Traceback", out)
         self.assertIn("SUMMARY", out)
 
-    def test_whole_folder_mode_keeps_a_tree_deeper_than_the_limit(self):
-        nm, precious = self.node_modules()
-        bottom = self.deep_tree(nm, getattr(sr, "MAX_DEPTH", 200) + 5)
-        code, out = self.delete()
-        self.assertEqual(code, 1, out)
-        self.assertIn("levels deep", out)
-        self.assertNotIn("REMOVED", out)
-        for p in (precious, bottom, os.path.join(self.repo, "a.txt")):
-            self.assertTrue(os.path.lexists(p), "lost %s\n%s" % (p, out))
-
     def test_tree_that_got_deeper_after_the_checks_ends_with_blocked(self):
         nm, precious = self.node_modules()
         write(os.path.join(nm, "p", "q", "r", "deep.txt"))
@@ -2325,7 +1779,7 @@ class Round4(Ready):
 
         try:
             with mock.patch.object(sr, "last_look", late):
-                code, out = self.end_default("job1", "--delete")
+                code, out = self.end("job1", "--delete")
         finally:
             for p in patches:
                 p.stop()
@@ -2340,12 +1794,10 @@ class Round4(Ready):
         """Made up: the remover raises what Python raises at its own limit. A real
         tree of 1,000 levels is not built here."""
         nm, precious = self.node_modules()
-        for runner, argv in ((run_default, ["end", "--root", self.root, "--job", "job1",
-                                            "--delete"]),
-                             (run_default, ["sweep", "--root", self.root, "--delete",
-                                            "--stale-hours", "0"])):
+        for argv in (["end", "--root", self.root, "--job", "job1", "--delete"],
+                     ["sweep", "--root", self.root, "--delete", "--stale-hours", "0"]):
             with mock.patch.object(sr, "remove_tree", side_effect=RecursionError("made up")):
-                code, out = runner(*argv)  # must not raise
+                code, out = run(*argv)  # must not raise
             self.assertEqual(code, 2, out)
             self.assertIn("BLOCKED", out)
             self.assertIn("may be gone", out)
@@ -2366,7 +1818,7 @@ class Round4(Ready):
             return real(*a, **k)
 
         with mock.patch.object(sr, "remove_tree", first_fails):
-            code, out = run_default("sweep", "--root", self.root, "--delete",
+            code, out = run("sweep", "--root", self.root, "--delete",
                                     "--stale-hours", "0")
         self.assertEqual(code, 2, out)
         self.assertIn("BLOCKED", out)
@@ -2382,10 +1834,10 @@ class Round4(Ready):
                       ["--stale-hours=-inf"]):
             err = io.StringIO()
             with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
-                run_default("sweep", "--root", self.root, "--delete", *value)
+                run("sweep", "--root", self.root, "--delete", *value)
             self.assertEqual(stop.exception.code, 2, value)
             self.assertTrue(os.path.isfile(precious), value)
-        code, out = run_default("sweep", "--root", self.root, "--delete", "--stale-hours", "24")
+        code, out = run("sweep", "--root", self.root, "--delete", "--stale-hours", "24")
         self.assertIn("SKIP", out)  # the job is fresh, so a good value leaves it
         self.assertTrue(os.path.isfile(precious), out)
 
@@ -2393,7 +1845,7 @@ class Round4(Ready):
 class Round5(Ready):
     """What the round 5 Linux review found at 4fc6619: the scratch root is on
     another disk than a repo above it, git stops looking at the disk boundary,
-    and that answer was taken as "no repo". Default mode with --delete. Each
+    and that answer was taken as "no repo". With --delete. Each
     test fails on that head (the mount test where it can run)."""
 
     kept = Round3.kept
@@ -2401,11 +1853,6 @@ class Round5(Ready):
                 "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
                 "fatal: not a git repository\n"
                 "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n")
-
-    def setUp(self):
-        if OLD:
-            self.skipTest("a copy from before the two modes has no default mode")
-        super().setUp()
 
     def stand_in(self, words):
         """Every "not a git repository" that git gives is swapped for `words`, the
@@ -2432,7 +1879,7 @@ class Round5(Ready):
             self.assertTrue(seen, "the stand-in answer was never given\n" + out)
             self.assertIn("NOT-READ", out)
             self.assertRegex(out, "filesystem boundary|mount point")
-        code, out = self.end_default("job1", "--delete")  # a control: git's plain answer
+        code, out = self.end("job1", "--delete")  # a control: git's plain answer
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.lexists(os.path.dirname(os.path.dirname(precious))), out)
 
@@ -2490,16 +1937,11 @@ class Round6(Base):
     """What the round 6 Linux review found at 2c2e770: a repo above the job
     folder that git itself can not read. Git walks past it and says "not a git
     repository", and that was taken as "no repo". Now git's "no repo" counts
-    only when the disk agrees. Default mode. Each test fails on that head,
+    only when the disk agrees. Each test fails on that head,
     except the two marked as a control."""
 
     kept = Round3.kept
     CANT_SAY = "git could not say whether a repo above the job folder covers it"
-
-    def setUp(self):
-        if OLD:
-            self.skipTest("a copy from before the two modes has no default mode")
-        super().setUp()
 
     def above(self, bare=False, link=None):
         """A made-up repo, with a scratch root of its own inside it. The repo
@@ -2529,7 +1971,7 @@ class Round6(Base):
         else:
             os.makedirs(root)
             g(outer, "init")
-        code, out = run_default("make", "--root", root, "--job", "j")
+        code, out = run("make", "--root", root, "--job", "j")
         self.assertEqual(code, 0, out)
         tracked = os.path.join(root, "j", "node_modules", "tracked.md")
         write(tracked, "first\n")
@@ -2545,7 +1987,7 @@ class Round6(Base):
             g(outer, "add", "-f", "scratch/j/node_modules/tracked.md")
             g(outer, "commit", "-m", "tracked")
         write(tracked, "changed\n")
-        code, out = run_default("end", "--root", root, "--job", "j")  # still whole: kept
+        code, out = run("end", "--root", root, "--job", "j")  # still whole: kept
         self.assertEqual(code, 1, out)
         self.assertIn(self.CANT_SAY if bare else "a git repo above the job folder covers it", out)
         return outer, root, tracked
@@ -2554,7 +1996,7 @@ class Round6(Base):
         """Dry run, then --delete: kept both times, the file as it was."""
         say = say or self.CANT_SAY
         for extra in ((), ("--delete",)):
-            code, out = run_default("end", "--root", root, "--job", "j", *extra)
+            code, out = run("end", "--root", root, "--job", "j", *extra)
             self.assertNotIn("REMOVED", out, out)
             self.assertNotIn("WOULD-REMOVE", out, out)
             self.assertTrue(os.path.isfile(tracked), "lost %s\n%s" % (tracked, out))
@@ -2673,13 +2115,12 @@ class Round6(Base):
         link_dir(os.path.join(self.top, "joined"), far)
         for root in (os.path.join(self.top, "linked-root"),
                      os.path.join(self.top, "joined", "scratch")):
-            code, out = run_default("make", "--root", root, "--job", "j")
+            code, out = run("make", "--root", root, "--job", "j")
             self.assertEqual(code, 0, out)
             cand = os.path.join(root, "j", "node_modules")
             write(os.path.join(cand, "f.js"))
-            if hasattr(sr, "repo_over"):  # not in a copy from before round 6
-                self.assertEqual(sr.repo_over(root), ("no", ""))
-            code, out = run_default("end", "--root", root, "--job", "j", "--delete")
+            self.assertEqual(sr.repo_over(root), ("no", ""))
+            code, out = run("end", "--root", root, "--job", "j", "--delete")
             self.assertEqual(code, 0, out)
             self.assertIn("REMOVED", out)
             self.assertNotIn("NOT-READ", out)
@@ -2704,7 +2145,7 @@ class Round6(Base):
         mid = os.path.join(self.top, "mid")
         root = os.path.join(mid, "scratch")
         os.makedirs(root)
-        code, out = run_default("make", "--root", root, "--job", "j")
+        code, out = run("make", "--root", root, "--job", "j")
         self.assertEqual(code, 0, out)
         tracked = os.path.join(root, "j", "node_modules", "tracked.md")
         write(tracked, "changed\n")
@@ -2712,7 +2153,7 @@ class Round6(Base):
         self.addCleanup(os.chmod, mid, 0o700)
         self.stays(root, tracked, "could not be listed", mid)
         os.chmod(mid, 0o700)  # a control: listed again, and no repo above, so it goes
-        code, out = run_default("end", "--root", root, "--job", "j", "--delete")
+        code, out = run("end", "--root", root, "--job", "j", "--delete")
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.lexists(os.path.dirname(tracked)), out)
 
@@ -2777,13 +2218,154 @@ class Round6(Base):
         while os.path.dirname(d) != d:  # and every folder on the way to it
             self.assertIn(os.path.normcase(d), listed)
             d = os.path.dirname(d)
-        code, out = self.end_default("job1", "--delete")
+        code, out = self.end("job1", "--delete")
         self.assertEqual(code, 0, out)
         self.assertEqual(out.count("REMOVED"), 2, out)
         self.assertNotIn("NOT-READ", out)
         self.assertFalse(os.path.lexists(plain), out)
         self.assertFalse(os.path.lexists(ignored), out)
         self.assertTrue(os.path.isdir(self.repo), out)
+
+
+class Round7(Ready):
+    """What the round 7 Linux review found at e510363: the scratch root is a bind
+    mount of a folder inside a repo. The way up from the mount never passes that
+    repo, so git and the disk both say "no repo". The list of mounts shows it.
+    The lists here are stand-ins, so these run on any system; the last test makes
+    the real case and needs Linux."""
+
+    kept = Round3.kept
+    mount_list = Round3.mount_list
+
+    def setUp(self):
+        super().setUp()
+        self.nm = os.path.join(self.repo, "node_modules")
+        self.precious = os.path.join(self.nm, "tracked-above.md")
+        write(self.precious, "changed, and only here\n")
+
+    def with_list(self, *points, **how):
+        return mock.patch.object(sr, "MOUNT_LIST", self.mount_list(*points, **how))
+
+    def stays(self, needle="a bind mount is on the way to it"):
+        code, out = self.end()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("WOULD-REMOVE", out)
+        out = self.kept(needle, self.precious)
+        self.assertIn("NOT-READ", out)
+        return out
+
+    def goes(self):
+        code, out = self.delete()
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.lexists(self.nm), out)
+
+    def test_scratch_root_that_is_a_bind_mount_of_a_folder(self):
+        with self.with_list((self.root, "/home/me/repo/scratch")):
+            out = self.stays()
+        self.assertIn("/home/me/repo/scratch", out)
+
+    def test_bind_mount_above_the_scratch_root(self):
+        with self.with_list((self.top, "/home/me/repo")):
+            self.stays()
+
+    def test_bind_mount_with_another_mount_on_the_same_place(self):
+        for points in (((self.root, "/repo/scratch"), (self.root, "/")),
+                       ((self.root, "/"), (self.root, "/repo/scratch"))):
+            with self.with_list(*points):
+                self.stays()
+
+    def test_bind_mount_above_a_disk_that_holds_the_scratch_root(self):
+        with self.with_list((self.top, "/repo"), (self.root, "/")):
+            self.stays()
+
+    def test_bind_mount_whose_folder_was_deleted_or_is_a_subvolume(self):
+        for field in ("/repo/scratch//deleted", "/@home"):
+            with self.with_list((self.root, field)):
+                self.stays()
+
+    def test_bind_mount_behind_a_link_to_the_scratch_root(self):
+        far = os.path.join(self.top, "far")
+        os.mkdir(far)
+        real, middle, first = (os.path.join(self.top, "real"), os.path.join(far, "middle"),
+                               os.path.join(self.top, "first"))
+        os.mkdir(real)
+        try:
+            link_dir(middle, real)
+            link_dir(first, middle)
+        except (OSError, subprocess.CalledProcessError) as e:
+            self.skipTest("this system does not let me make a link: %s" % e)
+        for point in (real, far):  # the far end, and a step in the middle of the chain
+            with self.with_list((point, "/repo/x")):
+                answer, text = sr.repo_over(first)
+            self.assertEqual(answer, "unknown", text)
+            self.assertIn("a bind mount is on the way", text)
+        with self.with_list():
+            self.assertEqual(sr.repo_over(first), ("no", ""))  # a control
+
+    def test_one_folder_asked_alone(self):
+        cand = os.path.join(self.folder, "plain", "node_modules")
+        write(os.path.join(cand, "f.js"))
+        with self.with_list((self.root, "/repo/scratch")):
+            why, unread = sr.git_problems(cand, [])
+        self.assertTrue(why, "taken as: no repo covers it")
+        self.assertIn("a bind mount is on the way", why[0])
+        self.assertEqual(unread, [sr.show(cand)])
+
+    def test_a_list_that_can_not_be_read_or_can_not_be_right(self):
+        path = os.path.join(self.top, "made-up-list")
+        with mock.patch.object(sr, "MOUNT_LIST", path):
+            self.stays("list of mounts")  # not there
+            good = b"25 1 8:1 / / rw,noatime shared:1 - ext4 /dev/x rw\n"
+            for text in (b"", b"\n\n", b"garbage\n", good + b"36 25 98:0\n",
+                         good + b"36 25 98:0 /repo /mn", good + b"36 25 98:0 /a /b rw - ext4\n",
+                         b"25 1 8:1 / /made/up/other/place rw - ext4 /dev/x rw\n"):
+                with open(path, "wb") as f:
+                    f.write(text)
+                self.stays("list of mounts")
+
+    def test_mounts_that_hide_nothing_do_not_keep_the_job(self):  # a control
+        beside = os.path.join(self.top, "beside")
+        os.mkdir(beside)
+        with self.with_list((self.root, "/"), (beside, "/repo/other")):
+            self.goes()
+
+    def test_plain_disk_does_not_keep_the_job(self):  # a control
+        with self.with_list():
+            self.goes()
+
+    def test_real_bind_mount_of_a_folder_in_a_repo_on_linux(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("needs Linux")
+        probe = subprocess.run(["unshare", "-Urm", "true"], capture_output=True)
+        if probe.returncode != 0:
+            self.skipTest("this system does not let me make a mount (unshare -Urm)")
+        outer = os.path.join(self.top, "outer")
+        inner, point = os.path.join(outer, "scratch"), os.path.join(self.top, "mnt")
+        os.makedirs(inner)
+        os.mkdir(point)
+        g(outer, "init")
+        code, out = run("make", "--root", inner, "--job", "j")
+        self.assertEqual(code, 0, out)
+        tracked = os.path.join(inner, "j", "node_modules", "tracked.md")
+        write(tracked, "first\n")
+        g(outer, "add", "-f", "scratch/j/node_modules/tracked.md")
+        g(outer, "commit", "-m", "tracked")
+        write(tracked, "changed\n")
+        sh = ('mount --bind "$1" "$2" && { "$3" "$4" end --root "$2" --job j; '
+              'echo "dry run gave $?"; "$3" "$4" end --root "$2" --job j --delete; '
+              'echo "delete gave $?"; }')
+        r = subprocess.run(["unshare", "-Urm", "sh", "-c", sh, "sh", inner, point,
+                            sys.executable, SCRIPT], capture_output=True, text=True)
+        out = r.stdout + r.stderr
+        self.assertTrue(os.path.isfile(tracked), out)
+        with open(tracked, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "changed\n", out)
+        self.assertIn("a bind mount is on the way to it", out)
+        self.assertIn("dry run gave 1", out)
+        self.assertIn("delete gave 1", out)
+        self.assertNotIn("REMOVED", out)
+        self.assertNotIn("WOULD-REMOVE", out)
+        self.assertNotIn("BLOCKED", out)
 
 
 def all_ids():
