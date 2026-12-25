@@ -1094,7 +1094,7 @@ class Remotes(Base):
         repo = self.clean_repo(folder)
         top = sr.norm(sr.lp(folder))
         for url, kind in (("https://github.com/o/r.git", "net"),
-                          ("https://user@github.com/o/r.git", "net"),
+                          ("https://user@example.invalid/o/r.git", "net"),
                           ("ssh://git@github.com:22/o/r.git", "net"),
                           ("git@github.com:o/r.git", "net"),
                           ("gh-alias:o/r.git", "net"),
