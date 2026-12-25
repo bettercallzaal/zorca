@@ -722,14 +722,26 @@ class Sql(unittest.TestCase):
         self.assertEqual(self.t2("no address at all"), 1)
         self.assertEqual(self.t2("proof https://made-up.example/x"), 0)
         self.assertNotIn("'http'", BY_ID["T2"]["hit"])
+        self.assertEqual(self.t2("proof http://made-up.example/x"), 0)
         self.assertEqual(self.t2(None), 1)
 
     def test_t2_a_page_id_the_query_can_see_is_a_link(self):
         page = "0123456789abcdef0123456789abcdef"
         dashed = "01234567-89ab-cdef-0123-456789abcdef"
-        for text in ("proof is page " + page, page, page + ".", "(" + page + ")", "line one\n" + page + "\nline three",
-                     "page " + dashed + ".", dashed, "id=" + dashed):
+        for text in ("page " + dashed + ".", dashed, "id=" + dashed, "line one\n" + dashed + "\nline three"):
             self.assertEqual(self.t2(text), 0, text)
+        # With no dashes it can be any code, so it is not taken for a page id.
+        for text in ("proof is page " + page, page, page + ".", "(" + page + ")", "line one\n" + page + "\nline three"):
+            self.assertEqual(self.t2(text), 1, text)
+
+    def test_t2_an_address_with_nothing_real_in_it_is_no_link(self):
+        # Pi review, blocker 1: each of these passed test 2 while the link reader found no link.
+        reader = load_done_proof_check()
+        for text in ("see ://", "done ://", "saved to file://C:/made-up/out.txt", "ftp://made-up.example/x", "notion://made-up",
+                     "ran at C://temp", "http:// was down", "https://", "ratio 3://4",
+                     "md5 d41d8cd98f00b204e9800998ecf8427e of the made-up file"):
+            self.assertEqual(self.t2(text), 1, text)
+            self.assertEqual(reader.links_in(text), [], text)
 
     def test_t2_a_commit_id_or_other_long_run_is_not_a_page_id(self):
         page = "0123456789abcdef0123456789abcdef"
@@ -739,9 +751,7 @@ class Sql(unittest.TestCase):
             self.assertEqual(self.t2(text), 1, text)
 
     def test_t2_the_query_and_the_link_reader_agree_on_page_ids(self):
-        # The patterns the rows read used: the reader in scripts/done-proof-check and a bare 32 character id.
         reader = load_done_proof_check()
-        bare = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", re.ASCII)
         page = "0123456789abcdef0123456789abcdef"
         dashed = "01234567-89ab-cdef-0123-456789abcdef"
         seps = ["", " ", "\n", ".", "/", "-", "a", "f", "0", "g", "A", "_", "(", ")", "[", "]", "*", "?", "%", "'"]
@@ -749,26 +759,25 @@ class Sql(unittest.TestCase):
             for before in seps:
                 for after in seps:
                     text = before + core + after
-                    seen = bool(bare.search(text)) or bool(reader.NOTION_ID.search(text))
-                    self.assertEqual(self.t2(text), 0 if seen else 1, repr(text))
+                    self.assertEqual(self.t2(text), 0 if reader.links_in(text) else 1, repr(text))
 
     def test_t2_where_it_differs_from_the_link_reader(self):
         reader = load_done_proof_check()
-        bare = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", re.ASCII)
         # What SQL shows of a mention or a named link is its words only: counted, though the rows read saw a link.
         for words in ("Proof: the made-up page", "see made-up laws.md on main"):
             self.assertEqual(self.t2(words), 1)
         # A page id written out and a web address: the query and the link reader both clear these.
-        for text in ("page 0123456789abcdef0123456789abcdef", "01234567-89ab-cdef-0123-456789abcdef", "at https://made-up.example/x"):
+        for text in ("01234567-89ab-cdef-0123-456789abcdef", "at https://made-up.example/x"):
             self.assertEqual(self.t2(text), 0)
-            self.assertTrue(reader.links_in(text) or bare.search(text))
+            self.assertTrue(reader.links_in(text))
         # A file name Notion links by itself is no proof for the reader. SQL shows its words only, so it is counted.
         self.assertEqual(reader.links_in("[NOTES.md](http://NOTES.md)"), [])
         self.assertEqual(self.t2("NOTES.md"), 1)
-        # The known gap: the query clears these, though none of them is a proof link.
-        self.assertEqual(self.t2("done ://"), 0)
-        self.assertEqual(self.t2("ftp://made-up.example/x"), 0)
-        self.assertEqual(self.t2("md5 d41d8cd98f00b204e9800998ecf8427e"), 0)
+        # The known gap, named in the test's meaning: the query clears a file name written as an address,
+        # and any dashed id, also one that is not a page (the reader clears that one too).
+        self.assertEqual(self.t2("http://NOTES.md"), 0)
+        self.assertEqual(reader.links_in("http://NOTES.md"), [])
+        self.assertEqual(self.t2("session 01234567-89ab-cdef-0123-456789abcdef"), 0)
 
     def t5(self, result):
         return self.ask("T5", [self.open_row(1, result, status="Needs check", urgent="__NO__")])[0]
@@ -802,7 +811,9 @@ class MustFix(Base):
             return " ".join(fh.read().split())
 
     def test_1_http_200_reaches_the_link_reader_and_is_no_link(self):
-        self.assertIn("'://'", BY_ID["T2"]["hit"])
+        self.assertNotIn("'://'", BY_ID["T2"]["hit"])
+        self.assertIn("*http://[0-9A-Za-z]*", BY_ID["T2"]["hit"])
+        self.assertIn("*https://[0-9A-Za-z]*", BY_ID["T2"]["hit"])
         self.put("T2.json", counted("T2", 1, rows=[(9000, "")], limit=5))
         self.assertEqual(runner.judge(BY_ID["T2"], SPEC, self.answers, NOW)[:2], (runner.FAIL, 1))
 
@@ -1083,6 +1094,120 @@ class LeadDecisions(Base):
         self.assertEqual(runner.et_to_utc_hours(dt.datetime(2026, 3, 8, 7, 0, tzinfo=utc)), 4)
         self.assertEqual(runner.et_to_utc_hours(dt.datetime(2026, 11, 1, 5, 59, tzinfo=utc)), 4)
         self.assertEqual(runner.et_to_utc_hours(dt.datetime(2026, 11, 1, 6, 0, tzinfo=utc)), 5)
+
+
+class PiReview(Base):
+    """One test for each finding of the second reviewer."""
+    SHARED, ALONE = "440074f5adac81eabb77dcb95a504135", "436074f5adac8104b9d6d8721dc36894"
+
+    def solved(self, lines, tid, row):
+        return [l for l in self.back(lines, "CHECK-FIELD") if "SOLVED:" in l and "[error loop %s]" % tid in l and row in l]
+
+    def test_a_shared_row_is_not_enforced_while_another_of_its_tests_fails(self):
+        for h in range(0, 24):
+            self.go(NOW + h * H, t1=3)
+        line = self.solved(self.go(NOW + 24 * H, t1=3), "T5", self.SHARED)
+        self.assertEqual(len(line), 1)
+        self.assertNotIn("can be marked Enforced", line[0])
+        self.assertIn("another test that is not solved (T1)", line[0])
+        # T1 passes from here on. Its own row and the shared row are both done when it is solved.
+        for h in range(25, 49):
+            self.assertFalse([l for l in self.go(NOW + h * H) if "[error loop T1]" in l and "Enforced" in l])
+        lines = self.go(NOW + 49 * H)
+        for row in (self.SHARED, self.ALONE):
+            self.assertIn("This row can be marked Enforced.", self.solved(lines, "T1", row)[0])
+
+    def test_two_tests_of_a_row_solved_in_the_same_run_both_say_enforced(self):
+        for h in range(0, 24):
+            self.go(NOW + h * H)
+        lines = self.go(NOW + 24 * H)
+        for tid in ("T1", "T5"):
+            self.assertIn("This row can be marked Enforced.", self.solved(lines, tid, self.SHARED)[0])
+
+    def t4(self, tabs, lanes):
+        files = {"terminals": self.put("t.json", {"ok": True, "result": {"terminals": tabs, "totalCount": len(tabs), "truncated": False}}),
+                 "worktrees": self.put("w.json", {"ok": True, "result": {"worktrees": lanes, "totalCount": len(lanes), "truncated": False}})}
+        return runner.judge(BY_ID["T4"], SPEC, self.answers, NOW, files)[:2]
+
+    def test_t4_an_empty_or_odd_orca_list_is_not_read(self):
+        tab, lane = {"title": "Desktop: lead"}, {"displayName": "Desktop: lane", "isArchived": False}
+        self.assertEqual(self.t4([tab], [lane]), (runner.PASS, 0))
+        for tabs, lanes in (([], []), ([], [lane]), ([tab], []), (["Desktop: lead"], [lane]), ([tab], [lane, "odd"]), ([tab], [lane, None]),
+                            ([tab], [dict(lane, isArchived=True)]), ([tab], [lane, {"displayName": "x", "isArchived": "false"}])):
+            self.assertEqual(self.t4(tabs, lanes), (runner.NOT_READ, None), (tabs, lanes))
+
+    def test_the_watchdog_sees_age_and_the_made_up_test_only_and_the_readme_says_so(self):
+        for h in range(0, 3):
+            lines = self.go(NOW + h * H, skip=("T1.json", "T2.json", "T3.json", "T5.json"))
+        self.assertEqual(self.results(lines)["T2"], "NOT READ")
+        self.assertEqual(runner.watchdog(SPEC, self.state, NOW + 2 * H, lambda s: None), 0)
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as fh:
+            text = " ".join(fh.read().split())
+        self.assertNotIn("exits 2 on the first bad run", text)
+        self.assertIn("A real test that is NOT READ does not make it exit 2", text)
+
+    def test_an_error_list_over_the_limit_says_it_was_cut(self):
+        limit = SPEC["errors_query"]["row_limit"]
+        files = self.world()
+        rows = [("%032x" % i, "6") for i in range(1, limit + 1)]
+        self.put("errors.json", counted("errors", limit + 60, rows=rows))
+        lines = []
+        runner.run(SPEC, self.answers, self.state, NOW, files, lines.append, first_run=True)
+        self.assertIn("SUMMARY | pass 5 | fail 0 | not read 0 | no test %d or more, the list was cut: %d of %d errors read" % (
+            limit, limit, limit + 60), lines)
+        self.assertTrue(any(l.startswith("INFO | the list of level 5 and higher errors was cut: %d of %d read" % (limit, limit + 60)) for l in lines))
+
+    NONE = ("MESSAGE | none: nothing changed since the run before", [])
+
+    def lead(self, lines):
+        heads = [l for l in lines if l.startswith("MESSAGE | ")]
+        self.assertEqual(len(heads), 1)
+        return heads[0], [l[len("LEAD | "):] for l in lines if l.startswith("LEAD | ")]
+
+    def test_the_hourly_message_is_silent_when_nothing_changed(self):
+        errors = [(ROW_A, "7")]
+        first = self.lead(self.go(t1=3, errors=errors))
+        self.assertTrue(first[0].startswith("MESSAGE | send one: "))
+        for part in ("SUMMARY | ", "RESULT | T1 | FAIL | 3 | ", "RESULT | CANARY | FAIL | ", "FAILING: no test | " + ROW_A):
+            self.assertTrue(any(l.startswith(part) for l in first[1]), part)
+        for h in (1, 2, 3):
+            self.assertEqual(self.lead(self.go(NOW + h * H, t1=3, errors=errors)), self.NONE)
+        # Only what changed is sent, a pass too, and then it is quiet again.
+        for h, t1, want in ((4, 2, "RESULT | T1 | FAIL | 2 | "), (6, 0, "RESULT | T1 | PASS | 0 | ")):
+            lead = self.lead(self.go(NOW + h * H, t1=t1, errors=errors))[1]
+            self.assertEqual(len(lead), 2)
+            self.assertTrue(lead[0].startswith("SUMMARY | ") and lead[1].startswith(want))
+            self.assertEqual(self.lead(self.go(NOW + (h + 1) * H, t1=t1, errors=errors)), self.NONE)
+        # Another error row with the same count is a change.
+        self.assertIn("the list of errors with no test changed", self.lead(self.go(NOW + 8 * H, errors=[(ROW_B, "7")]))[1])
+        self.assertEqual(self.lead(self.go(NOW + 9 * H, errors=[(ROW_B, "7")])), self.NONE)
+
+    def test_silence_never_hides_a_not_read_a_zaal_line_or_a_solved_test(self):
+        self.go(t1=3)
+        lead = self.lead(self.go(NOW + H, t1=3, skip=("T2.json",)))[1]
+        self.assertTrue(any(l.startswith("RESULT | T2 | NOT READ | - | answer file is old") for l in lead))
+        lines = self.go(NOW + 2 * H, t1=3, skip=("T2.json",))  # the second in a row: told to Zaal, nothing new for the lead
+        self.assertEqual(len(self.back(lines, "ZAAL")), 1)
+        self.assertEqual(self.lead(lines), ("MESSAGE | send one: 0 LEAD lines and the ZAAL line", []))
+        self.assertEqual(self.lead(self.go(NOW + 3 * H, t1=3, skip=("T2.json",))), self.NONE)
+        for h in range(4, 24):
+            self.go(NOW + h * H, t1=3)
+        self.assertTrue(any(l.startswith("SOLVED | T5 | ") for l in self.lead(self.go(NOW + 24 * H, t1=3))[1]))
+
+    def test_a_damaged_history_sends_the_readings_again(self):
+        self.go(t1=3)
+        with open(runner.history_path(self.state), "a") as fh:
+            fh.write("not json\n")
+        lead = self.lead(self.go(NOW + H, t1=3))[1]
+        self.assertTrue(any(l.startswith("RESULT | T1 | FAIL | 3 | ") for l in lead))
+        self.assertEqual(self.lead(self.go(NOW + 2 * H, t1=3)), self.NONE)
+
+    def test_the_hourly_text_never_sends_the_same_thing_twice(self):
+        with open(os.path.join(HERE, "HOURLY-CHECK.txt"), encoding="utf-8") as fh:
+            text = " ".join(fh.read().split())
+        self.assertNotIn("never NO_REPLY", text)
+        for part in ("Never send the same thing twice", "\"MESSAGE | none\": send nothing about this loop", "this hour is NO_REPLY"):
+            self.assertIn(part, text)
 
 
 class Watchdog(Base):

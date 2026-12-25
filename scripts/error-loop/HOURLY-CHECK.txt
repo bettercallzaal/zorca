@@ -45,13 +45,16 @@ are. Do not shorten a path and do not write "~" for the home folder.
    it back. If anything is missing, restore it and stop. If you cannot do this,
    write nothing and tell the lead.
 
-5. In your one message to the lead, also give the SUMMARY line and every RESULT
-   line that is not PASS, word for word. Because the made-up test must fail every
-   hour, there is always at least one such line, so this hour is never NO_REPLY.
-   On the run with --first-run, also give every "FAILING: no test" line: on the
-   first day these rows are listed for the lead and none is written back.
+5. Find the line that starts with "MESSAGE". It says if there is anything to send.
+   Never send the same thing twice.
+   - "MESSAGE | send one": in your one message to the lead, give the text of every
+     line that starts with "LEAD | ", word for word, and the ZAAL line if there is
+     one. The script prints only what changed since the run before.
+   - "MESSAGE | none": send nothing about this loop. If the rest of the hourly
+     check has nothing to send either, this hour is NO_REPLY.
 
 6. If step 1 or step 3 prints "CANNOT RUN", stops with an error or prints nothing:
    write nothing to Notion, and put this in your message to the lead:
      the loop is down: <the exact line that was printed, or "nothing was printed">
-   Do not work out any result yourself.
+   If you can see that your last message to the lead already held this same line,
+   do not send it again. Do not work out any result yourself.

@@ -33,6 +33,10 @@ The rules, in step() and run() below:
   - a history line that cannot be read, or that names a kind, test or verdict this
     script does not know, prints no SOLVED on that run, starts every pass clock
     again and is told to Zaal once
+  - "can be marked Enforced" is printed for an error row only when every test that
+    lists that row is solved
+  - the message to the lead holds only what changed since the run before. With no
+    change and no ZAAL line the run says to send none
   - with no history the run needs --first-run; without it the run cannot run
   - on the first day no "no test" line is written back; the rows are only listed
 
@@ -48,6 +52,7 @@ Exit codes: run 0 ran, 2 could not run. watchdog 0 fine, 2 the loop is down.
 """
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -384,6 +389,10 @@ def orca_list(data, key):
     items = result.get(key) if isinstance(result, dict) else None
     if not isinstance(items, list) or result.get("truncated") is not False or result.get("totalCount") != len(items):
         raise NotRead("Orca list is odd or cut short")
+    if not items:
+        raise NotRead("Orca list of %s is empty" % key)
+    if not all(isinstance(item, dict) for item in items):
+        raise NotRead("Orca list of %s holds an odd item" % key)
     return items
 
 
@@ -400,12 +409,16 @@ def judge_orca(test, spec, answers, now, files=None):
         return bool(re.match(re.escape(machine) + r"(?![A-Za-z0-9_])", name))
 
     bad_tabs = bad_lanes = wrong_machine = 0
-    titles = [FRONT_MARK.sub("", tab.get("title") or "") if isinstance(tab, dict) else "" for tab in tabs]
+    titles = [FRONT_MARK.sub("", tab.get("title") or "") for tab in tabs]
     named = [t for t in titles if not WORKER_TAB.fullmatch(t)]
     for title in named:
         wrong_machine += starts(title, other)
         bad_tabs += not starts(title, label)
-    live = [w for w in lanes if isinstance(w, dict) and not w.get("isArchived")]
+    if not all(isinstance(w.get("isArchived"), bool) for w in lanes):
+        raise NotRead("an Orca lane does not say if it is archived")
+    live = [w for w in lanes if not w["isArchived"]]
+    if not live:
+        raise NotRead("Orca shows no live lane")
     for lane in live:
         name = lane.get("displayName") or ""
         wrong_machine += starts(name, other)
@@ -571,17 +584,20 @@ def replay(lines):
     """Everything the rules need, worked out from the history lines in order."""
     h = {"states": {}, "last_run": None, "first_run": None, "runs": 0, "told": set(),
          "noted": {}, "order_noted": {}, "damage_told": 0,
-         "down": {}, "down_told_at": [], "run_was_down": False}
+         "down": {}, "down_told_at": [], "run_was_down": False,
+         "said": {}, "no_test": None}  # the newest reading of each test and of the "no test" list
     for item in lines:
         kind = item.get("kind")
         if kind == "damaged":
             restart_pass_clocks(h["states"])
+            h["said"], h["no_test"] = {}, None  # what the lead was last sent is not known: send it again
             continue
         at = parse(item["at"])
         if kind == "run":
             end_outages(h)
             h["last_run"], h["runs"] = at, max(h["runs"], int(item.get("run", 0)))
             h["first_run"] = h["first_run"] or at
+            h["no_test"] = item.get("no_test")
         elif kind == "down":
             # One failed read of the loop: how many runs in a row each cause has been seen, and whether it was told.
             seen = {}
@@ -602,6 +618,7 @@ def replay(lines):
             restart_pass_clocks(h["states"])
         elif item.get("test") and item.get("verdict") in (PASS, FAIL, NOT_READ):
             step(h["states"].setdefault(item["test"], {}), item["verdict"], at)
+            h["said"][item["test"]] = reading(item["verdict"], item.get("n"), item.get("why"))
     end_outages(h)
     return h
 
@@ -611,6 +628,20 @@ def end_outages(h):
     if not h["run_was_down"]:
         h["down"] = {}
     h["run_was_down"] = False
+
+
+def reading(verdict, n, why):
+    """What makes two results the same for the lead: verdict and number, and the reason when NOT READ."""
+    return (verdict, n, why if verdict == NOT_READ else None)
+
+
+def solved_words(st, row, spec, states):
+    """The SOLVED sentence for one test on one error row. The row itself needs all its tests solved."""
+    left = [t["id"] for t in spec["tests"] if row in t["error_rows"] and states.get(t["id"], {}).get("phase") != "solved"]
+    return " SOLVED: passes %s hours apart with no fail between, read in %d of those hours. %s" % (
+        hours((st["last_at"] - st["pass_since"]).total_seconds()), len(st["pass_hours"]),
+        "This row can be marked Enforced." if not left else
+        "This test is solved. The row is not: it has another test that is not solved (%s)." % ", ".join(left))
 
 
 def hours(seconds):
@@ -668,13 +699,17 @@ def run_locked(spec, answers, state, now, files, out, first_run):
         results.append((test, verdict, n, why))
         if test.get("recurring_test"):
             canary_ok = verdict == FAIL
-    newly_24h, not_read = False, []
+    newly_24h, not_read, lead = False, [], []
+    # Every test is stepped first: what is said about a row depends on all the tests of that row.
+    caused = {test["id"]: step(states.setdefault(test["id"], {}), verdict, now) for test, verdict, n, why in results}
     for test, verdict, n, why in results:
         tid, number = test["id"], ("-" if n is None else str(n))
-        st = states.setdefault(tid, {})
-        events = step(st, verdict, now)
+        st, events = states[tid], caused[tid]
         new.append({"at": at, "run": run_no, "test": tid, "verdict": verdict, "n": n, "why": why})
-        out("RESULT | %s | %s | %s | %s | %s" % (tid, verdict, number, why, at))
+        shown = "RESULT | %s | %s | %s | %s | %s" % (tid, verdict, number, why, at)
+        out(shown)
+        if h["said"].get(tid) != reading(verdict, n, why):
+            lead.append(shown)
         if test.get("recurring_test"):
             if not canary_ok:
                 out("INFO | the made-up test did not fail: the loop is down")
@@ -686,10 +721,10 @@ def run_locked(spec, answers, state, now, files, out, first_run):
         if verdict == NOT_READ:
             line = "[error loop %s] NOT READ at %s: %s. Not a pass. %s" % (tid, at, why, test["question"])
         if "solved" in events:
-            line += " SOLVED: passes %s hours apart with no fail between, read in %d of those hours. This row can be marked Enforced." % (
-                hours((now - st["pass_since"]).total_seconds()), len(st["pass_hours"]))
+            lead.append("SOLVED | %s | passes 24 hours apart, see the 24h check field of its error rows" % tid)
         for row in test["error_rows"]:
-            write_back.append("CHECK-FIELD | %s | %s" % (row, line))
+            write_back.append("CHECK-FIELD | %s | %s" % (
+                row, line + (solved_words(st, row, spec, states) if "solved" in events else "")))
         # A note is due while the test fails and none was written since this fail began. One per order per day.
         # A number_only test reports its number: no order note, and it is not in the 24 hour list.
         noted = h["noted"].get(tid)
@@ -756,15 +791,24 @@ def run_locked(spec, answers, state, now, files, out, first_run):
     # Errors at level 5 or higher with no test.
     covered = {row for t in spec["tests"] for row in t["error_rows"]}
     first_day = h["first_run"] is None or (now - h["first_run"]).total_seconds() < DAY_S
-    no_test = None
+    no_test, no_test_key = "NOT READ", "NOT READ"
     try:
-        _, error_rows = read_counted(os.path.join(answers, spec["errors_query"]["save_as"]), "errors",
+        open_errors, error_rows = read_counted(os.path.join(answers, spec["errors_query"]["save_as"]), "errors",
                                      spec["errors_query"]["row_limit"], now, id_kind="hex")
         missing = sorted(((row, level) for row, level in error_rows if row not in covered),
                          key=lambda x: (-int(x[1]) if x[1].isdigit() else 0, x[0]))
-        no_test, written = len(missing), 0
+        no_test, written = str(len(missing)), 0
+        if open_errors > len(error_rows):
+            no_test = "%d or more, the list was cut: %d of %d errors read" % (len(missing), len(error_rows), open_errors)
+            out("INFO | the list of level 5 and higher errors was cut: %d of %d read. The rest is not checked for a test" % (
+                len(error_rows), open_errors))
+        # The count alone would hide one row closed and another opened in the same hour.
+        no_test_key = "%s; %s" % (no_test, hashlib.sha256(" ".join(sorted(r for r, _ in missing)).encode("ascii")).hexdigest()[:12])
         for row, level in missing:
-            out("FAILING: no test | %s | level %s" % (row, level))
+            shown = "FAILING: no test | %s | level %s" % (row, level)
+            out(shown)
+            if first_run:
+                lead.append(shown)
             if row not in h["told"] and written < NO_TEST_WRITES and not first_day:
                 written += 1
                 new.append({"at": at, "kind": "no_test_told", "row": row})
@@ -774,8 +818,20 @@ def run_locked(spec, answers, state, now, files, out, first_run):
             out("INFO | first day: the %d rows above are listed for the lead and none is written back" % len(missing))
     except NotRead as err:
         out("INFO | the list of level 5 and higher errors is NOT READ: %s" % err)
-    out("SUMMARY | pass %d | fail %d | not read %d | no test %s" % (
-        tally[PASS], tally[FAIL], tally[NOT_READ], "NOT READ" if no_test is None else no_test))
+    new[0]["no_test"] = no_test_key
+    summary = "SUMMARY | pass %d | fail %d | not read %d | no test %s" % (tally[PASS], tally[FAIL], tally[NOT_READ], no_test)
+    out(summary)
+    # The message to the lead: only what changed since the run before. The same thing is never sent twice.
+    if h["no_test"] != no_test_key and not lead:
+        lead.append("the list of errors with no test changed")
+    if lead:
+        lead.insert(0, summary)
+    if lead or zaal:
+        out("MESSAGE | send one: %d LEAD lines%s" % (len(lead), " and the ZAAL line" if zaal else ""))
+    else:
+        out("MESSAGE | none: nothing changed since the run before")
+    for line in lead:
+        out("LEAD | " + line)
     out("WRITE BACK | %d lines, exactly as printed" % len(write_back))
     for line in write_back:
         out(line)

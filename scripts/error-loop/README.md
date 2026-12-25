@@ -34,7 +34,7 @@ minutes old by file time, carries a read time more than 15 minutes old or in the
 future, says `has_more`, belongs to another test, has no count line or two, has
 a count that is not a whole number, has fewer rows than the count says, repeats
 a row, or has other columns. Test 4 is NOT READ when Orca does not answer or its
-list is cut short. Test 3 is NOT READ when a listed page is not in the answer.
+list is cut short, is empty, holds an odd item or shows no live lane. Test 3 is NOT READ when a listed page is not in the answer.
 
 ## The rules (in `step()` and `run()` in `runner.py`)
 
@@ -44,8 +44,13 @@ list is cut short. Test 3 is NOT READ when a listed page is not in the answer.
 - Still failing 24 hours later is told to Zaal once. A run prints at most one
   `ZAAL` line, and it lists every test still failing after 24 hours.
 - Solved needs passes 24 hours apart with no FAIL between and a pass read in most
-  of the hours between. The runner then says the row can be marked Enforced. It
-  marks nothing itself.
+  of the hours between. The runner says the row can be marked Enforced only when
+  every test that lists that row is solved. If one is not, it says so and names
+  it. It marks nothing itself.
+- The message to the lead holds only what changed since the run before: a
+  verdict, a number, the reason of a NOT READ, a solved test, or the list of
+  errors with no test. With no change and no `ZAAL` line the run prints
+  `MESSAGE | none` and nothing is sent. The first run sends everything once.
 - A FAIL after a pass reopens it and the note is due again.
 - NOT READ never counts as a pass or a fail.
 - A test marked `number_only` in `tests.json` (test 5 today) reports its number
@@ -53,7 +58,8 @@ list is cut short. Test 3 is NOT READ when a listed page is not in the answer.
 - An error at level 5 or higher that is not closed and has no test prints
   `FAILING: no test` every run. On the first day none is written back: the rows
   are listed for the lead. After that the note for a row is written once, five
-  rows a run at most.
+  rows a run at most. The query returns 200 rows at most. With more open errors
+  than that, the run says the list was cut and how many it read.
 - `CANARY` is the recurring made-up test. It must FAIL every hour.
 - A failed read of the loop is a run where the made-up test passes or is NOT READ,
   a test is NOT READ, or the run before is more than 2 hours old. Every failed
@@ -61,7 +67,9 @@ list is cut short. Test 3 is NOT READ when a listed page is not in the answer.
   line. Zaal is told "the loop is down" in the `ZAAL` line only when the same
   cause is seen on two runs in a row, once for that outage, and at most twice in
   24 hours. A run with no failed read ends the outage. The watchdog below does
-  not wait: it exits 2 on the first bad run.
+  not wait for a second run, but it sees only two things: the age of the newest
+  run and the made-up test. A real test that is NOT READ does not make it exit 2;
+  the `ZAAL` line tells that one, on the second run in a row.
 - A history line that cannot be read, or that is good JSON but names a kind, a
   test or a verdict the script does not know: nothing is called SOLVED on that
   run, every pass clock starts again, and Zaal is told once. So taking a test out
@@ -88,19 +96,21 @@ Windows PowerShell does not expand `~`.
   are in the Order or the Result. The letters alone are not a mark, so "standing
   rule", "outstanding" and "understanding" leave the row in the count.
 - Test 2: one short SQL read, so the answer is small enough for the hourly
-  session to save. A link needs `://`. The bare word http, as in "HTTP 200", is
-  not one. A Notion page id written out in the Result also counts: 32 letters
-  and digits in a row, or the same with dashes, with no more on either side (a
-  40 character commit id is not one). SQL cannot see a link Notion shows as a
-  mention, or a link shown under other words, so an order whose only proof is
-  one of those is counted as having no link. The number can therefore be too
-  high. It can also be too low in two ways: any :// clears a row, also one
-  with no web address after it, and any 32 character code or dashed id clears
-  it, also one that is not a Notion page. So a pass means every Done order
-  holds text shaped like a link or a page id. It does not mean every Done
-  order has proof.
-  The whole Result is not read again in rows mode: that answer was 133,161
-  characters for 33 orders on 2026-12-24, too long for the session to save.
+  session to save. A link is `http://` or `https://` with a letter or digit
+  right after it. The bare word http, as in "HTTP 200", is not one, and nor is
+  `ftp://` or `file://`. A Notion page id written out with its dashes also
+  counts. A run of 32 letters and digits with no dashes does not: it can be
+  any code, and on 2026-12-24 it was the only link-like thing in the Result of
+  6 of 64 Done orders. SQL cannot see a link Notion shows as a mention, or a link
+  shown under other words, so an order whose only proof is one of those is
+  counted as having no link. The number can therefore be too high. It can also
+  be too low in two ways: a web address clears a row whatever it leads to,
+  also a file name written like http://NOTES.md, and any dashed id of that
+  shape clears it, also one that is not a Notion page. So a pass means every
+  Done order holds text shaped like a web address or a dashed page id. It does
+  not mean every Done order has proof. The whole Result is not read again in
+  rows mode: that answer was 133,161 characters for 33 orders on 2026-12-24,
+  too long for the session to save.
 - Test 5: only the newest dated line of the Result, taken from its first and
   last line. A number only.
 
