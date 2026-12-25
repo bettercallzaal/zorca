@@ -145,6 +145,9 @@ nothing.
   after it is set.
   The hourly check then runs "session-tell read", hands the text over, and
   only then runs the "session-tell ack TOKEN" line the text ends with.
+  When hook-error.txt is newer than the newest line, read starts with one
+  WARNING line: the hook could not run, so a session may have ended without
+  telling anyone. It comes on every read until a newer line is written.
 
 Exit codes: hook always 0. entry 0. read and ack: 0, or 2 on a wrong token, a
 bad --quiet-min or an unreadable state file (never taken as "nothing new").
@@ -646,6 +649,27 @@ def render(items, token):
     return "\n".join(out)
 
 
+def hook_warning(d, sessions):
+    """One plain line when hook-error.txt is newer than the newest line, else "".
+
+    The wrapper writes that file when the hook could not run. With no line
+    after it, a session may have ended with nothing written, and a read with
+    no items would look like all quiet. It is not an item: it has no token and
+    is printed on every read until a newer line arrives or the file is removed.
+    """
+    try:
+        at = int(os.path.getmtime(os.path.join(d, "hook-error.txt")))
+    except OSError:
+        return ""
+    newest = max([s["last"]["ts"] for s in sessions.values()] or [0])
+    if at <= newest:
+        return ""
+    return ("WARNING: the session-tell hook could not run at %s and no session line was written "
+            "since. A session may have ended without telling anyone. This is not all quiet. "
+            "Look at hook-error.txt in the session-tell folder and fix the path in the Claude "
+            "Code settings." % time.strftime("%Y-%m-%d %H:%M", time.localtime(at)))
+
+
 def cmd_read(argv):
     quiet_min = QUIET_MIN
     if argv:
@@ -658,10 +682,13 @@ def cmd_read(argv):
             return 2
     d = base_dir()
     try:
-        items, _ = new_items(d, time.time(), quiet_min * 60)
+        items, sessions = new_items(d, time.time(), quiet_min * 60)
     except (ValueError, OSError) as e:
         print("session-tell: state unreadable, nothing was read: %s" % e, file=sys.stderr)
         return 2
+    warning = hook_warning(d, sessions)
+    if warning:
+        print(warning)
     if not items:
         return 0
     token = token_for(items)

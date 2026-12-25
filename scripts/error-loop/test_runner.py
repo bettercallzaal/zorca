@@ -1124,6 +1124,20 @@ class PiReview(Base):
         for tid in ("T1", "T5"):
             self.assertIn("This row can be marked Enforced.", self.solved(lines, tid, self.SHARED)[0])
 
+    def test_enforced_is_never_printed_beside_a_not_read_on_the_same_row(self):
+        # T1 is solved at hour 24. T5 fails for 6 hours, so it is solved at hour 30.
+        for h in range(0, 30):
+            self.go(NOW + h * H, t5=4 if h < 6 else 0)
+        # At hour 30 the answer for T1 is missing: its line on the shared row says NOT READ.
+        lines = self.go(NOW + 30 * H, skip=("T1.json",))
+        on_row = [l for l in self.back(lines, "CHECK-FIELD") if self.SHARED in l]
+        self.assertTrue(any("[error loop T1] NOT READ" in l for l in on_row))
+        line = self.solved(lines, "T5", self.SHARED)
+        self.assertEqual(len(line), 1)
+        self.assertIn("another of its tests could not be read (T1)", line[0])
+        for l in on_row:
+            self.assertNotIn("Enforced", l)
+
     def t4(self, tabs, lanes):
         files = {"terminals": self.put("t.json", {"ok": True, "result": {"terminals": tabs, "totalCount": len(tabs), "truncated": False}}),
                  "worktrees": self.put("w.json", {"ok": True, "result": {"worktrees": lanes, "totalCount": len(lanes), "truncated": False}})}

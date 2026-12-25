@@ -45,8 +45,9 @@ list is cut short, is empty, holds an odd item or shows no live lane. Test 3 is 
   `ZAAL` line, and it lists every test still failing after 24 hours.
 - Solved needs passes 24 hours apart with no FAIL between and a pass read in most
   of the hours between. The runner says the row can be marked Enforced only when
-  every test that lists that row is solved. If one is not, it says so and names
-  it. It marks nothing itself.
+  every test that lists that row is solved and was read as a pass on that same
+  run. If one is not solved, or could not be read on that run, it says so and
+  names it, and the word Enforced is not printed. It marks nothing itself.
 - The message to the lead holds only what changed since the run before: a
   verdict, a number, the reason of a NOT READ, a solved test, or the list of
   errors with no test. With no change and no `ZAAL` line the run prints

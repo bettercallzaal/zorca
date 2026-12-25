@@ -34,7 +34,8 @@ The rules, in step() and run() below:
     script does not know, prints no SOLVED on that run, starts every pass clock
     again and is told to Zaal once
   - "can be marked Enforced" is printed for an error row only when every test that
-    lists that row is solved
+    lists that row is solved and was read as a pass on that same run. Beside a
+    NOT READ on the same row it is never printed
   - the message to the lead holds only what changed since the run before. With no
     change and no ZAAL line the run says to send none
   - with no history the run needs --first-run; without it the run cannot run
@@ -637,11 +638,20 @@ def reading(verdict, n, why):
 
 def solved_words(st, row, spec, states):
     """The SOLVED sentence for one test on one error row. The row itself needs all its tests solved."""
-    left = [t["id"] for t in spec["tests"] if row in t["error_rows"] and states.get(t["id"], {}).get("phase") != "solved"]
+    mine = [t["id"] for t in spec["tests"] if row in t["error_rows"]]
+    left = [tid for tid in mine if states.get(tid, {}).get("phase") != "solved"]
+    # A test solved on an earlier run stays solved when it is NOT READ on this one. Its line on this
+    # row then says NOT READ, so the row gets no good word on this run: what cannot be read proves nothing.
+    unread = [tid for tid in mine if tid not in left and states[tid].get("last") != PASS]
+    if left:
+        row_words = "This test is solved. The row is not: it has another test that is not solved (%s)." % ", ".join(left)
+    elif unread:
+        row_words = ("This test is solved. Nothing is said about the row on this run: another of its tests could "
+                     "not be read (%s). Look at the row again when that test is read." % ", ".join(unread))
+    else:
+        row_words = "This row can be marked Enforced."
     return " SOLVED: passes %s hours apart with no fail between, read in %d of those hours. %s" % (
-        hours((st["last_at"] - st["pass_since"]).total_seconds()), len(st["pass_hours"]),
-        "This row can be marked Enforced." if not left else
-        "This test is solved. The row is not: it has another test that is not solved (%s)." % ", ".join(left))
+        hours((st["last_at"] - st["pass_since"]).total_seconds()), len(st["pass_hours"]), row_words)
 
 
 def hours(seconds):
