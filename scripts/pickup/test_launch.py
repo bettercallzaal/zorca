@@ -35,7 +35,9 @@ def setting(name, default):
     except OSError:
         return default
 verb = sys.argv[2] if len(sys.argv) > 2 else ""
-if verb == "worker-list":
+if verb == "worker-list" and os.path.exists(os.path.join(d, "list.json")):
+    print(setting("list.json", ""))  # a whole answer given by the test
+elif verb == "worker-list":
     if setting("jobs", "0") == "broken":
         print("not json"); sys.exit(0)
     one = {"liveness": "live", "outcome": "in_progress", "dispatchId": "ctx_aaaaaaaaaaaa"}
@@ -58,6 +60,9 @@ elif verb == "worker-start":
               "data": {"orchestrationRequestId": "cc3302e5-9bbe-4589-a611-81500fe4bdab"}}})); sys.exit(1)
     elif mode == "unclear-with-id":
         print(json.dumps({"ok": True, "result": {"dispatchId": "ctx_0123456789ab", "state": "outcome_unknown"}})); sys.exit(1)
+    elif mode == "answer":  # a whole answer given by the test: its exit code, then what to print
+        code, _, out = setting("answer", "0\n").partition("\n")
+        sys.stdout.write(out); sys.exit(int(code))
     else:
         print("something that is not json")
 elif verb == "worker-stop":
@@ -891,6 +896,182 @@ class ReviewFixes(LauncherBase):
         os.remove(self.path("hand.json"))
         self.put("rec.json", {"at": NOW.timestamp(), "seven_day": 42.0})
         self.assertEqual(usage.from_records(self.d, NOW)[0], 42.0)
+
+
+class RoundTwo(LauncherBase):
+    """The recheck of head 8b77d59. Each test here fails on that head."""
+
+    def listed(self, workers, **result):
+        self.put("list.json", {"ok": True, "result": dict({"workers": workers, "scope": {"source": "all"}}, **result)})
+
+    def sample(self):
+        with open(os.path.join(HERE, "fixtures", "worker-list.sample.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    # blocker 1
+    def test_workers_the_launcher_cannot_judge_stop_the_start(self):
+        live = self.sample()["result"]["workers"][0]
+        for name, workers in (
+                ("no liveness or outcome", [{"status": "running"}] * 5),
+                ("one odd worker among good ones", [live, {"status": "running"}]),
+                ("a live worker with no outcome", [{k: v for k, v in live.items() if k != "outcome"}]),
+                ("liveness is not text", [dict(live, liveness=True)]),
+                ("outcome is not text", [dict(live, outcome=None)]),
+                ("empty liveness", [dict(live, liveness="")]),
+                ("a worker that is not an object", ["ctx_0123456789ab"]),
+                ("workers is not a list", {"a": live})):
+            with self.subTest(name):
+                self.listed(workers)
+                self.refused("job count unreadable")
+
+    def test_every_worker_not_clearly_finished_counts(self):
+        live = self.sample()["result"]["workers"][0]
+        for name, workers in (
+                ("liveness unknown", [dict(live, liveness="unknown")] * 5),
+                ("three with an outcome this file does not know", [dict(live, outcome="paused")] * 3),
+                ("gone but still in progress", [dict(live, liveness="exited")] * 3),
+                ("two live and one unknown", [live, live, dict(live, liveness="starting", outcome="none")])):
+            with self.subTest(name):
+                self.listed(workers)
+                self.refused("job limit")
+
+    def test_the_real_list_shape_is_counted(self):
+        sample = self.sample()
+        workers = sample["result"]["workers"]
+        self.assertEqual([w["liveness"] for w in workers], ["live", "live", "exited", "exited"])
+        self.assertNotIn("outcome", workers[2])
+        self.put("list.json", sample)
+        self.assertEqual(launch.live_jobs(self.orca, launch.run_orca), 2)
+        self.listed(workers + workers[:1])
+        self.refused("job limit: 3 live")
+        self.listed(workers[2:] * 5)  # finished workers only: none counts
+        self.assertEqual(self.go()[0], launch.OK)
+
+    # blocker 2
+    def answered(self, code, out):
+        for name in ("run.json", "started.json", "OFF", "NOTICE.txt", "launch.jsonl", "orca.log"):
+            if os.path.exists(self.path(name)):
+                os.remove(self.path(name))
+        self.text("mode", "answer")
+        self.text("answer", "%d\n%s" % (code, out))
+        code, rec = self.go()
+        with open(self.path("launch.jsonl"), encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh]
+        with open(self.path("NOTICE.txt"), encoding="utf-8") as fh:
+            return code, rec, lines[-1], fh.read()
+
+    def test_a_job_number_in_a_shape_not_known_is_kept(self):
+        for name, out in (
+                ("under another key", {"ok": True, "result": {"dispatch": {"id": "ctx_0123456789ab"}}}),
+                ("upper case", {"ok": True, "result": {"dispatchId": "CTX_0123456789AB"}}),
+                ("another prefix", {"ok": True, "result": {"dispatchId": "dsp_0123456789ab"}}),
+                ("a uuid", {"ok": True, "result": {"dispatchId": "0b9f6c1e-7a0d-4d0e-9d55-3c2a1b0f9e8d"}})):
+            with self.subTest(name):
+                number = json.dumps(out).split('"')[-2]
+                code, rec, line, said = self.answered(0, json.dumps(out))
+                self.assertEqual((code, rec["result"]), (launch.ERROR, "unknown"), rec)
+                self.assertEqual((line["result"], line["state"], line["exit"]), ("orca-answered", "unknown", 0))
+                self.assertIn(number, line["answer"])
+                self.assertIn(number, said)
+                self.assertIn(number, rec["orca_answer"])
+                self.assertEqual(len(said.splitlines()), 1)
+                self.assertTrue(os.path.exists(self.path("OFF")))
+
+    def test_what_orca_printed_is_kept_when_it_is_not_json_or_fails(self):
+        code, rec, line, said = self.answered(1, "started ctx_0123456789ab, then lost the connection")
+        self.assertEqual((code, rec["result"], line["exit"]), (launch.ERROR, "unknown", 1))
+        for kept in (line["answer"], said, rec["orca_answer"]):
+            self.assertIn("started ctx_0123456789ab, then lost", kept)
+
+    def test_a_clear_yes_keeps_no_raw_answer(self):
+        code, rec = self.go()
+        self.assertEqual(rec["result"], "started")
+        self.assertNotIn("orca_answer", rec)
+        with open(self.path("launch.jsonl"), encoding="utf-8") as fh:
+            self.assertNotIn("answer", json.loads(fh.read().splitlines()[-1]))
+        self.assertFalse(os.path.exists(self.path("NOTICE.txt")))
+
+    def test_the_kept_answer_is_capped_and_masked(self):
+        home = os.path.expanduser("~")
+        out = {"ok": True, "result": {
+            "id": "JOB-77", "specFile": self.path("brief-ORD-7.md"), "home": os.path.join(home, "Some Folder", "x"),
+            "workspace": "00000000-0000-4000-8000-000000000000::X:/made up/checkout here",
+            "unix": "/home/someone/private notes/a.txt", "share": "\\\\server\\share name\\file",
+            "link": "https://example.invalid/p/secret-page?x=1", "mail": "someone@example.invalid",
+            "text": "caf\u00e9 \u2014 line one\nline two\ttabbed", "pad": "z" * 5000}}
+        code, rec, line, said = self.answered(0, json.dumps(out, ensure_ascii=False))
+        self.assertEqual(rec["result"], "unknown")
+        for kept in (line["answer"], rec["orca_answer"], said.split("cut and masked: ", 1)[1].rstrip("\n")):
+            self.assertLessEqual(len(kept), launch.ANSWER_CAP + len(" (cut)"))
+            self.assertTrue(kept.endswith(" (cut)"))
+            self.assertIn("JOB-77", kept)
+            self.assertTrue(all(" " <= c <= "~" for c in kept), kept)
+            for private in (self.d, self.d.replace("\\", "/"), self.d.replace("\\", "\\\\"), home, "Some Folder",
+                            "brief-ORD-7", "made up", "checkout here", "someone", "private notes", "share name",
+                            "secret-page", "example.invalid", "caf\u00e9"):
+                self.assertNotIn(private.lower(), kept.lower(), private)
+            self.assertIn("<path>", kept)
+            self.assertIn("<link>", kept)
+            self.assertIn("<mail>", kept)
+        self.assertEqual(len(said.splitlines()), 1)
+        # with no raw text, the parsed answer is kept the same way
+        self.assertEqual(launch.kept_answer(None, {"error": "TimeoutExpired"}), '{"error": "TimeoutExpired"}')
+        self.assertEqual(launch.kept_answer(None, object()), "")
+
+    # smaller: launch.py:208
+    def test_a_request_id_anywhere_in_the_answer_means_orca_received_it(self):
+        err = {"code": "invalid_argument", "data": {"validFlags": []},
+               "message": "Unknown flag --x for command: orchestration worker-start"}
+        self.assertEqual(launch.usage_refusal(1, {"ok": False, "error": err}), "--x")
+        for name, answer in (
+                ("at the top level", {"ok": False, "error": err, "orchestrationRequestId": "r"}),
+                ("directly in error", {"ok": False, "error": dict(err, orchestrationRequestId="r")}),
+                ("deeper", {"ok": False, "error": err, "meta": [{"orchestrationRequestId": "r"}]})):
+            with self.subTest(name):
+                self.assertIsNone(launch.usage_refusal(1, answer))
+        self.text("mode", "answer")
+        self.text("answer", "1\n" + json.dumps({"ok": False, "error": err, "orchestrationRequestId": "r"}))
+        code, rec = self.go()
+        self.assertEqual((code, rec["result"]), (launch.ERROR, "unknown"), rec)
+        self.assertEqual(self.get("started.json")["orders"]["ORD-7"]["state"], "unknown")
+
+    # smaller: launch.py:504
+    def test_a_run_record_that_cannot_be_written_leaves_the_order_off_the_started_list(self):
+        def write(path, data):
+            if os.path.basename(path) == "run.json":
+                raise PermissionError("in use")
+            gate.write_json(path, data)
+        with mock.patch.object(launch, "write_json", write):
+            code, rec = self.go()
+        self.assertEqual((code, rec["result"]), (launch.ERROR, "error"), rec)
+        self.assertIn("run.json could not be written; nothing was started", rec["why"])
+        self.assertTrue(rec["wake_listed_as_refused"])
+        self.assertEqual(self.get("started.json"), {"orders": {}})
+        self.assertEqual(self.calls(), [])
+        for name in ("run.json", "OFF"):
+            self.assertFalse(os.path.exists(self.path(name)), name)
+        self.assertEqual(self.go()[1]["result"], "started")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_a_started_list_that_cannot_be_written_is_a_plain_error(self):
+        def write(path, data):
+            raise PermissionError("in use")
+        with mock.patch.object(launch, "write_json", write):
+            code, rec = self.go()
+        self.assertEqual((code, rec["result"]), (launch.ERROR, "error"), rec)
+        self.assertEqual(rec["why"], ["started.json could not be written"])
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(os.path.exists(self.path("started.json")))
+
+    # smaller: README.md:30-31 and 53-54
+    def test_the_readme_matches_the_reader_and_the_usage_number(self):
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as fh:
+            words = " ".join(fh.read().split())
+        self.assertIn("created time, last edited time and link", words)
+        self.assertIn("that record is passed over", words)
+        self.put("a.json", {"at": NOW.timestamp(), "seven_day": 0.97})
+        self.put("b.json", {"at": NOW.timestamp(), "seven_day": 3})
+        self.assertEqual(usage.from_records(self.d, NOW)[0], 3)
 
 
 if __name__ == "__main__":

@@ -26,9 +26,11 @@ Before it starts anything, every one of these must hold:
     ran past its time limit without a receipt and is not marked stopped
   - this order was never started before (started.json), and the last start
     of any order was at least the manifest's cooldown ago
-  - fewer than three live Orca workers, counted by a read-only worker-list
-    whose answer says it covers every Run (scope "all"). A list for one Run
-    only can miss a full machine, so it counts as unreadable
+  - fewer than three Orca workers that are not clearly finished, counted by a
+    read-only worker-list whose answer says it covers every Run (scope "all").
+    A list for one Run only can miss a full machine, so it counts as
+    unreadable. So does a list holding one worker whose shape is not the known
+    one. A worker counts unless its process has exited
 
 It writes the brief file first; if that fails, nothing is recorded and it is a
 plain error. Then it records run.json and started.json BEFORE it calls Orca. A
@@ -42,8 +44,13 @@ dispatch id, and no request id, which means nothing was sent to Orca). Then the
 two records are taken back and the order may be tried again. Every other error,
 including a request Orca received and turned down, stays "unknown".
 
-Orca's answer is added to launch.jsonl before any state file is changed, so the
-dispatch id is on file even if the next write fails. Each state write is tried
+A line is added to launch.jsonl before any state file is changed. It holds the
+state and the dispatch id, so the id is on file even if the next write fails.
+When the answer is not a clear yes, the line, the notice and the printed record
+also hold what Orca itself printed, so a job number in a shape this file does
+not know is not lost. That text is cut to ANSWER_CAP characters, put on one line
+of plain ASCII, and folder paths, links and mail addresses in it are masked.
+Each state write is tried
 six times. If one still fails, the launcher writes OFF and a notice that holds
 the dispatch id, and --stop-overdue finds the id in launch.jsonl.
 
@@ -97,6 +104,16 @@ ORCA_TIMEOUT_S = 300
 EDIT_MARGIN_S = 120  # the row's last edit must be this long before the approved list was saved
 WRITE_TRIES = 6
 WRITE_WAIT_S = 0.5
+ANSWER_CAP = 600  # the most of Orca's own output that is kept when its answer is not a clear yes
+FINISHED = "exited"  # the liveness of a worker whose process is gone
+MASKS = (
+    (re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]*"), "<link>"),
+    (re.compile(r"[^\s\"'<>@]+@[^\s\"'<>@]+"), "<mail>"),
+    # A path runs to the next quote or the end of its line, so a folder name with a space is not cut short.
+    (re.compile(r"[A-Za-z]:[\\/][^\n\"'<>]*"), "<path>"),
+    (re.compile(r"\\\\[^\n\"'<>]+"), "<path>"),
+    (re.compile(r"(?<![A-Za-z0-9_.-])[~.]{0,2}/[^\s\"'<>/]+/[^\n\"'<>]*"), "<path>"),
+)
 UNKNOWN_FLAG = re.compile(r"Unknown flag (--[a-z][a-z-]*) for command: orchestration worker-start", re.ASCII)
 URL = re.compile(r"https://app\.notion\.com/p/[0-9a-f]{32}", re.ASCII)
 DISPATCH = re.compile(r"ctx_[0-9a-f]{6,32}", re.ASCII)
@@ -148,30 +165,77 @@ def limits():
 
 
 def run_orca(argv, timeout=ORCA_TIMEOUT_S):
-    """Runs one Orca command with no shell. Returns (exit code, parsed JSON or None)."""
+    """Runs one Orca command with no shell. Returns (exit code, parsed JSON or None, what it printed)."""
     done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, shell=False)
     try:
         data = json.loads(done.stdout)
     except ValueError:
         data = None
-    return done.returncode, data if isinstance(data, dict) else None
+    raw = (done.stdout or "") + ((" [stderr] " + done.stderr) if done.stderr else "")
+    return done.returncode, data if isinstance(data, dict) else None, raw
+
+
+def ask(runner, argv):
+    """(exit code, parsed answer, raw text or None) from a runner that returns two or three values."""
+    got = tuple(runner(argv))
+    raw = got[2] if len(got) > 2 and isinstance(got[2], str) else None
+    return got[0], got[1], raw
+
+
+def kept_answer(raw, data=None, folders=()):
+    """What Orca printed, made safe to keep in the log and the notice.
+
+    One line of plain ASCII, at most ANSWER_CAP characters. The folders given, and anything
+    else shaped like a folder path, a link or a mail address, are masked first. The order's
+    text is never sent to Orca, so it cannot come back in the answer.
+    """
+    if not isinstance(raw, str):
+        try:
+            raw = json.dumps(data, sort_keys=True)
+        except (TypeError, ValueError):
+            raw = ""
+    for folder in folders:
+        if isinstance(folder, str) and len(folder) > 3:
+            for form in {folder, folder.replace("\\", "/"), folder.replace("\\", "\\\\")}:
+                raw = re.sub(re.escape(form) + r"[^\n\"'<>]*", "<path>", raw, flags=re.IGNORECASE)
+    for pattern, word in MASKS:
+        raw = pattern.sub(word, raw)
+    raw = " ".join("".join(c if " " <= c <= "~" else ("?" if c > "~" else " ") for c in raw).split())
+    return raw if len(raw) <= ANSWER_CAP else raw[:ANSWER_CAP] + " (cut)"
 
 
 def live_jobs(orca, runner):
-    """How many Orca workers are live and unfinished on every Run, or None when that cannot be read.
+    """How many Orca workers on every Run are not clearly finished, or None when that cannot be read.
 
     Without --run, worker-list counts only the Run bound to the calling terminal, and says so
     in scope.source. Only "all" is a count of the whole machine.
+
+    The real list (checked read-only on Orca, Dec 2026; fixtures/worker-list.sample.json is a
+    made-up copy of its shape) gives each worker a text `liveness`, and a text `outcome` while
+    its process is not gone. A worker whose process is gone has liveness "exited" and may have
+    no outcome. Any worker in another shape makes the whole list unreadable, so nothing
+    starts. Every worker counts, whatever its values say, unless its liveness is "exited" and
+    its outcome is not "in_progress".
     """
     try:
-        code, data = runner(orca + ["orchestration", "worker-list", "--environment", "local",
-                                    "--terminal-state", "active", "--json"])
+        code, data, _ = ask(runner, orca + ["orchestration", "worker-list", "--environment", "local",
+                                            "--terminal-state", "active", "--json"])
         result = data["result"]
         if code != 0 or data.get("ok") is not True or result.get("nextCursor"):
             return None
-        if result["scope"]["source"] != "all":
+        if result["scope"]["source"] != "all" or not isinstance(result["workers"], list):
             return None
-        return sum(1 for w in result["workers"] if w.get("liveness") == "live" and w.get("outcome") == "in_progress")
+        jobs = 0
+        for w in result["workers"]:
+            if not isinstance(w, dict) or not isinstance(w.get("liveness"), str) or not w["liveness"]:
+                return None
+            gone = w["liveness"] == FINISHED
+            if "outcome" in w or not gone:
+                if not isinstance(w.get("outcome"), str) or not w["outcome"]:
+                    return None
+            if not gone or w.get("outcome") == "in_progress":
+                jobs += 1
+        return jobs
     except Exception:
         return None
 
@@ -191,14 +255,26 @@ def dispatch_of(data):
     return None
 
 
+def has_key(data, key):
+    """True when `key` is a key anywhere in the answer."""
+    if isinstance(data, dict):
+        return key in data or any(has_key(v, key) for v in data.values())
+    if isinstance(data, list):
+        return any(has_key(v, key) for v in data)
+    return False
+
+
 def usage_refusal(code, data):
     """The flag Orca's command line turned down before it sent anything, or None.
 
     Only this one shape counts: a non-zero exit, ok false, code invalid_argument, the
     "Unknown flag" message, the list of valid flags, no dispatch id and no request id.
-    A request that reached Orca carries an orchestrationRequestId and is never a refusal here.
+    A request that reached Orca carries an orchestrationRequestId, wherever in the answer it
+    sits, and is never a refusal here.
     """
     if code in (0, None) or not isinstance(data, dict) or data.get("ok") is not False or dispatch_of(data):
+        return None
+    if has_key(data, "orchestrationRequestId"):
         return None
     err = data.get("error")
     info = err.get("data") if isinstance(err, dict) else None
@@ -324,7 +400,7 @@ def stop_overdue(state_dir, started, late, orca, runner, now, really):
             out.append({"order": order, "stop_command": argv})
             continue
         try:
-            code, data = runner(argv)
+            code, data, _ = ask(runner, argv)
             clear = code == 0 and bool(data) and data.get("ok") is True
         except Exception:
             clear = False
@@ -500,14 +576,26 @@ def _launch(snapshot_path, approved_path, usage_path, state_dir, now, order, tes
     run = {"order": order, "run_id": run_id, "at": now.strftime(ISO), "deadline": deadline, "state": "starting"}
     before = dict(started)
     started[order] = dict(run)
-    write_json(started_path, {"orders": started})
-    write_json(run_path, run)
+    try:
+        write_json(started_path, {"orders": started})
+    except OSError:
+        # write_json replaces the file in one step, so the list on disk is still the old one.
+        return ERROR, {"result": "error", "order": order, "why": ["started.json could not be written"]}
+    try:
+        write_json(run_path, run)
+    except OSError:
+        # Orca was not called. Take the order off the started list again, so it can wake later.
+        back = write_hard(started_path, {"orders": before})
+        return ERROR, {"result": "error", "order": order, "why": [
+            "run.json could not be written; nothing was started" if back else
+            "run.json could not be written and the order could not be taken off the started list; nothing "
+            "was started; clear it with --mark-stopped %s after its time limit" % order]}
     if before_start:
         before_start()
     try:
-        code, data = runner(argv)
+        code, data, raw = ask(runner, argv)
     except Exception as err:
-        code, data = None, {"error": type(err).__name__}
+        code, data, raw = None, {"error": type(err).__name__}, None
     flag = usage_refusal(code, data)
     if flag:
         # Orca's command line never sent the request, so nothing started: take both records back.
@@ -525,9 +613,16 @@ def _launch(snapshot_path, approved_path, usage_path, state_dir, now, order, tes
         run["dispatch"] = found
         record["dispatch"] = found
     # The answer goes in the log before any state file changes, so a failed write cannot lose the id.
+    line = {"at": now.strftime(ISO), "order": order, "run_id": run_id, "result": "orca-answered",
+            "state": run["state"], "dispatch": found}
+    answer = None
+    if not clear:
+        # Not a clear yes: keep what Orca printed, so a job number in an unknown shape is not lost.
+        answer = kept_answer(raw, data, (os.path.abspath(state_dir), os.path.expanduser("~"), os.getcwd()))
+        line["exit"], line["answer"] = code, answer
+        record["orca_answer"] = answer
     try:
-        log(state_dir, {"at": now.strftime(ISO), "order": order, "run_id": run_id, "result": "orca-answered",
-                        "state": run["state"], "dispatch": found})
+        log(state_dir, line)
     except OSError:
         pass
     started[order] = dict(run)
@@ -546,8 +641,9 @@ def _launch(snapshot_path, approved_path, usage_path, state_dir, now, order, tes
     except OSError:
         pass
     try:
-        notice(state_dir, now, "start of %s %s; dispatch id %s; the loop is OFF and it will not be retried"
-               % (order, what, found or "not known"))
+        notice(state_dir, now, "start of %s %s; dispatch id %s; the loop is OFF and it will not be retried%s"
+               % (order, what, found or "not known",
+                  "" if answer is None else "; Orca's answer, cut and masked: " + answer))
     except OSError:
         pass
     return ERROR, dict(record, result=result, why=[why])

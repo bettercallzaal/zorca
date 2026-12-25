@@ -28,7 +28,8 @@ is a Claude session with the Notion connector. It runs the two queries that
 `--print-query` prints (the rows, and a `COUNT(*)` of the same rows), saves each
 raw result to a file, and `reader.py` checks the files. Only the approved orders
 are asked for, and only their id, status, agent, machine, urgent flag, created
-time and link. No title and no row text is read, written or printed.
+time, last edited time and link. No title and no row text is read, written or
+printed.
 
 The read time comes from the query itself (`strftime(..., 'now')`), not from the
 session. The reader refuses, and writes nothing, on a missing column, a read time
@@ -51,9 +52,11 @@ a dated number can be given by hand: `--hand hand.json` holding
 hour old is refused, the same limit the gate applies.
 
 The percent must be a whole number from 0 to 100. A value such as 0.42 or 12.5
-is taken as some other unit and refused, by `usage.py` and by the gate. A record
-that stored a fraction as exactly 0 or 1 cannot be told from a real 0 or 1
-percent.
+is taken as some other unit. In `usage.py` that record is passed over, and a
+whole number from another session in the last hour is still used, even a lower
+one (0.97 next to 3 gives 3). A hand number or a `usage.json` holding such a
+value is refused, by `usage.py` and by the gate. A record that stored a fraction
+as exactly 0 or 1 cannot be told from a real 0 or 1 percent.
 
 ## The launcher
 
@@ -77,14 +80,20 @@ what it does on an unclear answer are in the docstring at the top of the file.
 - The brief file is written first. If that fails, nothing is recorded and the
   run is a plain error. Then `run.json` and `started.json` are written, before
   Orca is called. An order in `started.json` is never started again, by this
-  launcher, for any reason.
+  launcher, for any reason. If `run.json` cannot be written, Orca is not called
+  and the order is taken off the started list again, so it can wake later.
 - One answer from Orca takes those two records back: Orca's own command line
   turning down a flag (`Unknown flag ...` with its list of valid flags, a
   non-zero exit, no dispatch id and no request id). Nothing was sent, so nothing
   started, and the order may be tried again. Every other error stays "unknown",
   including one from a request Orca did receive.
-- Orca's answer goes in `launch.jsonl` before any state file changes, so the
-  dispatch id is on file even if the next write fails. Each state write is tried
+- A line goes in `launch.jsonl` before any state file changes. It holds the
+  state and the dispatch id, so the id is on file even if the next write fails.
+  When Orca's answer is not a clear yes, that line, the notice and the printed
+  record also hold what Orca itself printed, so a job number in a shape the
+  launcher does not know is not lost. That text is cut to 600 characters, put
+  on one line of plain ASCII, and folder paths, links and mail addresses in it
+  are masked. `--stop-overdue` does not read it: a person does. Each state write is tried
   six times. If one still fails the launcher writes `OFF` and a notice holding
   the dispatch id, and `--stop-overdue` finds the id in `launch.jsonl`.
 - An order whose row was edited after the approved list was last saved is
@@ -98,8 +107,13 @@ what it does on an unclear answer are in the docstring at the top of the file.
   in `started.json` never wakes again, whatever `refused.json` says.
 - The owner's notice (`notify:owner`) is a line in `NOTICE.txt` in the state
   folder. Nothing sends it. Sending it needs a message tool, which is not here.
-- The job limit is three live Orca workers on this machine, counted from
-  `orca orchestration worker-list`. If the count cannot be read, no start.
+- The job limit is three Orca workers on this machine, counted from
+  `orca orchestration worker-list`. Every worker counts unless its process has
+  exited (`liveness` is `exited` and `outcome` is not `in_progress`). If the
+  count cannot be read, no start; that includes a list holding one worker
+  without a text `liveness`, or without a text `outcome` while its process is
+  not gone. `fixtures/worker-list.sample.json` is a made-up copy of the real
+  list's shape.
   The list must say it covers every Run (`scope.source` is `all`). From a
   terminal with a Run bound it counts that Run only, and the launcher refuses.
   So run it from a terminal with no Run bound.

@@ -1,0 +1,53 @@
+{
+  "_note": "Made up. The shape of `orca orchestration worker-list --environment local --json`, read on a real Orca in Dec 2026. No id, name or path here is real.",
+  "ok": true,
+  "result": {
+    "workers": [
+      {
+        "dispatchId": "ctx_000000000001",
+        "taskId": "task_000000000001",
+        "state": "ready",
+        "outcome": "in_progress",
+        "liveness": "live",
+        "agent": "example/agent-name-1-0",
+        "terminal": "term_00000000-0000-4000-8000-000000000001",
+        "terminalState": "active",
+        "workspace": "00000000-0000-4000-8000-000000000000::X:/example/checkout",
+        "host": "local"
+      },
+      {
+        "dispatchId": "ctx_000000000002",
+        "taskId": "task_000000000002",
+        "state": "ready",
+        "outcome": "in_progress",
+        "liveness": "live",
+        "agent": "example/agent-name-1-0",
+        "terminal": "term_00000000-0000-4000-8000-000000000002",
+        "terminalState": "active",
+        "workspace": "00000000-0000-4000-8000-000000000000::X:/example/checkout",
+        "host": "local"
+      },
+      {
+        "dispatchId": "ctx_000000000003",
+        "taskId": "task_000000000003",
+        "state": "succeeded",
+        "liveness": "exited",
+        "terminal": "term_00000000-0000-4000-8000-000000000003",
+        "terminalState": "released",
+        "workspace": "00000000-0000-4000-8000-000000000000::X:/example/checkout",
+        "host": "local"
+      },
+      {
+        "dispatchId": "ctx_000000000004",
+        "taskId": "task_000000000004",
+        "state": "succeeded",
+        "liveness": "exited",
+        "workspace": "00000000-0000-4000-8000-000000000000::X:/example/checkout",
+        "host": "local"
+      }
+    ],
+    "scope": {
+      "source": "all"
+    }
+  }
+}
