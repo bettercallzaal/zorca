@@ -49,8 +49,8 @@ One of them is removed only when ALL of these hold:
      must every folder inside it. On Windows a mount shows as a junction or
      link. A mount that does not change the disk id (a bind mount of a folder
      of the same disk) is seen only through the list, so only on Linux.
-  5. No git repo that the walk found tracks anything in it, and the nearest
-     one says it can go.
+  5. No git repo above it in the job folder tracks anything in it, the nearest
+     one says it can go, and no link leads to it from elsewhere in the job.
      - EVERY folder above it, up to and including the job folder, that has
        a `.git` entry is asked: `git ls-files` must list no tracked file
        inside the folder. One file, one error or one answer that can not be
@@ -62,6 +62,13 @@ One of them is removed only when ALL of these hold:
      - When no folder up to the job folder has a `.git` entry, git is asked
        from where the folder sits (`git rev-parse --show-toplevel`) and must
        say there is no repo; then the folder may go by its name.
+     - A link or junction anywhere else in the job folder that leads to it,
+       into it or to a folder above it keeps it. Git for Windows goes through
+       a junction as if it were a plain folder, so a repo beside this folder,
+       or a second path in the same repo, can track files in it that way. The
+       repo is not asked; the link is enough, on every system. A link whose
+       target can not be read keeps EVERY folder of the job. So a workspace
+       whose links lead into a node_modules keeps that node_modules.
      - The whole job folder is walked for git, also inside the folders with
        one of the five names. The walk does not go into a `.git` entry or
        into a folder that holds `objects` and `refs`. Any ONE of these keeps
@@ -124,6 +131,9 @@ that git tracks under one of the five names can be removed:
   - a git folder inside another repo's `.git` folder, and a git folder with
     no `objects` and `refs` of its own (only HEAD and a `commondir` file);
   - a repo outside the job folder whose settings point into it;
+  - a repo outside the job folder that reaches into it through a link or
+    junction of its own, and a repo in the job folder that reaches it by way of
+    a folder outside, through a link or junction that sits out there;
   - a repo above a second place where the disk or folder of the scratch root is
     mounted, when the mount the root is given by has "/" as its root field;
   - on a system without that list, a repo above a bind-like mount;
@@ -160,8 +170,11 @@ with BLOCKED and exit 2, and `sweep` goes on with the next job.
 
 One window can not be closed: a file written into a folder after it was
 checked and before the delete is removed with it, and a repo that appears above
-the job folder in that time is not seen. So run `end` only when the job's own
-processes have stopped.
+the job folder, or a link that appears in it, in that time is not seen. And when
+the folder, or one on the way to it, is swapped for a link or junction between
+the remover's own last check and its first delete, the remover works in the
+folder the link leads to, which can be outside the job folder. So run `end` only
+when the job's own processes have stopped.
 
 Report words. A run says what it removed (REMOVED), what it would remove
 (WOULD-REMOVE), what it kept (KEPT) with every reason (WHY), and what it could
@@ -838,7 +851,7 @@ def remove_tree(folder, job):
 def find_remake(folder):
     """One walk of the WHOLE job folder. Never follows a link.
 
-    Returns (paths, repos, shaped, unread).
+    Returns (paths, repos, shaped, links, unread).
     paths: the folders whose name says they can be made again. It does not look
     for more of them inside one it found, inside a `.git` entry, or inside a
     folder shaped like a git folder. A link or junction with such a name is
@@ -846,10 +859,11 @@ def find_remake(folder):
     repos: EVERY folder that holds a `.git` entry, in any letter case, also one
     inside a folder it found. shaped: every folder that holds both `objects`
     and `refs` without being a `.git` entry. It goes into neither a `.git`
-    entry nor a shaped folder. unread: what could not be listed or looked at.
+    entry nor a shaped folder. links: every link or junction it met, also one
+    inside a folder it found. unread: what could not be listed or looked at.
     The walk keeps its own list of folders to do, so a deep tree can not end it.
     """
-    found, repos, shaped, unread = [], set(), [], []
+    found, repos, shaped, links, unread = [], set(), [], [], []
     todo = [(lp(folder), True)]
     while todo:
         d, looking = todo.pop()
@@ -866,6 +880,8 @@ def find_remake(folder):
                 repos.add(d)
                 continue
             kind = what_is(e.path)
+            if kind == "link":
+                links.append(e.path)
             if kind is None:
                 unread.append("%s (could not be looked at)" % show(e.path))
             elif looking and e.name in REMAKE and kind != "file":
@@ -874,7 +890,37 @@ def find_remake(folder):
                     todo.append((e.path, False))
             elif kind == "dir":
                 todo.append((e.path, looking))
-    return sorted(found), sorted(repos), sorted(shaped), sorted(unread)
+    return sorted(found), sorted(repos), sorted(shaped), sorted(links), sorted(unread)
+
+
+def link_targets(links):
+    """([(link, real target)], unread) for the links and junctions of a job. A chain
+    of links counts by its end. One that leads to nothing is left out: it does not
+    lead to a folder that is there. unread: one whose target could not be read."""
+    targets, unread = [], []
+    for p in links:
+        try:
+            os.stat(p)
+            targets.append((p, norm(p)))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as e:
+            unread.append("%s (a link whose target could not be read: %s)" % (show(p), e))
+    return targets, unread
+
+
+def link_problems(cand, targets):
+    """Why links elsewhere in the job keep this folder: they lead to it, into it or
+    to a folder above it. A link inside the folder itself does not count here; one
+    that leads out of it is a reason of its own (inner_problems)."""
+    real = norm(cand)
+    onto = [show(p) for p, to in targets if not p.startswith(cand + os.sep)
+            and p != cand and (inside(to, real) or inside(real, to))]
+    if not onto:
+        return []
+    return ["%d link(s) or junction(s) elsewhere in the job lead to it, into it or to a "
+            "folder above it, and git on Windows tracks files through a junction: %s" % (
+                len(onto), "; ".join(onto[:MAX_LISTED]))]
 
 
 def inner_problems(cand, job):
@@ -1069,14 +1115,16 @@ def handle_remake(root, job, entry, delete):
         for w in why:
             say("WHY ", w)
         return 1
-    cands, repos, shaped, unread = find_remake(folder)
+    cands, repos, shaped, links, unread = find_remake(folder)
+    targets, lost = link_targets(links) if cands else ([], [])
+    unread.extend(lost)
     shared, more = (job_git_problems(folder, repos, shaped, list(unread)) if cands
                     else ([], []))
     unread.extend(more)
     removed, would, kept, code = [], 0, 0, 0
     for cand in cands:
         why, more, fid = remake_problems(cand, repos, lp(folder))
-        why = shared + why
+        why = shared + link_problems(cand, targets) + why
         unread.extend(more)
         if not why and delete:  # look again right before the delete
             why = last_look(root, job, entry)

@@ -2368,6 +2368,99 @@ class Round7(Ready):
         self.assertNotIn("BLOCKED", out)
 
 
+class Round8(Ready):
+    """What the round 8 Windows review found at d84ae68: a repo in the job that
+    tracks files in a node_modules through a junction elsewhere in the job. On
+    Windows real git makes the case. Elsewhere git does not go through a link, so
+    there the link alone is what must keep the folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.store = os.path.join(self.folder, "store")
+        self.nm = os.path.join(self.store, "node_modules")
+        self.file = os.path.join(self.nm, "x")
+        write(self.file, "first\n")
+
+    def track(self, repo, path):
+        """Commit path (it goes through a junction), then change the file."""
+        g(repo, "add", ".")
+        if os.name == "nt":  # the case is real: git holds the old text only
+            got = subprocess.run(["git", "ls-files", "--", path], cwd=repo, check=True,
+                                 capture_output=True, text=True, env=GIT_ENV).stdout
+            self.assertEqual(got.strip(), path)
+        g(repo, "commit", "-m", "through a junction")
+
+    def stays(self, link, file, needle="elsewhere in the job lead to it"):
+        write(file, "changed, and only here\n")
+        code, out = self.end()
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("WOULD-REMOVE", out)
+        code, out = self.delete()
+        self.assertTrue(os.path.isfile(file), out)
+        with open(file, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "changed, and only here\n", out)
+        self.assertKept(self.folder, code, out, needle)
+        self.assertIn(link, out)
+
+    def test_repo_beside_it_tracks_through_a_junction_to_it(self):  # shape 1
+        link = os.path.join(self.repo, "vendor")
+        link_dir(link, self.nm)
+        self.track(self.repo, "vendor/x")
+        self.stays(link, self.file)
+
+    def test_repo_beside_it_tracks_through_a_junction_to_the_folder_above(self):  # shape 2
+        link = os.path.join(self.repo, "vendor")
+        write(os.path.join(self.repo, ".gitignore"), "")
+        link_dir(link, self.store)
+        self.track(self.repo, "vendor/node_modules/x")
+        self.stays(link, self.file)
+
+    def test_same_repo_tracks_an_ignored_folder_through_its_own_junction(self):  # shape 3
+        nm = os.path.join(self.repo, "app", "node_modules")
+        write(os.path.join(nm, "x"), "first\n")
+        link = os.path.join(self.repo, "vendor")
+        link_dir(link, nm)
+        self.track(self.repo, "vendor/x")
+        wipe(self.store)  # so the only folder with a name is the tracked one
+        self.stays(link, os.path.join(nm, "x"))
+
+    def test_a_link_into_it_and_a_link_that_has_one_of_the_names(self):
+        write(os.path.join(self.nm, "pkg", "i.js"))
+        for name, to in (("pkg", os.path.join(self.nm, "pkg")), ("node_modules", self.nm)):
+            link = os.path.join(self.repo, name)
+            link_dir(link, to)
+            self.stays(link, self.file)
+            wipe(link)
+
+    def test_a_link_whose_target_can_not_be_read_keeps_every_folder(self):
+        link = os.path.join(self.repo, "vendor")
+        link_dir(link, self.outside)
+        real = os.stat
+
+        def refuse(p, *a, **k):
+            if str(p).endswith("vendor"):
+                raise PermissionError(13, "made-up refusal")
+            return real(p, *a, **k)
+
+        with mock.patch.object(sr.os, "stat", refuse):
+            self.stays(link, self.file, "a link whose target could not be read")
+
+    def test_links_that_do_not_lead_to_it_do_not_keep_it(self):  # a control
+        beside = os.path.join(self.folder, "store", "node_modules2")
+        gone = os.path.join(self.folder, "gone")
+        os.mkdir(beside)
+        os.mkdir(gone)
+        link_dir(os.path.join(self.repo, "beside"), beside)
+        link_dir(os.path.join(self.repo, "out"), self.outside)
+        link_dir(os.path.join(self.repo, "dangling"), gone)
+        link_dir(os.path.join(self.nm, "within"), self.nm)
+        os.rmdir(gone)
+        code, out = self.delete()
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.lexists(self.nm), out)
+        self.assertTrue(os.path.isfile(os.path.join(self.outside, "precious.txt")))
+
+
 def all_ids():
     ids = []
 
